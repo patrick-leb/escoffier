@@ -19,6 +19,12 @@ import {
 } from "./constants.js"
 import { collectProfileOccupancy } from "./board.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
+import {
+  buildPreviewCatalog,
+  buildProductsSummary,
+  createRegisterProjectTool,
+  loadDynamicRegistrations,
+} from "./registration-tool.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
@@ -229,6 +235,8 @@ export async function registerTools({
             expiresAt: r.data.proposal?.expiresAt ?? null,
           }))
 
+        const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+        const seenStationIds = new Set(policy.stationsById.keys())
         const stations = [...policy.stationsById.values()].map((regSt) => {
           const manifest = policy.manifestsById.get(regSt.id)
           const binding = findRecord(snap, "binding", regSt.id)
@@ -241,6 +249,24 @@ export async function registerTools({
             bindingStatus: binding?.data?.status ?? "unbound",
           }
         })
+        for (const reg of dynamicRegs) {
+          if (seenStationIds.has(reg.station)) continue
+          seenStationIds.add(reg.station)
+          stations.push({
+            id: reg.station,
+            root: reg.root,
+            limit: 0,
+            localActive: false,
+            boundSessionId: null,
+            bindingStatus: "observe-only",
+            source: "registered",
+            dispatchable: false,
+            product: reg.product,
+            area: reg.area,
+            forgeRepo: reg.forgeRepo ?? null,
+          })
+        }
+        const products = buildProductsSummary(policy.catalog, dynamicRegs)
 
         return jsonContent({
           ok: true,
@@ -250,6 +276,7 @@ export async function registerTools({
           policyRev: policy.policyRev,
           rev: snap.rev,
           stations,
+          products,
           orders,
           tasks,
           pendingDecisions,
@@ -311,13 +338,33 @@ export async function registerTools({
           if (!product?.route) {
             return jsonContent({ ok: false, code: "denied", reason: "product_router_unavailable" })
           }
-          const routed = product.route({ product: input.product, areas: input.areas }, policy.catalog)
+          const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+          const previewCatalog =
+            dynamicRegs.length > 0 ? buildPreviewCatalog(policy.catalog, dynamicRegs) : policy.catalog
+          const routed = product.route({ product: input.product, areas: input.areas }, previewCatalog)
           if (!routed || !Array.isArray(routed.stations) || routed.stations.length === 0) {
             return jsonContent({
               ok: false,
               code: "blocked",
               reason: routed?.reason ?? "unroutable_product_areas",
               nextAction: "Consult sous-chef with curated catalog facts; do not expand scope automatically.",
+            })
+          }
+          const observeOnlyStations = routed.stations.filter((st) => !policy.stationsById.has(st))
+          if (observeOnlyStations.length > 0) {
+            return jsonContent({
+              ok: false,
+              code: "blocked",
+              reason: "observe_only_registration_cannot_dispatch",
+              previewOnly: true,
+              dispatchable: false,
+              product: input.product,
+              areas: input.areas,
+              stations: routed.stations,
+              edges: routed.edges || [],
+              observeOnlyStations,
+              nextAction:
+                "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched until added to private policy with a station manifest.",
             })
           }
           const oid = input.orderId
@@ -614,6 +661,9 @@ export async function registerTools({
         })
       },
     })
+
+    // 5b. pass_register_project (Home HQ observe-mode metadata-only registration)
+    editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
 
     // 6. pass_intake_report (Work aboyeur-jira ONLY)
     editor.add({

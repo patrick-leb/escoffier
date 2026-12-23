@@ -50,6 +50,9 @@ export const HEAD_TOOLS = Object.freeze([
   "pass_briefing",
 ])
 
+export const REGISTER_PROJECT_TOOL = "pass_register_project"
+export const HOME_HEAD_TOOLS = Object.freeze([...HEAD_TOOLS, REGISTER_PROJECT_TOOL])
+
 export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }
