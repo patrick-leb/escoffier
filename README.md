@@ -21,6 +21,7 @@ Escoffier is designed to answer three questions across projects: **Who owns this
 | Approve one proposal from a separate signing device | [Offline approval cookbook](docs/approvals.md) |
 | Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
 | Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
+| Register a local repo from Home Head Chef (in development) | [Conversational onboarding](docs/tools.md#register-a-project) |
 | Review provider access and merge gates | [Safety boundaries](docs/safety.md) |
 | Diagnose a stalled order or undo a rollout | [Troubleshooting and recovery](docs/recovery.md) |
 

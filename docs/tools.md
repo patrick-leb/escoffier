@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers seven tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers seven tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands. A separate Home Head Chef onboarding tool, `pass_register_project`, is in development (see [Register a project](#register-a-project)).
 
 ## Read status
 
@@ -20,6 +20,19 @@ Head Chef is the conversational entry point at `headRoot`. You are the Executive
 The order filter narrows orders and tasks, not the station or pending-decision lists. Status omits raw briefs and report summaries but includes local paths and identifiers. Redact before sharing. A policy failure can yield `disabled: true` if the tool is reachable; do not assume a failed registration exposes a working diagnostic agent.
 
 **`pass_briefing`** accepts `{}`. It returns `profile`, a `briefing` string and `sources` notes. It formats current Pass data rather than polling every provider. Unknown capacity or stale source information is not evidence of a quiet queue. For a read-only visual board in OpenCode Desktop or Terminal (`/rail` and sidebar), see [The Rail](rail.md).
+
+## Register a project
+
+*In development.* Home Head Chef conversational onboarding uses **`pass_register_project`** to record a local repository as observe-only metadata. Exact approval prompt text and final input schema are still being developed, so this page does not pin a JSON example yet.
+
+Ask Home Head Chef in plain language, for example:
+
+> Add the repo `/path/to/demo` as a product called Harbor Lights
+
+- **Inputs:** `path` and `product`, plus optional `station` and `area`.
+- **Approval:** Review and approve through OpenCode's native approval prompt before the registration is saved.
+- **Confirm live refresh:** Without restarting, check [`pass_status`](#read-status) and the **Stations** view in [The Rail](rail.md#live-stations) on the next refresh to confirm the entry appears.
+- **Limits:** Home Head Chef only (Home profile at `headRoot`). Registrations store persistent local observe-only metadata. They do not grant permissions, enable automatic dispatch, or edit the target repository.
 
 ## Plan before dispatch
 
