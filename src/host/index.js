@@ -142,15 +142,19 @@ export async function start(ctx, deps = {}) {
   state.enabledAgents = agentResult.enabledAgents
   state.verificationErrors = agentResult.verificationErrors
 
-  // Register opt-in HQ compaction model window cap (no-op unless options.compaction is enabled)
-  const compactionRegs = await registerCompactionModelTransform({ ctx, policy })
+  // Register opt-in HQ compaction model window cap (no-op unless compaction is enabled)
+  const compactionRegs = await registerCompactionModelTransform({ ctx, policy, state, registrations })
   registrations.push(...compactionRegs)
 
   if (pass && deps.providers) {
     const jobHandlers = bindProviders({ ctx, state, providers })
     // An unconfigured location must not lease another installation's jobs.
-    policy.localJobs = policy.localJobs.filter(({ job }) =>
-      job.kind === "agent" ? state.enabledAgents["aboyeur-jira"] : Object.hasOwn(jobHandlers, job.id))
+    const filterLocalJobs = (pol) => {
+      pol.localJobs = pol.localJobs.filter(({ job }) =>
+        job.kind === "agent" ? state.enabledAgents["aboyeur-jira"] : Object.hasOwn(jobHandlers, job.id))
+    }
+    filterLocalJobs(policy)
+    state.filterLocalJobs = filterLocalJobs
     deps = { ...deps, jobHandlers }
   }
 

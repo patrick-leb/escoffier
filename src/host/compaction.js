@@ -125,32 +125,58 @@ export function planModelLimitCap(limit, windowCap) {
  * Registers an opt-in `ctx.model.transform` that caps effective model windows
  * in isolated HQ locations so all agents (including switched models) trigger
  * OpenCode automatic compaction at `policy.compaction.autoCompactTokens`.
+ * Reads `state.policy.compaction` dynamically so runtime updates take effect on reload.
  */
-export async function registerCompactionModelTransform({ ctx, policy }) {
-  if (!policy?.ok) return []
-  const windowCap = policy.compaction?.windowCapTokens
-  if (!isPositiveFiniteNumber(windowCap)) return []
+export async function registerCompactionModelTransform({ ctx, policy, state = null, registrations = null }) {
+  const getPolicy = () => state?.policy ?? policy
+  if (!getPolicy()?.ok) return []
   if (typeof ctx?.model?.transform !== "function") return []
 
-  const reg = await ctx.model.transform((editor) => {
-    const models = typeof editor?.list === "function" ? editor.list() : []
-    for (const model of models) {
-      if (!model || typeof model.providerID !== "string" || typeof model.id !== "string") continue
-      const plan = planModelLimitCap(model.limit, windowCap)
-      if (!plan.changed) continue
-      editor.update(model.providerID, model.id, (draft) => {
-        if (!draft || !isPlainObject(draft.limit)) return
-        const draftPlan = planModelLimitCap(draft.limit, windowCap)
-        if (!draftPlan.changed) return
-        if (draftPlan.capContext) {
-          draft.limit.context = windowCap
-        }
-        if (draftPlan.capInput) {
-          draft.limit.input = windowCap
-        }
-      })
+  let registered = false
+  const ensureRegistered = async () => {
+    if (registered) return true
+    if (!getPolicy()?.ok) return false
+    const reg = await ctx.model.transform((editor) => {
+      const currentPolicy = getPolicy()
+      if (!currentPolicy?.ok) return
+      const windowCap = currentPolicy.compaction?.windowCapTokens
+      if (!isPositiveFiniteNumber(windowCap)) return
+      const models = typeof editor?.list === "function" ? editor.list() : []
+      for (const model of models) {
+        if (!model || typeof model.providerID !== "string" || typeof model.id !== "string") continue
+        const plan = planModelLimitCap(model.limit, windowCap)
+        if (!plan.changed) continue
+        editor.update(model.providerID, model.id, (draft) => {
+          if (!draft || !isPlainObject(draft.limit)) return
+          const draftPlan = planModelLimitCap(draft.limit, windowCap)
+          if (!draftPlan.changed) return
+          if (draftPlan.capContext) {
+            draft.limit.context = windowCap
+          }
+          if (draftPlan.capInput) {
+            draft.limit.input = windowCap
+          }
+        })
+      }
+    })
+    registered = true
+    if (reg) {
+      if (Array.isArray(registrations)) registrations.push(reg)
+      return reg
     }
-  })
+    return true
+  }
 
-  return reg ? [reg] : []
+  if (state) {
+    state.ensureCompactionTransform = ensureRegistered
+  }
+
+  const initialCap = getPolicy()?.compaction?.windowCapTokens
+  if (!isPositiveFiniteNumber(initialCap)) return []
+
+  const reg = await ensureRegistered()
+  if (reg && typeof reg === "object" && !Array.isArray(registrations)) {
+    return [reg]
+  }
+  return []
 }

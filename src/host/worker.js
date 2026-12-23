@@ -41,13 +41,14 @@ export function createWorker({
   pass,
   service,
   product,
-  policy,
+  policy: initialPolicy,
   state,
   now,
   kitchenHome,
   workerId,
   deps = {},
 }) {
+  const getPolicy = () => state?.policy ?? initialPolicy
   const leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
   const tickMs = deps.tickMs ?? DEFAULT_TICK_MS
   let timer = null
@@ -80,6 +81,7 @@ export function createWorker({
    * cross-station board occupancy, and reserves eligible slots via Pass.
    */
   async function admitWaitingNodes() {
+    const policy = getPolicy()
     if (!pass || !policy?.ok) return { admitted: [], blocked: [] }
     const snap = await pass.read()
     const occupancy = collectProfileOccupancy({
@@ -150,6 +152,7 @@ export function createWorker({
    * and reconciles `uncertain` dispatches for this location.
    */
   async function recoverAndReconcile() {
+    const policy = getPolicy()
     if (!pass || !policy?.ok) return { recovered: 0, reconciled: [] }
     const recRes = await pass.apply({
       type: "recover",
@@ -210,6 +213,7 @@ export function createWorker({
    * Leases and submits pending station dispatches ONLY for active stations registered at THIS location.
    */
   async function pumpStationDispatches() {
+    const policy = getPolicy()
     if (!pass || !policy?.ok) return []
     const dispatched = []
 
@@ -254,6 +258,7 @@ export function createWorker({
    * Evaluates due schedules for jobs registered at THIS location using C's `service.due`.
    */
   async function tickSchedules() {
+    const policy = getPolicy()
     if (!pass || !policy?.ok || !service?.due) return []
     const results = []
     const snap = await pass.read()
@@ -393,6 +398,7 @@ export function createWorker({
    * Leases and executes pending job tasks for THIS location with active-run CAS (no overlap).
    */
   async function pumpJobs() {
+    const policy = getPolicy()
     if (!pass || !policy?.ok) return []
     const executed = []
 
@@ -520,6 +526,7 @@ export function createWorker({
    * server-side query restrictions; missing verifier, falsy return, or throw fails closed.
    */
   async function verifyTrustedJiraScope(jobEntry, runId) {
+    const policy = getPolicy()
     if (policy.profile !== "work" || state.enabledAgents?.["aboyeur-jira"] !== true) {
       return { ok: false, reason: "aboyeur_agent_disabled" }
     }
@@ -582,6 +589,7 @@ export function createWorker({
   }
 
   async function executeJobTask({ jobEntry, task, runId, activeLockRecord }) {
+    const policy = getPolicy()
     const job = jobEntry.job
     await updateScheduleStats(job.id, { lastAttempt: now() })
 
@@ -892,6 +900,7 @@ export function createWorker({
    * Verifies safe release for a terminal node (never invokes forced worktree cleanup!).
    */
   async function releaseNode({ orderId, nodeId, expectedBranch, expectedHead }) {
+    const policy = getPolicy()
     if (!pass || !policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
     const snap = await pass.read()
     const found = getOrderNode(snap, orderId, nodeId)
@@ -956,6 +965,7 @@ export function createWorker({
    * Reserves one durable key per (team,channel,ts) BEFORE calling C; never replays uncertain posts.
    */
   async function handleSlackEvent(event, slackIo) {
+    const policy = getPolicy()
     if (!pass || !policy?.ok || (!service?.handleSlack && !service?.slack)) {
       return { action: "deny", reason: "slack_host_disabled", receipt: null }
     }
@@ -1111,6 +1121,7 @@ export function createWorker({
    * (dirty, ignored, mismatched, or existing worktrees) untouched.
    */
   async function releaseVerifiedTerminalHolds() {
+    const policy = getPolicy()
     if (!pass || !policy?.ok) return { released: [], preserved: [] }
     const snap = await pass.read()
     const released = []
@@ -1137,6 +1148,7 @@ export function createWorker({
    * station dispatch, and scheduled jobs.
    */
   async function tick() {
+    const policy = getPolicy()
     if (stopped || !pass || !policy?.ok) return { skipped: true }
     if (inFlight) return inFlight
 
@@ -1158,6 +1170,7 @@ export function createWorker({
   }
 
   function startLoop() {
+    const policy = getPolicy()
     if (stopped || timer || !pass || !policy?.ok || deps.disableTimer === true) return
     timer = setInterval(() => {
       void tick().catch(() => {})

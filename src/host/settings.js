@@ -4,6 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { validateCompactionOptions } from "./compaction.js"
 import {
+  clampString,
   hasExactKeys,
   hasOnlyAllowedKeys,
   isPlainObject,
@@ -113,51 +114,100 @@ export function validateModelRef(ref) {
   }
 }
 
+/**
+ * Lists models exposed by the host via `ctx.model.list()` using the native
+ * `@opencode/schema` `Model.Info` contract (`variants` is an array of `{ id }`).
+ * Returns `{ ok: true, models }` or `{ ok: false, reason: "model_availability_unavailable" }`.
+ */
 export async function listAvailableModels(ctx) {
-  if (typeof ctx?.model?.list !== "function") return null
+  if (typeof ctx?.model?.list !== "function") {
+    return { ok: false, reason: "model_availability_unavailable" }
+  }
   try {
     const raw = await ctx.model.list()
     const items = Array.isArray(raw) ? raw : Array.isArray(raw?.data) ? raw.data : null
-    if (!items) return null
+    if (!items) {
+      return { ok: false, reason: "model_availability_unavailable" }
+    }
     const result = []
     for (const m of items) {
       if (!m || typeof m.providerID !== "string" || typeof m.id !== "string") continue
+      const variants = Array.isArray(m.variants)
+        ? m.variants
+            .map((v) => (isPlainObject(v) && typeof v.id === "string" && v.id.length > 0 ? v.id : null))
+            .filter((id) => id !== null)
+        : []
       result.push({
         ref: `${m.providerID}/${m.id}`,
         providerID: m.providerID,
         id: m.id,
         name: typeof m.name === "string" ? m.name : m.id,
-        variants: isPlainObject(m.variants) ? Object.keys(m.variants) : [],
+        variants,
       })
     }
-    return result
+    return { ok: true, models: result }
   } catch {
-    return null
+    return { ok: false, reason: "model_availability_unavailable" }
   }
 }
 
-export function writeJsonAtomic(filePath, data, { mode = 0o600 } = {}) {
-  try {
-    const stat = fs.lstatSync(filePath)
-    if (stat.isSymbolicLink()) {
-      throw new Error(`Refusing to overwrite symlink: ${filePath}`)
-    }
-  } catch (err) {
-    if (!err || err.code !== "ENOENT") {
-      throw err
+function writeRawAtomic(filePath, content, { mode = 0o600, confineRoot = null } = {}) {
+  const resolvedTarget = path.resolve(filePath)
+  const dir = path.dirname(resolvedTarget)
+  const base = path.basename(resolvedTarget)
+
+  const checkTargetNotSymlink = () => {
+    try {
+      const stat = fs.lstatSync(resolvedTarget)
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Refusing to overwrite symlink: ${resolvedTarget}`)
+      }
+    } catch (err) {
+      if (!err || err.code !== "ENOENT") {
+        throw err
+      }
     }
   }
 
-  const dir = path.dirname(filePath)
-  const base = path.basename(filePath)
-  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`)
-  const serialized = JSON.stringify(data, null, 2) + "\n"
+  const checkConfinement = () => {
+    if (!confineRoot) return
+    const realRoot = safeRealpath(confineRoot)
+    const realDir = safeRealpath(dir)
+    if (!realRoot || !realDir || !isPathInside(realRoot, realDir) || !isPathInside(realRoot, path.join(realDir, base))) {
+      throw new Error(`Refusing atomic write outside confined root: ${resolvedTarget}`)
+    }
+  }
 
+  checkTargetNotSymlink()
+  checkConfinement()
+
+  const tmpPath = path.join(dir, `.${base}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`)
+  const flags =
+    fs.constants.O_WRONLY |
+    fs.constants.O_CREAT |
+    fs.constants.O_EXCL |
+    (fs.constants.O_NOFOLLOW ?? 0)
+
+  let fd = null
   try {
-    fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode })
-    fs.chmodSync(tmpPath, mode)
-    fs.renameSync(tmpPath, filePath)
+    fd = fs.openSync(tmpPath, flags, mode)
+    fs.fchmodSync(fd, mode)
+    fs.writeFileSync(fd, content, "utf8")
+    fs.fsyncSync(fd)
+    fs.closeSync(fd)
+    fd = null
+
+    checkTargetNotSymlink()
+    checkConfinement()
+    fs.renameSync(tmpPath, resolvedTarget)
   } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        // Best-effort close
+      }
+    }
     try {
       fs.unlinkSync(tmpPath)
     } catch {
@@ -165,6 +215,11 @@ export function writeJsonAtomic(filePath, data, { mode = 0o600 } = {}) {
     }
     throw err
   }
+}
+
+export function writeJsonAtomic(filePath, data, { mode = 0o600, confineRoot = null } = {}) {
+  const serialized = JSON.stringify(data, null, 2) + "\n"
+  writeRawAtomic(filePath, serialized, { mode, confineRoot })
 }
 
 export function readSettingsFile({ profile, kitchenHome }) {
@@ -240,8 +295,9 @@ function readRawPolicyFile(policyPath) {
   const fileCheck = assertOwnerOnlyPath(policyPath, "file")
   if (!fileCheck.ok) return fileCheck
   try {
-    const raw = JSON.parse(fs.readFileSync(policyPath, "utf8"))
-    return { ok: true, raw }
+    const text = fs.readFileSync(policyPath, "utf8")
+    const raw = JSON.parse(text)
+    return { ok: true, raw, text }
   } catch {
     return { ok: false, reason: "invalid_policy_json", path: policyPath }
   }
@@ -261,20 +317,59 @@ function inspectStationManifestForWrite(stationReg, expectedProfile) {
   if (stat.isSymbolicLink() || !stat.isFile()) {
     return { ok: false, reason: "unsafe_manifest_file", stationId: stationReg.id }
   }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      return { ok: false, reason: "unowned_manifest", stationId: stationReg.id }
+    }
+    const mode = stat.mode & 0o777
+    if ((mode & 0o022) !== 0) {
+      return { ok: false, reason: "insecure_manifest_permissions", stationId: stationReg.id }
+    }
+  }
+
   const realManifest = safeRealpath(joined)
   if (!realManifest || !isPathInside(stationReg.root, realManifest)) {
     return { ok: false, reason: "manifest_symlink_escape", stationId: stationReg.id }
   }
+
+  const parentDir = path.dirname(realManifest)
+  let dirStat
+  try {
+    dirStat = fs.lstatSync(parentDir)
+  } catch {
+    return { ok: false, reason: "missing_manifest_dir", stationId: stationReg.id }
+  }
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    return { ok: false, reason: "unsafe_manifest_dir", stationId: stationReg.id }
+  }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+      return { ok: false, reason: "unowned_manifest_dir", stationId: stationReg.id }
+    }
+    const dirMode = dirStat.mode & 0o777
+    if ((dirMode & 0o022) !== 0) {
+      return { ok: false, reason: "insecure_manifest_dir_permissions", stationId: stationReg.id }
+    }
+  }
+
+  let text
   let parsed
   try {
-    parsed = JSON.parse(fs.readFileSync(realManifest, "utf8"))
+    text = fs.readFileSync(realManifest, "utf8")
+    parsed = JSON.parse(text)
   } catch {
     return { ok: false, reason: "invalid_manifest_json", stationId: stationReg.id }
   }
   if (!isPlainObject(parsed) || parsed.stationId !== stationReg.id || parsed.profile !== expectedProfile) {
     return { ok: false, reason: "invalid_manifest_identity", stationId: stationReg.id }
   }
-  return { ok: true, manifestPath: realManifest, manifest: parsed }
+  return {
+    ok: true,
+    manifestPath: realManifest,
+    manifest: parsed,
+    text,
+    mode: stat.mode & 0o777,
+  }
 }
 
 export function validateSettingsChanges({
@@ -304,34 +399,41 @@ export function validateSettingsChanges({
       return { ok: false, reason: "invalid_models_change" }
     }
     const normalizedModels = {}
-    for (const [agentId, ref] of Object.entries(changes.models)) {
+    const entries = Object.entries(changes.models).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    const hasNonNullOverride = entries.some(([, ref]) => ref !== null)
+    if (hasNonNullOverride && !Array.isArray(availableModels)) {
+      return { ok: false, reason: "model_availability_unavailable" }
+    }
+    for (const [agentId, ref] of entries) {
       if (!VALID_MODEL_AGENT_SET.has(agentId)) {
         return { ok: false, reason: "invalid_model_agent", agentId }
       }
       if (ref === null) {
         normalizedModels[agentId] = null
+        summaryParts.push(`models.${agentId}=unset`)
         continue
       }
       const checked = validateModelRef(ref)
       if (!checked.ok) {
         return { ok: false, reason: checked.reason, agentId, model: ref }
       }
-      if (Array.isArray(availableModels)) {
-        const match = availableModels.find(
-          (m) => m.providerID === checked.providerID && m.id === checked.modelID,
-        )
-        if (!match) {
-          return { ok: false, reason: "model_not_available", agentId, model: checked.normalized }
-        }
-        if (checked.variant && Array.isArray(match.variants) && match.variants.length > 0 && !match.variants.includes(checked.variant)) {
+      const match = availableModels.find(
+        (m) => m.providerID === checked.providerID && m.id === checked.modelID,
+      )
+      if (!match) {
+        return { ok: false, reason: "model_not_available", agentId, model: checked.normalized }
+      }
+      if (checked.variant !== null) {
+        const matchVariants = Array.isArray(match.variants) ? match.variants : []
+        if (!matchVariants.includes(checked.variant)) {
           return { ok: false, reason: "model_variant_not_available", agentId, model: checked.normalized }
         }
       }
       normalizedModels[agentId] = checked.normalized
+      summaryParts.push(`models.${agentId}=${checked.normalized}`)
     }
     normalized.models = normalizedModels
     targets.push("models")
-    summaryParts.push(`models(${Object.keys(normalizedModels).sort().join(",")})`)
   }
 
   // 2. policy / catalog / jobs (validated together against policy.json schema + project options intersection)
@@ -355,14 +457,15 @@ export function validateSettingsChanges({
       if (changes.policy.mode !== undefined) {
         candidatePolicy.mode = changes.policy.mode
         normalizedPolicyPatch.mode = changes.policy.mode
+        summaryParts.push(`mode=${changes.policy.mode}`)
       }
       if (changes.policy.memory !== undefined) {
         candidatePolicy.memory = changes.policy.memory
         normalizedPolicyPatch.memory = changes.policy.memory
+        summaryParts.push(`memory=${changes.policy.memory}`)
       }
       normalized.policy = normalizedPolicyPatch
       targets.push("policy")
-      summaryParts.push(`policy(${Object.keys(normalizedPolicyPatch).sort().join(",")})`)
     }
 
     if (changes.catalog !== undefined) {
@@ -372,7 +475,14 @@ export function validateSettingsChanges({
       candidatePolicy.catalog = structuredClone(changes.catalog)
       normalized.catalog = structuredClone(changes.catalog)
       targets.push("catalog")
-      summaryParts.push(`catalog(${changes.catalog.length})`)
+      const catalogDesc = changes.catalog
+        .slice(0, 5)
+        .map((c) => `${c?.product ?? "?"}/${c?.area ?? "?"}->${c?.station ?? "?"}`)
+        .join(";")
+      const suffix = changes.catalog.length > 5 ? `;+${changes.catalog.length - 5}` : ""
+      summaryParts.push(
+        changes.catalog.length > 0 ? `catalog(${changes.catalog.length}:${catalogDesc}${suffix})` : "catalog(0)",
+      )
     }
 
     if (changes.jobs !== undefined) {
@@ -382,7 +492,14 @@ export function validateSettingsChanges({
       candidatePolicy.jobs = structuredClone(changes.jobs)
       normalized.jobs = structuredClone(changes.jobs)
       targets.push("jobs")
-      summaryParts.push(`jobs(${changes.jobs.length})`)
+      const jobsDesc = changes.jobs
+        .slice(0, 5)
+        .map((j) => `${j?.job?.id ?? "?"}@${j?.job?.cron ?? "?"}`)
+        .join(";")
+      const suffix = changes.jobs.length > 5 ? `;+${changes.jobs.length - 5}` : ""
+      summaryParts.push(
+        changes.jobs.length > 0 ? `jobs(${changes.jobs.length}:${jobsDesc}${suffix})` : "jobs(0)",
+      )
     }
 
     const validatedDoc = validatePolicyDocument(candidatePolicy, state.policy.profile)
@@ -411,7 +528,9 @@ export function validateSettingsChanges({
     if (!mergedCheck.ok) return mergedCheck
     normalized.rail = { ...changes.rail }
     targets.push("rail")
-    summaryParts.push(`rail(${Object.keys(changes.rail).sort().join(",")})`)
+    for (const key of Object.keys(changes.rail).sort()) {
+      summaryParts.push(`rail.${key}=${changes.rail[key]}`)
+    }
   }
 
   // 4. compaction
@@ -419,13 +538,13 @@ export function validateSettingsChanges({
     if (changes.compaction === null) {
       normalized.compaction = null
       targets.push("compaction")
-      summaryParts.push("compaction(reset)")
+      summaryParts.push("compaction=reset")
     } else {
       const compCheck = validateCompactionOptions(changes.compaction)
       if (!compCheck.ok) return compCheck
       normalized.compaction = { autoCompactTokens: compCheck.settings.autoCompactTokens }
       targets.push("compaction")
-      summaryParts.push(`compaction(${compCheck.settings.autoCompactTokens})`)
+      summaryParts.push(`compaction.autoCompactTokens=${compCheck.settings.autoCompactTokens}`)
     }
   }
 
@@ -457,14 +576,19 @@ export function validateSettingsChanges({
       patch: { maxConcurrentWorktrees: limit },
     }
     targets.push(`station:${id}`)
-    summaryParts.push(`station:${id}(maxConcurrentWorktrees=${limit})`)
+    summaryParts.push(`station.${id}.maxConcurrentWorktrees=${limit}`)
   }
+
+  const summary = clampString(
+    `Update Escoffier settings (${state.policy.profile}): ${summaryParts.join(", ")}`,
+    600,
+  )
 
   return {
     ok: true,
     normalized,
     targets: targets.sort(),
-    summary: `Update Escoffier settings (${state.policy.profile}): ${summaryParts.join(", ")}`,
+    summary,
   }
 }
 
@@ -509,6 +633,24 @@ export function mergePersistedSettingsIntoPolicy(policy, persistedSettings) {
   }
 }
 
+function rollbackFiles(writtenSnapshots) {
+  for (let i = writtenSnapshots.length - 1; i >= 0; i--) {
+    const snap = writtenSnapshots[i]
+    try {
+      if (snap.existed) {
+        writeRawAtomic(snap.filePath, snap.content, {
+          mode: snap.mode,
+          confineRoot: snap.confineRoot,
+        })
+      } else {
+        fs.unlinkSync(snap.filePath)
+      }
+    } catch {
+      // Best-effort rollback of remaining snapshots
+    }
+  }
+}
+
 export async function applySettingsChanges({
   ctx,
   state,
@@ -516,8 +658,40 @@ export async function applySettingsChanges({
   kitchenHome,
   homeDir = os.homedir(),
   installedProfile = null,
-  availableModels = null,
+  expectedPolicyRev = null,
+  writeFile = writeJsonAtomic,
 }) {
+  if (!state?.policy?.ok) {
+    return { ok: false, code: "denied", reason: "policy_disabled" }
+  }
+
+  const profile = state.policy.profile
+  const profileDir = getPrivateProfileDir(profile, kitchenHome)
+
+  // 1. Re-verify disk policyRev against both live state.policy.policyRev and frozen proposal policyRev
+  const diskPolicy = loadAndIntersectPolicy({
+    options: ctx?.options ?? {},
+    locationDirectory: ctx?.location?.directory,
+    installedProfile,
+    kitchenHome,
+    homeDir,
+  })
+  if (!diskPolicy.ok) {
+    return { ok: false, code: "denied", reason: `policy_invalid_before_apply:${diskPolicy.reason}` }
+  }
+  if (
+    diskPolicy.policyRev !== state.policy.policyRev ||
+    (expectedPolicyRev !== null && diskPolicy.policyRev !== expectedPolicyRev) ||
+    (expectedPolicyRev !== null && state.policy.policyRev !== expectedPolicyRev)
+  ) {
+    return { ok: false, code: "stale", reason: "policy_changed_during_consent" }
+  }
+
+  // 2. Re-fetch live model availability right before applying
+  const modelsRes = await listAvailableModels(ctx)
+  const availableModels = modelsRes.ok ? modelsRes.models : null
+
+  // 3. Re-validate all requested changes against live state & models
   const validated = validateSettingsChanges({
     changes,
     state,
@@ -529,9 +703,11 @@ export async function applySettingsChanges({
   }
 
   const { normalized } = validated
-  const profile = state.policy.profile
 
-  // 1. Persist settings.json changes (models, rail, compaction)
+  // 4. Stage ALL file writes & snapshots in memory BEFORE writing any file
+  const stagedWrites = []
+  let nextSettingsState = null
+
   const needsSettingsWrite =
     normalized.models !== undefined ||
     normalized.rail !== undefined ||
@@ -589,22 +765,37 @@ export async function applySettingsChanges({
     if (nextRail !== null) toWrite.rail = nextRail
     if (nextCompaction !== null) toWrite.compaction = nextCompaction
 
-    writeJsonAtomic(existingRes.path, toWrite, { mode: 0o600 })
+    let originalSettingsContent = null
+    if (existingRes.exists) {
+      try {
+        originalSettingsContent = fs.readFileSync(existingRes.path, "utf8")
+      } catch {
+        return { ok: false, code: "error", reason: "settings_snapshot_failed" }
+      }
+    }
 
-    state.settings = {
+    stagedWrites.push({
+      scope: "settings",
+      filePath: existingRes.path,
+      data: toWrite,
+      mode: 0o600,
+      confineRoot: profileDir,
+      snapshot: {
+        filePath: existingRes.path,
+        existed: existingRes.exists,
+        content: originalSettingsContent,
+        mode: 0o600,
+        confineRoot: profileDir,
+      },
+    })
+    nextSettingsState = {
       models: nextModels,
       rail: nextRail,
       compaction: nextCompactionEffective,
-    }
-    if (nextRail !== null) {
-      state.policy.rail = nextRail
-    }
-    if (normalized.compaction !== undefined) {
-      state.policy.compaction = nextCompactionEffective
+      compactionTouched: normalized.compaction !== undefined,
     }
   }
 
-  // 2. Persist policy.json changes (policy.mode/memory, catalog, jobs)
   const needsPolicyWrite =
     normalized.policy !== undefined ||
     normalized.catalog !== undefined ||
@@ -625,10 +816,23 @@ export async function applySettingsChanges({
     if (!docCheck.ok) {
       return { ok: false, code: "invalid", reason: docCheck.reason }
     }
-    writeJsonAtomic(state.policy.policyPath, nextPolicy, { mode: 0o600 })
+
+    stagedWrites.push({
+      scope: "policy",
+      filePath: state.policy.policyPath,
+      data: nextPolicy,
+      mode: 0o600,
+      confineRoot: profileDir,
+      snapshot: {
+        filePath: state.policy.policyPath,
+        existed: true,
+        content: rawRes.text,
+        mode: 0o600,
+        confineRoot: profileDir,
+      },
+    })
   }
 
-  // 3. Persist station manifest patch
   const needsStationWrite = normalized.station !== undefined
   if (needsStationWrite) {
     const stationReg = state.policy.stationsById.get(normalized.station.id)
@@ -640,36 +844,123 @@ export async function applySettingsChanges({
       ...manifestCheck.manifest,
       maxConcurrentWorktrees: normalized.station.patch.maxConcurrentWorktrees,
     }
-    writeJsonAtomic(manifestCheck.manifestPath, nextManifest, { mode: 0o600 })
-  }
 
-  // 4. Reload state.policy after any policy.json or station manifest write so policyRev stays coherent
-  if (needsPolicyWrite || needsStationWrite) {
-    const reloaded = loadAndIntersectPolicy({
-      options: ctx?.options ?? {},
-      locationDirectory: ctx?.location?.directory,
-      installedProfile,
-      kitchenHome,
-      homeDir,
+    stagedWrites.push({
+      scope: "station",
+      filePath: manifestCheck.manifestPath,
+      data: nextManifest,
+      mode: 0o600,
+      confineRoot: stationReg.root,
+      snapshot: {
+        filePath: manifestCheck.manifestPath,
+        existed: true,
+        content: manifestCheck.text,
+        mode: manifestCheck.mode || 0o600,
+        confineRoot: stationReg.root,
+      },
     })
-    if (!reloaded.ok) {
-      return { ok: false, code: "invalid", reason: reloaded.reason }
-    }
-    mergePersistedSettingsIntoPolicy(reloaded, state.settings)
-    state.policy = reloaded
   }
 
-  // 5. Refresh host transforms if supported
-  if (normalized.models !== undefined && typeof ctx?.agent?.reload === "function") {
-    await ctx.agent.reload().catch(() => {})
+  // 5. Commit all staged writes with atomic rollback on any write or reload failure
+  const writtenSnapshots = []
+  let reloadedPolicy = null
+  try {
+    for (const item of stagedWrites) {
+      writeFile(item.filePath, item.data, {
+        mode: item.mode,
+        confineRoot: item.confineRoot,
+      })
+      writtenSnapshots.push(item.snapshot)
+    }
+
+    if (needsPolicyWrite || needsStationWrite) {
+      const reloaded = loadAndIntersectPolicy({
+        options: ctx?.options ?? {},
+        locationDirectory: ctx?.location?.directory,
+        installedProfile,
+        kitchenHome,
+        homeDir,
+      })
+      if (!reloaded.ok) {
+        rollbackFiles(writtenSnapshots)
+        return { ok: false, code: "invalid", reason: reloaded.reason, rolledBack: true }
+      }
+      reloadedPolicy = reloaded
+    }
+  } catch (err) {
+    rollbackFiles(writtenSnapshots)
+    return {
+      ok: false,
+      code: "error",
+      reason: "settings_write_failed",
+      detail: clampString(err?.message || "write_error", 200),
+      rolledBack: true,
+    }
   }
-  if (normalized.compaction !== undefined && typeof ctx?.model?.reload === "function") {
-    await ctx.model.reload().catch(() => {})
+
+  // 6. Commit in-memory state only after all disk writes & policy reload succeeded
+  if (nextSettingsState) {
+    state.settings = {
+      models: nextSettingsState.models,
+      rail: nextSettingsState.rail,
+      compaction: nextSettingsState.compaction,
+    }
+  }
+
+  if (reloadedPolicy) {
+    if (typeof state.filterLocalJobs === "function") {
+      state.filterLocalJobs(reloadedPolicy)
+    }
+    mergePersistedSettingsIntoPolicy(reloadedPolicy, state.settings)
+    state.policy = reloadedPolicy
+  } else if (nextSettingsState) {
+    if (nextSettingsState.rail !== null) {
+      state.policy.rail = nextSettingsState.rail
+    }
+    if (nextSettingsState.compactionTouched) {
+      state.policy.compaction = nextSettingsState.compaction
+    }
+  }
+
+  // 7. Refresh host transforms and report any reload failures clearly
+  const reloadErrors = []
+  if (normalized.models !== undefined && typeof ctx?.agent?.reload === "function") {
+    try {
+      await ctx.agent.reload()
+    } catch (err) {
+      reloadErrors.push({
+        target: "agent",
+        reason: clampString(err?.message || "agent_reload_failed", 200),
+      })
+    }
+  }
+  if (normalized.compaction !== undefined) {
+    if (state.policy.compaction?.windowCapTokens && typeof state.ensureCompactionTransform === "function") {
+      try {
+        await state.ensureCompactionTransform()
+      } catch (err) {
+        reloadErrors.push({
+          target: "compaction_transform",
+          reason: clampString(err?.message || "compaction_transform_failed", 200),
+        })
+      }
+    }
+    if (typeof ctx?.model?.reload === "function") {
+      try {
+        await ctx.model.reload()
+      } catch (err) {
+        reloadErrors.push({
+          target: "model",
+          reason: clampString(err?.message || "model_reload_failed", 200),
+        })
+      }
+    }
   }
 
   return {
     ok: true,
     policyRev: state.policy.policyRev,
     settings: getEffectiveSettings({ state, availableModels }),
+    ...(reloadErrors.length > 0 ? { reloadErrors } : {}),
   }
 }

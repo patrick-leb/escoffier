@@ -742,7 +742,8 @@ export async function registerTools({
         }
 
         const { action, changes } = input
-        const availableModels = await listAvailableModels(ctx)
+        const modelsRes = await listAvailableModels(ctx)
+        const availableModels = modelsRes.ok ? modelsRes.models : null
 
         if (action === "get") {
           if (changes !== undefined) {
@@ -801,6 +802,7 @@ export async function registerTools({
           currentPolicyRev: state.policy.policyRev,
           source: toolSource,
           verifyConsent: deps.verifyConsent ?? null,
+          requireInteractivePermission: true,
           signal: context.signal,
         })
         if (!consent.ok) {
@@ -814,7 +816,7 @@ export async function registerTools({
           kitchenHome,
           homeDir,
           installedProfile,
-          availableModels,
+          expectedPolicyRev: consent.proposal.policyRev,
         })
         if (!applied.ok) {
           return jsonContent(applied)
@@ -826,6 +828,7 @@ export async function registerTools({
           digest: consent.digest,
           policyRev: applied.policyRev,
           settings: applied.settings,
+          ...(applied.reloadErrors ? { reloadErrors: applied.reloadErrors } : {}),
         })
       },
     })

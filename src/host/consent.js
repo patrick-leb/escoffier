@@ -259,6 +259,7 @@ export async function requestAndVerifyConsent({
   currentPolicyRev,
   source = null,
   verifyConsent = null,
+  requireInteractivePermission = false,
   signal,
 }) {
   if (!ctx?.session?.form?.create || !ctx?.session?.form?.get) {
@@ -269,6 +270,10 @@ export async function requestAndVerifyConsent({
     typeof ctx?.permission?.assert === "function" &&
     typeof ctx?.event?.subscribe === "function" &&
     state?.consentEvaluateHookInstalled === true
+
+  if (requireInteractivePermission && !hasNativeInteractive) {
+    return { ok: false, code: "denied", reason: "interactive_permission_unavailable" }
+  }
 
   if (typeof verifyConsent !== "function" || signal?.aborted) {
     return { ok: false, code: "denied", reason: "trusted_consent_unavailable" }

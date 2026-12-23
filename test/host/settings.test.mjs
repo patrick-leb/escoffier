@@ -10,9 +10,11 @@ import { RailRpc } from "../../src/rail/rpc.js"
 import {
   SETTINGS_FILENAME,
   VALID_MODEL_AGENTS,
+  applySettingsChanges,
   getPrivateSettingsPath,
   readSettingsFile,
   validateModelRef,
+  writeJsonAtomic,
 } from "../../src/host/settings.js"
 import {
   createDemoManifest,
@@ -63,25 +65,59 @@ function setupSettingsSandbox(sb, { policyOverrides = {}, manifestOverrides = {}
   return { repo: realRepo, profileDir, policyPath, settingsPath, manifestPath, dbPath }
 }
 
-function attachModelDomain(ctx, availableModels) {
+function attachModelDomain(ctx, initialModels, { failAgentReload = false, failModelReload = false } = {}) {
+  const modelTransforms = []
+  let materialized = initialModels.map((m) => structuredClone(m))
+
+  const recomputeModels = () => {
+    const working = initialModels.map((m) => structuredClone(m))
+    const editor = {
+      list: () => working,
+      get: (providerID, modelID) => working.find((m) => m.providerID === providerID && m.id === modelID),
+      update: (providerID, modelID, fn) => {
+        const target = working.find((m) => m.providerID === providerID && m.id === modelID)
+        if (target) fn(target)
+      },
+      remove: () => {},
+    }
+    for (const cb of modelTransforms) {
+      cb(editor)
+    }
+    materialized = working
+  }
+
   ctx.model = {
     async list() {
-      return availableModels.map((m) => structuredClone(m))
+      recomputeModels()
+      return materialized.map((m) => structuredClone(m))
     },
-    async transform() {
-      return { async dispose() {} }
+    async transform(cb) {
+      modelTransforms.push(cb)
+      recomputeModels()
+      return {
+        async dispose() {
+          const idx = modelTransforms.indexOf(cb)
+          if (idx >= 0) modelTransforms.splice(idx, 1)
+          recomputeModels()
+        },
+      }
     },
-    async reload() {},
+    async reload() {
+      if (failModelReload) throw new Error("model reload boom")
+      recomputeModels()
+    },
   }
+
   // Support ctx.agent.reload re-running registered transforms in fake ctx
   const origTransform = ctx.agent.transform
-  const transforms = []
+  const agentTransforms = []
   ctx.agent.transform = async (cb) => {
-    transforms.push(cb)
+    agentTransforms.push(cb)
     return origTransform(cb)
   }
   ctx.agent.reload = async () => {
-    for (const cb of transforms) {
+    if (failAgentReload) throw new Error("agent reload boom")
+    for (const cb of agentTransforms) {
       await origTransform(cb)
     }
   }
@@ -122,8 +158,8 @@ test("pass_settings({ action: 'get' }) returns effective settings and availableM
       disableForm: true,
     })
     attachModelDomain(ctx, [
-      { providerID: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", variants: { high: {} } },
-      { providerID: "openai", id: "gpt-5.4", name: "GPT-5.4" },
+      { providerID: "anthropic", id: "claude-sonnet-4-5", name: "Claude Sonnet 4.5", variants: [{ id: "high" }] },
+      { providerID: "openai", id: "gpt-5.4", name: "GPT-5.4", variants: [] },
     ])
 
     cleanup = await start(ctx, {
@@ -166,12 +202,13 @@ test("pass_settings({ action: 'get' }) returns effective settings and availableM
   }
 })
 
-test("pass_settings fails closed when consent is missing or rejected and modifies zero files", async () => {
+test("pass_settings fails closed when consent or native interactive permission is missing/rejected and modifies zero files", async () => {
   const cases = [
-    { name: "missing verifier", noVerifier: true, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "trusted_consent_unavailable" },
-    { name: "permission rejected", noVerifier: false, permissionBehavior: "reject", formBehavior: "auto-approve", expectReason: "consent_permission_rejected" },
-    { name: "form rejected", noVerifier: false, permissionBehavior: "once", formBehavior: "reject", expectReason: "consent_rejected" },
-    { name: "auto-allow forbidden", noVerifier: false, permissionBehavior: "auto-allow", formBehavior: "auto-approve", expectReason: "consent_auto_allowed_forbidden" },
+    { name: "missing verifier", noVerifier: true, disablePermission: false, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "trusted_consent_unavailable" },
+    { name: "native permission unavailable fails closed even with verifier + form", noVerifier: false, disablePermission: true, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "interactive_permission_unavailable" },
+    { name: "permission rejected", noVerifier: false, disablePermission: false, permissionBehavior: "reject", formBehavior: "auto-approve", expectReason: "consent_permission_rejected" },
+    { name: "form rejected", noVerifier: false, disablePermission: false, permissionBehavior: "once", formBehavior: "reject", expectReason: "consent_rejected" },
+    { name: "auto-allow forbidden", noVerifier: false, disablePermission: false, permissionBehavior: "auto-allow", formBehavior: "auto-approve", expectReason: "consent_auto_allowed_forbidden" },
   ]
 
   for (const tc of cases) {
@@ -188,9 +225,11 @@ test("pass_settings fails closed when consent is missing or rejected and modifie
       const ctx = createFakeCtx({
         directory: repo,
         options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+        disablePermission: tc.disablePermission,
         permissionBehavior: tc.permissionBehavior,
         formBehavior: tc.formBehavior,
       })
+      attachModelDomain(ctx, [{ providerID: "anthropic", id: "claude-sonnet-4-5", variants: [] }])
 
       cleanup = await start(ctx, {
         pass,
@@ -230,25 +269,70 @@ test("pass_settings fails closed when consent is missing or rejected and modifie
   }
 })
 
-test("pass_settings consented apply updates models, verifies model availability, and persists 0600 settings.json", async () => {
+test("pass_settings model availability fails closed when ctx.model.list is missing/throws and validates native Model.Info.variants array", async () => {
   const sb = makeTempSandbox()
   let pass = null
   let cleanup = null
+  let cleanup2 = null
   try {
     const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb)
     pass = await openPass({ file: dbPath, profile: "home" })
     let t = 1_700_000_000_000
+
+    // Case 1: ctx.model.list missing -> fails closed with model_availability_unavailable
+    const ctxNoModel = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+    })
+    cleanup = await start(ctxNoModel, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => true,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+    const missingListRes = await ctxNoModel.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { models: { "head-chef": "anthropic/claude-sonnet-4-5" } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(missingListRes.ok, false)
+    assert.equal(missingListRes.reason, "model_availability_unavailable")
+    assert.equal(fs.existsSync(settingsPath), false)
+
+    // Case 2: ctx.model.list throws -> fails closed
+    ctxNoModel.model = {
+      async list() {
+        throw new Error("provider registry offline")
+      },
+    }
+    const throwingListRes = await ctxNoModel.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { models: { "head-chef": "anthropic/claude-sonnet-4-5" } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(throwingListRes.ok, false)
+    assert.equal(throwingListRes.reason, "model_availability_unavailable")
+
+    await cleanup()
+    cleanup = null
+
+    // Case 3: Native Model.Info.variants array validated accurately + consent summary contains exact values
     const ctx = createFakeCtx({
       directory: repo,
       options: { profile: "home", stations: [".opencode/stations/demo.json"] },
       formBehavior: "auto-approve",
     })
     attachModelDomain(ctx, [
-      { providerID: "anthropic", id: "claude-sonnet-4-5", variants: { high: {} } },
-      { providerID: "openai", id: "gpt-5.4" },
+      { providerID: "anthropic", id: "claude-sonnet-4-5", variants: [{ id: "high" }, { id: "low" }] },
+      { providerID: "openai", id: "gpt-5.4", variants: [] },
     ])
 
-    cleanup = await start(ctx, {
+    cleanup2 = await start(ctx, {
       pass,
       service,
       product,
@@ -259,32 +343,44 @@ test("pass_settings consented apply updates models, verifies model availability,
       disableEventLoop: true,
     })
 
-    // Unavailable model rejected BEFORE consent is even requested
+    // Unavailable model rejected BEFORE consent
     const badModel = await ctx.__test.invokeTool(
       "pass_settings",
-      {
-        action: "apply",
-        changes: { models: { "head-chef": "anthropic/does-not-exist" } },
-      },
+      { action: "apply", changes: { models: { "head-chef": "anthropic/does-not-exist" } } },
       { agent: "head-chef", sessionID: "h1" },
     )
     assert.equal(badModel.ok, false)
     assert.equal(badModel.reason, "model_not_available")
     assert.equal(ctx.__test.permissionAsserts.length, 0)
 
+    // Unknown variant on model with variants array rejected
+    const badVariant = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { models: { "head-chef": "anthropic/claude-sonnet-4-5#turbo" } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(badVariant.ok, false)
+    assert.equal(badVariant.reason, "model_variant_not_available")
+
+    // Any variant on model with empty variants array rejected
+    const badEmptyVariant = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { models: { "cook-coder": "openai/gpt-5.4#high" } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(badEmptyVariant.ok, false)
+    assert.equal(badEmptyVariant.reason, "model_variant_not_available")
+
     // Unknown agent rejected
     const badAgent = await ctx.__test.invokeTool(
       "pass_settings",
-      {
-        action: "apply",
-        changes: { models: { "random-agent": "openai/gpt-5.4" } },
-      },
+      { action: "apply", changes: { models: { "random-agent": "openai/gpt-5.4" } } },
       { agent: "head-chef", sessionID: "h1" },
     )
     assert.equal(badAgent.ok, false)
     assert.equal(badAgent.reason, "invalid_model_agent")
 
-    // Valid consented model update
+    // Valid consented model update with native variant id
     const okRes = await ctx.__test.invokeTool(
       "pass_settings",
       {
@@ -304,22 +400,23 @@ test("pass_settings consented apply updates models, verifies model availability,
       "cook-coder": "openai/gpt-5.4",
     })
 
-    // Verify 0600 settings.json on disk
+    // Consent summary includes exact requested model values
+    const permSummary = ctx.__test.permissionAsserts[0]?.metadata?.summary ?? ""
+    assert.match(permSummary, /models\.head-chef=anthropic\/claude-sonnet-4-5#high/)
+    assert.match(permSummary, /models\.cook-coder=openai\/gpt-5\.4/)
+
+    // Verify 0600 settings.json on disk & agent.model applied
     assert.equal(fs.existsSync(settingsPath), true)
     assert.equal(path.basename(settingsPath), SETTINGS_FILENAME)
     if (process.platform !== "win32") {
       assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o600)
     }
-
-    // Verify agent.model was applied via reload
     const headAgent = await ctx.agent.get({ agentID: "head-chef" })
     assert.deepEqual(headAgent.model, {
       providerID: "anthropic",
       id: "claude-sonnet-4-5",
       variant: "high",
     })
-
-    // Verify readSettingsFile reads it cleanly
     const readBack = readSettingsFile({ profile: "home", kitchenHome: sb.kitchenHome })
     assert.equal(readBack.ok, true)
     assert.deepEqual(readBack.settings.models, {
@@ -328,12 +425,13 @@ test("pass_settings consented apply updates models, verifies model availability,
     })
   } finally {
     if (cleanup) await cleanup()
+    if (cleanup2) await cleanup2()
     if (pass) await pass.close()
     sb.cleanup()
   }
 })
 
-test("pass_settings consented apply updates policy, rail, compaction, catalog, jobs, and station concurrency", async () => {
+test("pass_settings consented apply updates policy, rail, compaction, catalog, jobs, and station concurrency + live compaction transform & reloadErrors", async () => {
   const sb = makeTempSandbox()
   let pass = null
   let cleanup = null
@@ -347,6 +445,9 @@ test("pass_settings consented apply updates policy, rail, compaction, catalog, j
       options: { profile: "home", stations: [".opencode/stations/demo.json"] },
       formBehavior: "auto-approve",
     })
+    attachModelDomain(ctx, [
+      { providerID: "anthropic", id: "large-ctx", limit: { context: 1_000_000, output: 64_000 }, variants: [] },
+    ])
 
     cleanup = await start(ctx, {
       pass,
@@ -358,6 +459,9 @@ test("pass_settings consented apply updates policy, rail, compaction, catalog, j
       disableTimer: true,
       disableEventLoop: true,
     })
+
+    // Initially no compaction -> model context is uncapped (1,000,000)
+    assert.equal((await ctx.model.list())[0].limit.context, 1_000_000)
 
     const initialRev = cleanup.controller.state.policy.policyRev
 
@@ -382,6 +486,16 @@ test("pass_settings consented apply updates policy, rail, compaction, catalog, j
     assert.equal(res1.settings.rail.showAgent, false)
     assert.equal(res1.settings.rail.servedRetentionHours, 24)
     assert.equal(res1.settings.compaction.autoCompactTokens, 200_000)
+
+    // Live compaction transform immediately capped the 1M model window!
+    assert.equal((await ctx.model.list())[0].limit.context, res1.settings.compaction.windowCapTokens)
+    assert.ok((await ctx.model.list())[0].limit.context < 300_000)
+
+    // Consent summary shows exact values
+    const summary1 = ctx.__test.permissionAsserts[0]?.metadata?.summary ?? ""
+    assert.match(summary1, /mode=triage/)
+    assert.match(summary1, /memory=true/)
+    assert.match(summary1, /compaction\.autoCompactTokens=200000/)
 
     // Verify policy.json keeps exact 10-key schema & 0600 permissions
     const rawPolicy = JSON.parse(fs.readFileSync(policyPath, "utf8"))
@@ -427,16 +541,30 @@ test("pass_settings consented apply updates policy, rail, compaction, catalog, j
     assert.equal(res2.settings.jobs[0].job.id, "gh-poll")
     assert.equal(res2.settings.stations[0].maxConcurrentWorktrees, 4)
 
+    const summary2 = ctx.__test.permissionAsserts[1]?.metadata?.summary ?? ""
+    assert.match(summary2, /station\.demo\.maxConcurrentWorktrees=4/)
+
     const diskManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"))
     assert.equal(diskManifest.maxConcurrentWorktrees, 4)
+
+    // 3. Reload errors are surfaced clearly (never silently swallowed)
+    ctx.model.reload = async () => {
+      throw new Error("reload_broken")
+    }
+    const res3 = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { compaction: { autoCompactTokens: 250_000 } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(res3.ok, true)
+    assert.equal(res3.reloadErrors?.length, 1)
+    assert.equal(res3.reloadErrors[0].target, "model")
+    assert.match(res3.reloadErrors[0].reason, /reload_broken/)
 
     // Out-of-bounds station concurrency rejected
     const badStation = await ctx.__test.invokeTool(
       "pass_settings",
-      {
-        action: "apply",
-        changes: { station: { id: "demo", patch: { maxConcurrentWorktrees: 99 } } },
-      },
+      { action: "apply", changes: { station: { id: "demo", patch: { maxConcurrentWorktrees: 99 } } } },
       { agent: "head-chef", sessionID: "h1" },
     )
     assert.equal(badStation.ok, false)
@@ -458,11 +586,312 @@ test("pass_settings consented apply updates policy, rail, compaction, catalog, j
     assert.equal(cleanup2.controller.state.policy.mode, "triage")
     assert.equal(cleanup2.controller.state.policy.rail.autoRefreshSeconds, 15)
     assert.equal(cleanup2.controller.state.policy.rail.showAgent, false)
-    assert.equal(cleanup2.controller.state.policy.compaction.autoCompactTokens, 200_000)
+    assert.equal(cleanup2.controller.state.policy.compaction.autoCompactTokens, 250_000)
     assert.equal(cleanup2.controller.state.policy.manifestsById.get("demo").maxConcurrentWorktrees, 4)
   } finally {
     if (cleanup) await cleanup()
     if (cleanup2) await cleanup2()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("External policy tamper during consent and concurrent stale proposals are rejected without writing", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, policyPath, settingsPath, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+      enableRpc: true,
+    })
+
+    // Tamper policy.json externally DURING consent verification
+    let tamperOnConsent = true
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => {
+        if (tamperOnConsent) {
+          tamperOnConsent = false
+          const doc = JSON.parse(fs.readFileSync(policyPath, "utf8"))
+          doc.mode = "auto"
+          fs.writeFileSync(policyPath, JSON.stringify(doc, null, 2) + "\n", "utf8")
+          fs.chmodSync(policyPath, 0o600)
+        }
+        return true
+      },
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const res = await ctx.__test.invokeTool(
+      "pass_settings",
+      {
+        action: "apply",
+        changes: { policy: { mode: "triage" }, rail: { autoRefreshSeconds: 20 } },
+      },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, "policy_changed_during_consent")
+    // settings.json was NOT written, and Rail still detects the external tamper!
+    assert.equal(fs.existsSync(settingsPath), false)
+    const railClient = ctx.rpc(RailRpc)
+    await assert.rejects(
+      () => railClient.snapshot({ query: "", offset: 0 }),
+      (err) => err?.type === "policy_denied" && err?.data?.reason === "policy_mismatch",
+    )
+
+    // Restore policy.json to original and test concurrent stale expectedPolicyRev directly
+    const orig = JSON.parse(fs.readFileSync(policyPath, "utf8"))
+    orig.mode = "observe"
+    fs.writeFileSync(policyPath, JSON.stringify(orig, null, 2) + "\n", "utf8")
+    fs.chmodSync(policyPath, 0o600)
+
+    const staleRes = await applySettingsChanges({
+      ctx,
+      state: cleanup.controller.state,
+      changes: { policy: { mode: "triage" } },
+      kitchenHome: sb.kitchenHome,
+      expectedPolicyRev: "0000000000000000000000000000000000000000000000000000000000000000",
+    })
+    assert.equal(staleRes.ok, false)
+    assert.equal(staleRes.reason, "policy_changed_during_consent")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Insecure or symlinked station manifests are rejected before writing", async () => {
+  if (process.platform === "win32") return
+
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, manifestPath, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => true,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    // 1. Group/world-writable manifest rejected
+    fs.chmodSync(manifestPath, 0o666)
+    const insecureRes = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { station: { id: "demo", patch: { maxConcurrentWorktrees: 3 } } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(insecureRes.ok, false)
+    assert.equal(insecureRes.reason, "insecure_manifest_permissions")
+
+    // Restore permissions, then replace manifest with a symlink
+    fs.chmodSync(manifestPath, 0o600)
+    const targetFile = path.join(repo, ".opencode/stations/real-demo.json")
+    fs.renameSync(manifestPath, targetFile)
+    fs.symlinkSync(targetFile, manifestPath)
+
+    const symlinkRes = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { station: { id: "demo", patch: { maxConcurrentWorktrees: 3 } } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(symlinkRes.ok, false)
+    assert.equal(symlinkRes.reason, "unsafe_manifest_file")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Partial multi-scope write failure rolls back all earlier files cleanly", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, policyPath, settingsPath, manifestPath, dbPath } = setupSettingsSandbox(sb)
+    const origPolicy = fs.readFileSync(policyPath, "utf8")
+    const origManifest = fs.readFileSync(manifestPath, "utf8")
+
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+    })
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const origRev = cleanup.controller.state.policy.policyRev
+    let writeCount = 0
+    const failingWriter = (filePath, data, opts) => {
+      writeCount += 1
+      if (writeCount === 3) {
+        throw new Error("simulated disk full on 3rd file")
+      }
+      writeJsonAtomic(filePath, data, opts)
+    }
+
+    const res = await applySettingsChanges({
+      ctx,
+      state: cleanup.controller.state,
+      changes: {
+        rail: { autoRefreshSeconds: 20 },
+        policy: { mode: "triage" },
+        station: { id: "demo", patch: { maxConcurrentWorktrees: 3 } },
+      },
+      kitchenHome: sb.kitchenHome,
+      expectedPolicyRev: origRev,
+      writeFile: failingWriter,
+    })
+
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, "settings_write_failed")
+    assert.equal(res.rolledBack, true)
+
+    // All files restored cleanly and state untouched
+    assert.equal(fs.existsSync(settingsPath), false)
+    assert.equal(fs.readFileSync(policyPath, "utf8"), origPolicy)
+    assert.equal(fs.readFileSync(manifestPath, "utf8"), origManifest)
+    assert.equal(cleanup.controller.state.policy.policyRev, origRev)
+    assert.equal(cleanup.controller.state.policy.mode, "observe")
+    assert.equal(cleanup.controller.state.policy.rail.autoRefreshSeconds, 10)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Worker dynamically reads refreshed state.policy for updated station capacity and jobs", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+    })
+
+    let jobRuns = 0
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => true,
+      jobHandlers: {
+        "new-job": async () => {
+          jobRuns += 1
+          return { ok: true }
+        },
+      },
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    // Submit 2 independent orders targeting capacity-1 station "demo"
+    assert.ok(
+      (
+        await pass.apply({
+          type: "submit",
+          id: "submit:o1",
+          now: t,
+          order: { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "First" }] },
+        })
+      ).ok,
+    )
+    assert.ok(
+      (
+        await pass.apply({
+          type: "submit",
+          id: "submit:o2",
+          now: t,
+          order: { id: "o2", nodes: [{ id: "n1", station: "demo", source: "direct:o2:n1", after: [], brief: "Second" }] },
+        })
+      ).ok,
+    )
+
+    // With capacity=1, only 1 node is admitted
+    const firstAdmit = await cleanup.controller.worker.admitWaitingNodes()
+    assert.equal(firstAdmit.admitted.length, 1)
+
+    // Increase station capacity to 2 and add a job via consented pass_settings
+    const updated = await ctx.__test.invokeTool(
+      "pass_settings",
+      {
+        action: "apply",
+        changes: {
+          station: { id: "demo", patch: { maxConcurrentWorktrees: 2 } },
+          jobs: [
+            {
+              root: repo,
+              stations: ["demo"],
+              job: {
+                id: "new-job",
+                kind: "deterministic",
+                cron: "* * * * *",
+                zone: "UTC",
+                paused: false,
+                catchupMs: 600_000,
+              },
+            },
+          ],
+        },
+      },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(updated.ok, true)
+
+    // Without restarting, worker immediately sees capacity=2 and admits the 2nd node!
+    const secondAdmit = await cleanup.controller.worker.admitWaitingNodes()
+    assert.equal(secondAdmit.admitted.length, 1)
+    assert.equal(secondAdmit.admitted[0].orderId, "o2")
+
+    // First tick initializes schedule cursor for newly added job; advancing 1 minute makes it due and runs it
+    await cleanup.controller.worker.tick()
+    t += 60_000
+    await cleanup.controller.worker.tick()
+    assert.ok(jobRuns >= 1, "worker must schedule and run newly added job from refreshed state.policy")
+  } finally {
+    if (cleanup) await cleanup()
     if (pass) await pass.close()
     sb.cleanup()
   }
