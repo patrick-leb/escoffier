@@ -1,4 +1,4 @@
-import { For, Show, createMemo, createSignal, onCleanup } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
   COLUMN_LABELS,
@@ -7,6 +7,7 @@ import {
   findCardById,
   formatElapsed,
   formatFreshness,
+  formatStationsTabLabel,
   formatTimestamp,
   getPaginationInfo,
   getQueryMode,
@@ -15,7 +16,7 @@ import {
   groupCardsByColumn,
   isPaginatedSnapshot,
   resolveRailTheme,
-  summarizeStations,
+  scrollContainerToItem,
   truncateText,
 } from "../model.js"
 import { OrderDetail } from "./OrderDetail.tsx"
@@ -81,7 +82,6 @@ export function RailBoard(props: RailBoardProps) {
   const settings = createMemo(() => snapshot()?.settings)
   const activeView = createMemo(() => railState().view ?? "board")
   const stations = createMemo(() => snapshot()?.stations ?? null)
-  const stationSummary = createMemo(() => summarizeStations(stations()))
   const grouped = createMemo(() => groupCardsByColumn(snapshot()?.cards ?? []))
   const queryMode = createMemo(() => getQueryMode(railState().query))
   const badges = createMemo(() => countApprovalsAndBlocked(snapshot()?.cards ?? []))
@@ -106,6 +106,48 @@ export function RailBoard(props: RailBoardProps) {
       ? findCardById(snapshot()?.cards ?? [], railState().selection?.detailCardId)
       : null,
   )
+
+  const columnScrollRefs = new Map<string, any>()
+  const cardRefs = new Map<string, any>()
+
+  createEffect(() => {
+    if (activeView() !== "board" || detailCard()) return
+    const sel = railState().selection
+    const col = sel?.column ?? "orders"
+    const cards = grouped()[col as "orders" | "cooking" | "served"] ?? []
+    const colCount = layout().columnCount
+    void colCount
+    if (cards.length === 0) return
+    const clampedIdx = Math.max(0, Math.min(cards.length - 1, sel?.index ?? 0))
+    const card = cards[clampedIdx]
+    if (!card) return
+
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const syncScroll = () => {
+      if (cancelled) return
+      const scrollEl = columnScrollRefs.get(col)
+      const cardEl = cardRefs.get(`${col}:${card.id}`)
+      scrollContainerToItem(scrollEl, cardEl, {
+        isFirst: clampedIdx === 0,
+        isLast: clampedIdx === cards.length - 1,
+      })
+    }
+
+    syncScroll()
+    queueMicrotask(syncScroll)
+    timer = setTimeout(syncScroll, 0)
+    if (timer && typeof (timer as any).unref === "function") {
+      ;(timer as any).unref()
+    }
+    onCleanup(() => {
+      cancelled = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    })
+  })
 
   async function openSearchPrompt() {
     const current = railState().query === "*" ? "" : railState().query
@@ -278,7 +320,27 @@ export function RailBoard(props: RailBoardProps) {
         },
       },
       {
+        bind: "home",
+        run: () => {
+          if (activeView() === "stations") {
+            props.controller.navigateStation("first")
+          } else {
+            props.controller.navigate("first")
+          }
+        },
+      },
+      {
         bind: "shift+g",
+        run: () => {
+          if (activeView() === "stations") {
+            props.controller.navigateStation("last")
+          } else {
+            props.controller.navigate("last")
+          }
+        },
+      },
+      {
+        bind: "end",
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("last")
@@ -441,8 +503,17 @@ export function RailBoard(props: RailBoardProps) {
     const stationsText = () =>
       card.stations.length > 0 ? card.stations.join(", ") : "no stations"
 
+    const cardKey = `${col}:${card.id}`
+    onCleanup(() => {
+      cardRefs.delete(cardKey)
+    })
+
     return (
       <box
+        ref={(el: any) => {
+          if (el) cardRefs.set(cardKey, el)
+          else cardRefs.delete(cardKey)
+        }}
         flexDirection="column"
         paddingLeft={1}
         paddingRight={1}
@@ -504,6 +575,10 @@ export function RailBoard(props: RailBoardProps) {
     const cards = () => grouped()[col as "orders" | "cooking" | "served"] ?? []
     const totalColCount = () => snapshot()?.counts?.[col] ?? cards().length
 
+    onCleanup(() => {
+      columnScrollRefs.delete(col)
+    })
+
     return (
       <box
         flexDirection="column"
@@ -538,7 +613,15 @@ export function RailBoard(props: RailBoardProps) {
             </box>
           }
         >
-          <scrollbox flexGrow={1} flexDirection="column" paddingTop={1}>
+          <scrollbox
+            ref={(el: any) => {
+              if (el) columnScrollRefs.set(col, el)
+              else columnScrollRefs.delete(col)
+            }}
+            flexGrow={1}
+            flexDirection="column"
+            paddingTop={1}
+          >
             <For each={cards()}>
               {(card, idx) => renderCard(card, col, idx(), colWidth)}
             </For>
@@ -584,7 +667,7 @@ export function RailBoard(props: RailBoardProps) {
             onMouseUp={() => props.controller.setView("stations")}
           >
             <text fg={activeView() === "stations" ? colors().textSelection : colors().textMuted}>
-              {stations() !== null ? `Stations (${stationSummary().total})` : "Stations"}
+              {formatStationsTabLabel(stations())}
             </text>
           </box>
           <Show when={activeView() === "board"}>

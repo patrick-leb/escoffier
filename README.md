@@ -45,7 +45,7 @@ The [offline labs](docs/offline.md) run implementation code. The handbook tests 
 
 `opencode-escoffier` targets Node.js `^22.15.0 || >=24` (22.15 or newer within 22, or 24 and later) and pins `@opencode/plugin@2.5.1`.
 
-The SQLite driver was probed on Node 24.1.0 and in OpenCode 2.5.1 with embedded Bun 1.4.4. The assembled plugin passed the native load test on OpenCode 2.5.1. Other host versions have not been verified. See [storage requirements](docs/recovery.md#pass-will-not-open).
+The SQLite driver was probed on Node 24.1.0 and in OpenCode 2.5.1 with embedded Bun 1.4.4. Full assembled-plugin activation passed the native load test on OpenCode 2.5.1; OpenCode 2.6.7 passed native smoke tests for packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery only. Full activation on other host versions has not been verified. See [storage requirements](docs/recovery.md#pass-will-not-open).
 
 From the repository root, with a supported Node.js version:
 

@@ -1,5 +1,7 @@
 export const RAIL_PAGE_SIZE = 60
 export const RAIL_MAX_QUERY_LENGTH = 256
+export const RAIL_MAX_STATIONS = 256
+export const RAIL_STATIONS_CAP_NOTICE = "Showing first 256 stations; more may exist"
 
 export const RAIL_COLUMNS = Object.freeze(["orders", "cooking", "served"])
 export const RAIL_VIEWS = Object.freeze(["board", "stations"])
@@ -250,6 +252,10 @@ export function parseRailNavigationInput(input) {
   return { view: "board", ...parseRailCommandInput(input) }
 }
 
+export function isStationsCapped(stations) {
+  return Array.isArray(stations) && stations.length >= RAIL_MAX_STATIONS
+}
+
 export function summarizeStations(stations) {
   const summary = {
     total: 0,
@@ -260,9 +266,11 @@ export function summarizeStations(stations) {
     held: 0,
     blocked: 0,
     needsApproval: 0,
+    capped: false,
   }
   if (!Array.isArray(stations)) return summary
   summary.total = stations.length
+  summary.capped = stations.length >= RAIL_MAX_STATIONS
   for (const st of stations) {
     if (!st) continue
     if (st.status === "idle") {
@@ -277,6 +285,133 @@ export function summarizeStations(stations) {
     if (st.needsApproval) summary.needsApproval += 1
   }
   return summary
+}
+
+export function formatStationCount(count, capped = false) {
+  return `${asNonNegativeInt(count, 0)}${capped ? "+" : ""}`
+}
+
+export function formatStationsTabLabel(stations) {
+  if (!Array.isArray(stations)) return "Stations"
+  const s = summarizeStations(stations)
+  return `Stations (${formatStationCount(s.total, s.capped)})`
+}
+
+export function formatSidebarStationLine(summary) {
+  const s = summary ?? summarizeStations(null)
+  if (s.total === 0) return "Pass stations: none registered"
+  const suffix = s.capped ? "+" : ""
+  if (s.active === 0) return `Pass stations: ${s.total}${suffix} Pass idle`
+  const activePart = s.cooking > 0 ? `${s.cooking}${suffix} cooking` : `${s.active}${suffix} in Pass`
+  const blockedPart = s.blocked > 0 ? ` · ${s.blocked}${suffix} blocked` : ""
+  return `Pass stations: ${activePart} · ${s.idle}${suffix} Pass idle${blockedPart}`
+}
+
+export function computeScrollTopForItem({
+  itemTop,
+  itemHeight,
+  viewportHeight,
+  scrollTop = 0,
+  scrollHeight = 0,
+  isFirst = false,
+  isLast = false,
+} = {}) {
+  const safeViewport = typeof viewportHeight === "number" && Number.isFinite(viewportHeight) ? viewportHeight : 0
+  if (safeViewport <= 0) return 0
+  const safeTop = typeof itemTop === "number" && Number.isFinite(itemTop) ? itemTop : 0
+  const safeHeight = typeof itemHeight === "number" && Number.isFinite(itemHeight) && itemHeight > 0 ? itemHeight : 1
+  const safeScrollTop = typeof scrollTop === "number" && Number.isFinite(scrollTop) && scrollTop > 0 ? scrollTop : 0
+  const safeScrollHeight =
+    typeof scrollHeight === "number" && Number.isFinite(scrollHeight) && scrollHeight > 0
+      ? scrollHeight
+      : Math.max(safeViewport, safeTop + safeHeight)
+  const maxScroll = Math.max(0, safeScrollHeight - safeViewport)
+  const clamp = (v) => Math.max(0, Math.min(maxScroll, v))
+  const itemBottom = safeTop + safeHeight
+
+  if (isFirst && safeTop <= safeScrollTop) {
+    return 0
+  }
+
+  if (safeHeight >= safeViewport) {
+    if (safeTop < safeScrollTop || safeTop >= safeScrollTop + safeViewport || (itemBottom > safeScrollTop + safeViewport && safeTop > safeScrollTop)) {
+      return clamp(safeTop)
+    }
+    return clamp(safeScrollTop)
+  }
+
+  if (isLast && itemBottom > safeScrollTop + safeViewport) {
+    return maxScroll
+  }
+  if (safeTop < safeScrollTop) {
+    return clamp(safeTop)
+  }
+  if (itemBottom > safeScrollTop + safeViewport) {
+    return clamp(itemBottom - safeViewport)
+  }
+  return clamp(safeScrollTop)
+}
+
+export function scrollContainerToItem(scrollbox, itemEl, { isFirst = false, isLast = false } = {}) {
+  if (!scrollbox || !itemEl) return null
+  const viewportHeight =
+    typeof scrollbox.viewport?.height === "number" && scrollbox.viewport.height > 0
+      ? scrollbox.viewport.height
+      : typeof scrollbox.height === "number" && scrollbox.height > 0
+        ? scrollbox.height
+        : 0
+  if (viewportHeight <= 0) return null
+
+  const currentScrollTop =
+    typeof scrollbox.scrollTop === "number" && Number.isFinite(scrollbox.scrollTop) && scrollbox.scrollTop > 0
+      ? scrollbox.scrollTop
+      : 0
+
+  if (typeof itemEl.y !== "number" || !Number.isFinite(itemEl.y)) return null
+  let itemTop
+  if (typeof scrollbox.content?.y === "number" && Number.isFinite(scrollbox.content.y)) {
+    itemTop = itemEl.y - scrollbox.content.y
+  } else {
+    const viewportY =
+      typeof scrollbox.viewport?.y === "number" && Number.isFinite(scrollbox.viewport.y)
+        ? scrollbox.viewport.y
+        : typeof scrollbox.y === "number" && Number.isFinite(scrollbox.y)
+          ? scrollbox.y
+          : 0
+    itemTop = currentScrollTop + (itemEl.y - viewportY)
+  }
+
+  const itemHeight =
+    typeof itemEl.height === "number" && Number.isFinite(itemEl.height) && itemEl.height > 0
+      ? itemEl.height
+      : 1
+
+  const scrollHeight =
+    typeof scrollbox.scrollHeight === "number" && Number.isFinite(scrollbox.scrollHeight) && scrollbox.scrollHeight > 0
+      ? scrollbox.scrollHeight
+      : typeof scrollbox.content?.height === "number" && Number.isFinite(scrollbox.content.height) && scrollbox.content.height > 0
+        ? scrollbox.content.height
+        : Math.max(viewportHeight, itemTop + itemHeight)
+
+  const nextScrollTop = computeScrollTopForItem({
+    itemTop,
+    itemHeight,
+    viewportHeight,
+    scrollTop: currentScrollTop,
+    scrollHeight,
+    isFirst,
+    isLast,
+  })
+
+  if (nextScrollTop !== currentScrollTop) {
+    if (typeof scrollbox.scrollTo === "function") {
+      scrollbox.scrollTo(nextScrollTop)
+    } else {
+      scrollbox.scrollTop = nextScrollTop
+    }
+    return { scrolled: true, scrollTop: nextScrollTop }
+  }
+  return { scrolled: false, scrollTop: currentScrollTop }
 }
 
 export function filterStations(stations, filter = "all") {

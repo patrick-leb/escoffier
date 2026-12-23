@@ -1,8 +1,10 @@
 import { createMemo, createSignal, onCleanup, Show } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
+  RAIL_STATIONS_CAP_NOTICE,
   countApprovalsAndBlocked,
   formatElapsed,
+  formatSidebarStationLine,
   getStaleState,
   isPaginatedSnapshot,
   resolveRailTheme,
@@ -43,14 +45,7 @@ export function SidebarSection(props: SidebarSectionProps) {
   const settings = createMemo(() => snapshot()?.settings)
   const stations = createMemo(() => snapshot()?.stations ?? null)
   const stationSummary = createMemo(() => summarizeStations(stations()))
-  const stationLine = createMemo(() => {
-    const s = stationSummary()
-    if (s.total === 0) return "Pass stations: none registered"
-    if (s.active === 0) return `Pass stations: ${s.total} Pass idle`
-    const activePart = s.cooking > 0 ? `${s.cooking} cooking` : `${s.active} reserved`
-    const blockedPart = s.blocked > 0 ? ` · ${s.blocked} blocked` : ""
-    return `Pass stations: ${activePart} · ${s.idle} Pass idle${blockedPart}`
-  })
+  const stationLine = createMemo(() => formatSidebarStationLine(stationSummary()))
   const badges = createMemo(() => countApprovalsAndBlocked(snapshot()?.cards ?? []))
   const isPaginated = createMemo(() => isPaginatedSnapshot(snapshot(), railState().offset))
   const stale = createMemo(() =>
@@ -156,6 +151,11 @@ export function SidebarSection(props: SidebarSectionProps) {
               >
                 {truncateText(stationLine(), 34)}
               </text>
+              <Show when={stationSummary().capped}>
+                <text fg={colors().warning}>
+                  {RAIL_STATIONS_CAP_NOTICE}
+                </text>
+              </Show>
             </Show>
 
             <Show when={showApprovalAccent()}>

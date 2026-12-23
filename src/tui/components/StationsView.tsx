@@ -1,14 +1,17 @@
-import { For, Show, createMemo } from "solid-js"
+import { For, Show, createEffect, createMemo, onCleanup } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
   ASSIGNMENT_STATUS_LABELS,
   RAIL_STATION_FILTERS,
+  RAIL_STATIONS_CAP_NOTICE,
   STATION_STATUS_LABELS,
   filterStations,
   formatCapacity,
   formatCapacityPips,
   formatElapsed,
+  formatStationCount,
   resolveRailTheme,
+  scrollContainerToItem,
   summarizeStations,
   truncateText,
 } from "../model.js"
@@ -46,12 +49,50 @@ export function StationsView(props: StationsViewProps) {
   const visible = createMemo(() => filterStations(props.stations ?? [], props.filter))
   const contentWidth = createMemo(() => Math.max(28, props.width - 6))
   const isNarrow = createMemo(() => props.width < 68)
+  let scrollRef: any = null
+  const rowRefs = new Map<string, any>()
+
+  createEffect(() => {
+    const list = visible()
+    const idx = props.selectedIndex
+    const filter = props.filter
+    void filter
+    if (list.length === 0) return
+    const clampedIdx = Math.max(0, Math.min(list.length - 1, idx))
+    const station = list[clampedIdx]
+    if (!station) return
+
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const syncScroll = () => {
+      if (cancelled) return
+      const rowEl = rowRefs.get(station.id)
+      scrollContainerToItem(scrollRef, rowEl, {
+        isFirst: clampedIdx === 0,
+        isLast: clampedIdx === list.length - 1,
+      })
+    }
+
+    syncScroll()
+    queueMicrotask(syncScroll)
+    timer = setTimeout(syncScroll, 0)
+    if (timer && typeof (timer as any).unref === "function") {
+      ;(timer as any).unref()
+    }
+    onCleanup(() => {
+      cancelled = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    })
+  })
 
   function filterLabel(filterId: string) {
     const s = summary()
-    if (filterId === "active") return `In Pass (${s.active})`
-    if (filterId === "idle") return `Pass idle (${s.idle})`
-    return `All (${s.total})`
+    if (filterId === "active") return `In Pass (${formatStationCount(s.active, s.capped)})`
+    if (filterId === "idle") return `Pass idle (${formatStationCount(s.idle, s.capped)})`
+    return `All (${formatStationCount(s.total, s.capped)})`
   }
 
   return (
@@ -103,19 +144,29 @@ export function StationsView(props: StationsViewProps) {
             gap={1}
           >
             <box flexDirection="row" gap={2}>
-              <text fg={colors().textBase}>{`Registered: ${summary().total}`}</text>
-              <text fg={summary().cooking > 0 ? colors().info : colors().textMuted}>
-                {`Cooking: ${summary().cooking}`}
+              <text fg={colors().textBase}>
+                {`Registered: ${formatStationCount(summary().total, summary().capped)}`}
               </text>
-              <text fg={colors().textMuted}>{`Pass idle: ${summary().idle}`}</text>
+              <text fg={summary().cooking > 0 ? colors().info : colors().textMuted}>
+                {`Cooking: ${formatStationCount(summary().cooking, summary().capped)}`}
+              </text>
+              <text fg={colors().textMuted}>
+                {`Pass idle: ${formatStationCount(summary().idle, summary().capped)}`}
+              </text>
               <Show when={summary().queued > 0}>
-                <text fg={colors().textBase}>{`Queued: ${summary().queued}`}</text>
+                <text fg={colors().textBase}>
+                  {`Queued: ${formatStationCount(summary().queued, summary().capped)}`}
+                </text>
               </Show>
               <Show when={summary().held > 0}>
-                <text fg={colors().warning}>{`Held: ${summary().held}`}</text>
+                <text fg={colors().warning}>
+                  {`Held: ${formatStationCount(summary().held, summary().capped)}`}
+                </text>
               </Show>
               <Show when={summary().blocked > 0}>
-                <text fg={colors().error}>{`Blocked: ${summary().blocked}`}</text>
+                <text fg={colors().error}>
+                  {`Blocked: ${formatStationCount(summary().blocked, summary().capped)}`}
+                </text>
               </Show>
             </box>
 
@@ -144,6 +195,12 @@ export function StationsView(props: StationsViewProps) {
             Pass reservations only — occupancy and Pass-idle status reflect Pass ledger reservations, not board-wide availability.
           </text>
 
+          <Show when={summary().capped}>
+            <box paddingLeft={1} paddingRight={1} backgroundColor={colors().warningBg}>
+              <text fg={colors().warning}>{`▲ ${RAIL_STATIONS_CAP_NOTICE}`}</text>
+            </box>
+          </Show>
+
           {/* Stations list */}
           <Show
             when={visible().length > 0}
@@ -159,16 +216,30 @@ export function StationsView(props: StationsViewProps) {
               >
                 <text fg={colors().textBase}>
                   {props.filter === "active"
-                    ? `All ${summary().total} registered station${summary().total === 1 ? " is" : "s are"} currently Pass-idle (no Pass reservations).`
-                    : `All ${summary().total} registered station${summary().total === 1 ? " is" : "s are"} currently active in Pass.`}
+                    ? summary().capped
+                      ? `All ${summary().total} shown stations are currently Pass-idle (no Pass reservations). ${RAIL_STATIONS_CAP_NOTICE}.`
+                      : `All ${summary().total} registered station${summary().total === 1 ? " is" : "s are"} currently Pass-idle (no Pass reservations).`
+                    : summary().capped
+                      ? `All ${summary().total} shown stations are currently active in Pass. ${RAIL_STATIONS_CAP_NOTICE}.`
+                      : `All ${summary().total} registered station${summary().total === 1 ? " is" : "s are"} currently active in Pass.`}
                 </text>
                 <text fg={colors().textMuted}>Press f or 1 to show all stations.</text>
               </box>
             }
           >
-            <scrollbox flexGrow={1} flexDirection="column" gap={1}>
+            <scrollbox
+              ref={(el: any) => {
+                scrollRef = el
+              }}
+              flexGrow={1}
+              flexDirection="column"
+              gap={1}
+            >
               <For each={visible()}>
                 {(station, idx) => {
+                  onCleanup(() => {
+                    rowRefs.delete(station.id)
+                  })
                   const isSelected = () => idx() === props.selectedIndex
                   const highlightApproval = () =>
                     Boolean(props.settings?.highlightApprovals ?? true) && Boolean(station.needsApproval)
@@ -192,6 +263,10 @@ export function StationsView(props: StationsViewProps) {
 
                   return (
                     <box
+                      ref={(el: any) => {
+                        if (el) rowRefs.set(station.id, el)
+                        else rowRefs.delete(station.id)
+                      }}
                       flexDirection="column"
                       paddingLeft={1}
                       paddingRight={1}

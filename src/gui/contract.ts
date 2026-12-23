@@ -1,6 +1,7 @@
 export const RAIL_RPC_ID = "escoffier.rail"
 export const RAIL_RPC_METHOD = "snapshot"
 export const RAIL_PAGE_SIZE = 60
+export const RAIL_MAX_STATIONS = 256
 
 export const RAIL_COLUMNS = ["orders", "cooking", "served"] as const
 export type RailColumn = (typeof RAIL_COLUMNS)[number]
