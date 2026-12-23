@@ -8,6 +8,7 @@ import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_ASSIGNMENT_STATUSES,
   RAIL_COLUMNS,
+  RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
   RAIL_RPC_ID,
   RAIL_RPC_METHOD,
@@ -61,6 +62,7 @@ test("RPC contract constants match the server RailRpc specification", () => {
   assert.equal(RAIL_RPC_ID, "escoffier.rail")
   assert.equal(RAIL_RPC_METHOD, "snapshot")
   assert.equal(RAIL_PAGE_SIZE, 60)
+  assert.equal(RAIL_MAX_STATIONS, 256)
   assert.deepEqual(RAIL_COLUMNS, ["orders", "cooking", "served"])
 
   assert.deepEqual(buildSnapshotInput("", 0), { query: "", offset: 0 })

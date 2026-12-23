@@ -11,7 +11,7 @@
   2. Connect OpenCode Desktop 2.6.7 to that trusted server and open the registered project root.
   3. When Desktop prompts to enable **Escoffier Rail**, verify the trust prompt requests **`server-rpc` only** (never `server-write` or other privileged capabilities) and matches the expected plugin source.
   4. Click **Open Rail** or **Stations** in the sidebar summary, or run **Escoffier: Toggle Rail** (`/rail`) or **Escoffier: Open Stations**. When the Desktop panel is filtered or in history mode, the sidebar labels it accordingly (`Escoffier Rail (Filtered)` / `Escoffier Rail (History)`).
-- **OpenCode Terminal (TUI):** Exported via `./tui` (`escoffier.tui`). Run `/rail` (aliases `/board`, `/orders`)—with an optional query such as `/rail *` or `/rail <text>`—to open the full read-only board. A collapsible **sidebar** summary (`sidebar.content`) shows live Rail counts independently from the `/rail` board's search, history or pagination state. Palette commands also include **Open Escoffier Rail**, **Toggle Escoffier Rail sidebar** and **Refresh Escoffier Rail**.
+- **OpenCode Terminal (TUI):** Exported via `./tui` (`escoffier.tui`). Run `/rail` (aliases `/board`, `/orders`)—with an optional query such as `/rail *`, `/rail <text>` or `/rail stations`—or `/stations` to open the full read-only board or Stations view. A collapsible **sidebar** summary (`sidebar.content`) shows live Rail counts and Pass station status independently from the `/rail` board's search, history or pagination state. Palette commands also include **Open Escoffier Rail**, **Toggle Escoffier Rail sidebar** and **Refresh Escoffier Rail**.
 - **No mobile support promised:** No mobile Rail support is promised (the Desktop panel also returns empty for `mobile` placement). From a paired mobile client, ask Head Chef for [`pass_status` or `pass_briefing`](tools.md#read-status) instead.
 
 ### Static, native smoke vs live Desktop verification
@@ -50,9 +50,11 @@ Display options only control presentation of those fields: `showAgent` toggles t
 
 ## Live Stations
 
-The `escoffier.rail` snapshot also projects a read-only `stations` inventory seeded from validated policy and manifests (including idle stations), surfaced in OpenCode Desktop via the **Stations** tab (`Stations (N)`), the sidebar **Stations** button, and the **Escoffier: Open Stations** command.
+The `escoffier.rail` snapshot also projects a read-only `stations` inventory seeded from validated policy and manifests (including idle stations). In **OpenCode Desktop (GUI)**, open it via the **Stations** tab (`Stations (N)` or `Stations (256+)`), the sidebar **Stations** button, or the **Escoffier: Open Stations** command, and filter by **All**, **In Pass** or **Pass idle**. In **OpenCode Terminal (TUI)**, run `/stations` or `/rail stations`, press `Tab` or `s` inside `/rail` to switch between **Orders** and **Stations**, and filter with `f` or `1` / `2` / `3` (`All`, `In Pass`, `Pass idle`).
 
 - **Station statuses:** `blocked`, `cooking`, `held`, `queued`, `idle` (sorted by urgency, then station ID).
+- **Queued semantics (`in Pass`):** Stations with queued Pass work and no active cooking or slot reservations report status `queued` (`activeCount: 0`, `queuedCount > 0`). They appear under **In Pass** and are summarized in the sidebar as **`in Pass`** (not `reserved`). Occupancy and `Pass idle` status reflect Pass ledger reservations and queued work only, not board-wide availability.
+- **256-station cap:** Snapshots return at most **256 stations** (`RAIL_MAX_STATIONS = 256`). When 256 stations are returned, both Desktop GUI and Terminal TUI display bounded counts (`256+`, `first 256` / `shown`) and an explicit cap notice (`Showing first 256 stations; more may exist`) across the sidebar, Stations tab label, summary counts, filter controls and empty-filter messages so bounded inventory is never presented as an exact total.
 - **Station fields:** `id`, `status`, `agent` (nullable), `capacity` (nullable), `activeCount`, `queuedCount`, `needsApproval`, `blocked` and `active` assignments (`{orderId, nodeId, status, agent, updatedAt, needsApproval, blocked}`).
 - **Same privacy and read-only contract:** Stations expose no sources, task records, dependency links, session bindings, raw briefs or mutation controls.
 
@@ -69,15 +71,17 @@ The `escoffier.rail` snapshot also projects a read-only `stations` inventory see
 
 | Keys | Action |
 |---|---|
-| `left` / `h`, `right` / `l` | Previous / next column |
-| `1`, `2`, `3` | Jump to `Orders`, `Cooking` or `Served` column |
-| `down` / `j`, `up` / `k` | Next / previous card |
-| `g` / `Shift+G` | First / last card in the current column |
-| `Enter` / `Space` | Open or close the selected card detail view |
-| `/` | Open search prompt |
-| `Shift+H` | Toggle full history (`*`) vs live board |
-| `c` | Clear search and return to the live board |
-| `[` / `PageUp`, `]` / `PageDown` | Previous / next page (60 cards per page) |
+| `Tab` / `s` | Switch between the Rail board (`Orders`) and `Stations` view |
+| `f` | Cycle `Stations` filter (`All` / `In Pass` / `Pass idle`) in `Stations` view |
+| `left` / `h`, `right` / `l` | Previous / next column (board view) |
+| `1`, `2`, `3` | Jump to `Orders`, `Cooking` or `Served` column (board view), or filter `All`, `In Pass` or `Pass idle` (`Stations` view) |
+| `down` / `j`, `up` / `k` | Next / previous card or station (scrolls viewport to keep the selected item visible) |
+| `g` / `Home`, `Shift+G` / `End` | First / last card in the current column, or first / last station in `Stations` view |
+| `Enter` / `Space` | Open or close the selected card detail view (board view) |
+| `/` | Open search prompt (switches to board view if in `Stations`) |
+| `Shift+H` | Toggle full history (`*`) vs live board (switches to board view if in `Stations`) |
+| `c` | Clear search and return to the live board, or reset the `Stations` filter to `All` |
+| `[` / `PageUp`, `]` / `PageDown` | Previous / next page (60 cards per page, board view) |
 | `r` | Manual refresh |
 | `Esc` / `q` | Close detail view, or exit the Rail board |
 

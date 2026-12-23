@@ -2,9 +2,12 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import {
   DEFAULT_RAIL_SETTINGS,
+  RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
+  RAIL_STATIONS_CAP_NOTICE,
   clampSelection,
   clampStationIndex,
+  computeScrollTopForItem,
   countApprovalsAndBlocked,
   createInitialSelection,
   filterStations,
@@ -13,6 +16,9 @@ import {
   formatElapsed,
   formatFreshness,
   formatRpcError,
+  formatSidebarStationLine,
+  formatStationCount,
+  formatStationsTabLabel,
   formatTimestamp,
   getPaginationInfo,
   getQueryMode,
@@ -22,6 +28,7 @@ import {
   getStaleThresholdMs,
   groupCardsByColumn,
   isPaginatedSnapshot,
+  isStationsCapped,
   locationScopeKey,
   moveSelection,
   moveStationIndex,
@@ -30,6 +37,7 @@ import {
   parseRailNavigationInput,
   resolveLocationRef,
   resolveRailTheme,
+  scrollContainerToItem,
   selectCardById,
   summarizeStations,
   truncateText,
@@ -348,6 +356,7 @@ test("stations model: normalizes unknown/empty/live stations, summarizes, filter
     held: 0,
     blocked: 0,
     needsApproval: 0,
+    capped: false,
   })
 
   // Invalid stations field -> throws
@@ -431,6 +440,7 @@ test("stations model: normalizes unknown/empty/live stations, summarizes, filter
     held: 0,
     blocked: 1,
     needsApproval: 1,
+    capped: false,
   })
 
   assert.equal(filterStations(snap.stations, "all").length, 3)
@@ -472,4 +482,160 @@ test("stations model: normalizes unknown/empty/live stations, summarizes, filter
   assert.deepEqual(parseRailNavigationInput("  STATIONS "), { view: "stations", query: "", offset: 0 })
   assert.deepEqual(parseRailNavigationInput("history"), { view: "board", query: "*", offset: 0 })
   assert.deepEqual(parseRailNavigationInput("ORD-1"), { view: "board", query: "ORD-1", offset: 0 })
+})
+
+test("stations cap (256+) and queued-only sidebar wording", () => {
+  assert.equal(RAIL_MAX_STATIONS, 256)
+  assert.match(RAIL_STATIONS_CAP_NOTICE, /256/)
+
+  assert.equal(isStationsCapped(null), false)
+  assert.equal(isStationsCapped(Array.from({ length: 255 }, (_, i) => ({ id: `s-${i}`, status: "idle" }))), false)
+
+  const cappedStations = Array.from({ length: RAIL_MAX_STATIONS }, (_, i) => ({
+    id: `st-${i}`,
+    status: i === 0 ? "queued" : "idle",
+    active: [],
+    queuedCount: i === 0 ? 2 : 0,
+    needsApproval: false,
+    blocked: false,
+  }))
+  assert.equal(isStationsCapped(cappedStations), true)
+
+  const cappedSummary = summarizeStations(cappedStations)
+  assert.equal(cappedSummary.capped, true)
+  assert.equal(cappedSummary.total, 256)
+  assert.equal(cappedSummary.active, 1)
+  assert.equal(cappedSummary.queued, 1)
+  assert.equal(cappedSummary.idle, 255)
+
+  assert.equal(formatStationCount(4, false), "4")
+  assert.equal(formatStationCount(256, true), "256+")
+  assert.equal(formatStationsTabLabel(null), "Stations")
+  assert.equal(formatStationsTabLabel([{ id: "a", status: "idle" }]), "Stations (1)")
+  assert.equal(formatStationsTabLabel(cappedStations), "Stations (256+)")
+
+  // Queued-only active stations use "in Pass" rather than "reserved"
+  assert.equal(formatSidebarStationLine(summarizeStations([])), "Pass stations: none registered")
+  assert.equal(
+    formatSidebarStationLine(summarizeStations([{ id: "a", status: "idle" }])),
+    "Pass stations: 1 Pass idle",
+  )
+  assert.equal(
+    formatSidebarStationLine(
+      summarizeStations([
+        { id: "q1", status: "queued" },
+        { id: "i1", status: "idle" },
+      ]),
+    ),
+    "Pass stations: 1 in Pass · 1 Pass idle",
+  )
+  assert.equal(
+    formatSidebarStationLine(cappedSummary),
+    "Pass stations: 1+ in Pass · 255+ Pass idle",
+  )
+  assert.equal(
+    formatSidebarStationLine(
+      summarizeStations([
+        { id: "c1", status: "cooking" },
+        { id: "b1", status: "blocked" },
+        { id: "i1", status: "idle" },
+      ]),
+    ),
+    "Pass stations: 1 cooking · 1 Pass idle · 1 blocked",
+  )
+})
+
+test("viewport-following scroll helpers keep selected item in view across navigation", () => {
+  // Invalid viewport
+  assert.equal(computeScrollTopForItem({ itemTop: 10, itemHeight: 4, viewportHeight: 0 }), 0)
+
+  // Already visible -> no change
+  assert.equal(
+    computeScrollTopForItem({ itemTop: 6, itemHeight: 4, viewportHeight: 12, scrollTop: 4, scrollHeight: 40 }),
+    4,
+  )
+
+  // Below viewport -> scroll down to bottom of item
+  assert.equal(
+    computeScrollTopForItem({ itemTop: 14, itemHeight: 4, viewportHeight: 12, scrollTop: 4, scrollHeight: 40 }),
+    6,
+  )
+
+  // Above viewport -> scroll up to top of item
+  assert.equal(
+    computeScrollTopForItem({ itemTop: 2, itemHeight: 4, viewportHeight: 12, scrollTop: 8, scrollHeight: 40 }),
+    2,
+  )
+
+  // First item with top padding snaps to 0
+  assert.equal(
+    computeScrollTopForItem({
+      itemTop: 1,
+      itemHeight: 4,
+      viewportHeight: 12,
+      scrollTop: 5,
+      scrollHeight: 40,
+      isFirst: true,
+    }),
+    0,
+  )
+
+  // Last item below viewport snaps to maxScroll
+  assert.equal(
+    computeScrollTopForItem({
+      itemTop: 34,
+      itemHeight: 4,
+      viewportHeight: 12,
+      scrollTop: 10,
+      scrollHeight: 40,
+      isLast: true,
+    }),
+    28,
+  )
+
+  // Oversized item taller than viewport aligns to itemTop
+  assert.equal(
+    computeScrollTopForItem({ itemTop: 12, itemHeight: 20, viewportHeight: 10, scrollTop: 0, scrollHeight: 40 }),
+    12,
+  )
+
+  // scrollContainerToItem with content.y and scrollTo()
+  assert.equal(scrollContainerToItem(null, { y: 10, height: 4 }), null)
+  assert.equal(scrollContainerToItem({ viewport: { height: 10 } }, { y: "bad" }), null)
+
+  let calledWith = null
+  const sbWithScrollTo = {
+    viewport: { height: 10, y: 2 },
+    content: { y: 2, height: 30 },
+    scrollTop: 0,
+    scrollHeight: 30,
+    scrollTo(next) {
+      calledWith = next
+      this.scrollTop = next
+    },
+  }
+  assert.deepEqual(scrollContainerToItem(sbWithScrollTo, { y: 14, height: 4 }), {
+    scrolled: true,
+    scrollTop: 6,
+  })
+  assert.equal(calledWith, 6)
+
+  // Already in view -> scrolled: false
+  assert.deepEqual(scrollContainerToItem(sbWithScrollTo, { y: 14, height: 4 }), {
+    scrolled: false,
+    scrollTop: 6,
+  })
+
+  // Fallback without content.y or scrollTo (direct scrollTop assignment)
+  const sbFallback = {
+    height: 10,
+    y: 5,
+    scrollTop: 8,
+    scrollHeight: 30,
+  }
+  assert.deepEqual(scrollContainerToItem(sbFallback, { y: 3, height: 3 }), {
+    scrolled: true,
+    scrollTop: 6,
+  })
+  assert.equal(sbFallback.scrollTop, 6)
 })

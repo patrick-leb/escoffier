@@ -54,13 +54,22 @@ test("TUI plugin contract checks (CI-safe): exports ./tui, isolates sidebar live
   assert.match(boardSrc, /page-local/)
   assert.match(boardSrc, /getStaleState/)
   assert.match(boardSrc, /lastSuccessAt/)
+  assert.match(boardSrc, /formatStationsTabLabel/)
+  assert.match(boardSrc, /scrollContainerToItem/)
+  assert.match(boardSrc, /bind:\s*["']home["']/)
+  assert.match(boardSrc, /bind:\s*["']end["']/)
 
   const sidebarSrc = fs.readFileSync(path.join(SRC_TUI_DIR, "components", "SidebarSection.tsx"), "utf8")
   assert.match(sidebarSrc, /isPaginatedSnapshot/)
   assert.match(sidebarSrc, /page-local/)
   assert.match(sidebarSrc, /getStaleState/)
   assert.match(sidebarSrc, /lastSuccessAt/)
-  assert.match(sidebarSrc, /Pass stations:/)
+  assert.match(sidebarSrc, /formatSidebarStationLine/)
+  assert.match(sidebarSrc, /RAIL_STATIONS_CAP_NOTICE/)
+
+  const modelSrc = fs.readFileSync(path.join(SRC_TUI_DIR, "model.js"), "utf8")
+  assert.match(modelSrc, /Pass stations:/)
+  assert.match(modelSrc, /in Pass/)
 
   assert.match(indexSrc, /name:\s*["']stations["']/)
   assert.match(boardSrc, /<StationsView/)
@@ -70,6 +79,9 @@ test("TUI plugin contract checks (CI-safe): exports ./tui, isolates sidebar live
   assert.match(stationsSrc, /No Pass reservations/)
   assert.match(stationsSrc, /order updated/)
   assert.match(stationsSrc, /showAgent !== false/)
+  assert.match(stationsSrc, /scrollContainerToItem/)
+  assert.match(stationsSrc, /formatStationCount/)
+  assert.match(stationsSrc, /RAIL_STATIONS_CAP_NOTICE/)
 })
 
 // Optional native smoke #1: HQ-shaped discovery using package root + external OPENCODE_CONFIG & OPENCODE_CONFIG_DIR

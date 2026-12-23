@@ -1,6 +1,7 @@
 import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_COLUMNS,
+  RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
   clampPollIntervalSeconds,
   filterStations,
@@ -316,12 +317,16 @@ export function renderSidebarSummary(input: SidebarViewInput): any {
 
     if (snapshot.stations !== null) {
       const stationSummary = summarizeStations(snapshot.stations)
+      const stationsCapped = snapshot.stations.length >= RAIL_MAX_STATIONS
+      const stationPrefix = stationsCapped
+        ? `Pass stations (first ${RAIL_MAX_STATIONS}):`
+        : "Pass stations:"
       const stationLine =
         stationSummary.total === 0
           ? "Pass stations: none registered"
           : stationSummary.active === 0
-            ? `Pass stations: ${stationSummary.total} Pass idle`
-            : `Pass stations: ${stationSummary.cooking > 0 ? `${stationSummary.cooking} cooking` : `${stationSummary.active} reserved`} · ${stationSummary.idle} Pass idle${stationSummary.blocked > 0 ? ` · ${stationSummary.blocked} blocked` : ""}`
+            ? `${stationPrefix} ${stationSummary.total} Pass idle`
+            : `${stationPrefix} ${stationSummary.cooking > 0 ? `${stationSummary.cooking} cooking` : `${stationSummary.active} in Pass`} · ${stationSummary.idle} Pass idle${stationSummary.blocked > 0 ? ` · ${stationSummary.blocked} blocked` : ""}`
       bodyChildren.push(
         ui.row({ key: "rail-sidebar-stations", w: "full", px: 2, gap: 6, align: "center" }, [
           ui.icon(
@@ -343,6 +348,16 @@ export function renderSidebarSummary(input: SidebarViewInput): any {
           ui.text(stationLine, { size: 11, color: "text-weak", truncate: true, grow: 1 }),
         ]),
       )
+      if (stationsCapped) {
+        bodyChildren.push(
+          ui.row({ key: "rail-sidebar-stations-capped", w: "full", px: 2, gap: 6, align: "center" }, [
+            ui.text(
+              `Showing first ${RAIL_MAX_STATIONS} stations; more may exist — counts are bounded`,
+              { size: 11, color: "text-weaker", wrap: true, grow: 1 },
+            ),
+          ]),
+        )
+      }
     }
 
     if (settings.highlightApprovals && approvalCount > 0) {
@@ -530,7 +545,9 @@ export function renderKanbanPanel(input: PanelViewInput): any {
   const wsName = workspaceLabel(state?.directory)
   const stationsLabel =
     snapshot && snapshot.stations !== null
-      ? `Stations (${snapshot.stations.length})`
+      ? snapshot.stations.length >= RAIL_MAX_STATIONS
+        ? `Stations (${RAIL_MAX_STATIONS}+)`
+        : `Stations (${snapshot.stations.length})`
       : "Stations"
 
   const headerChildren: any[] = [
@@ -1134,6 +1151,7 @@ function renderStationsBody(
   }
 
   const summary = summarizeStations(snapshot.stations)
+  const stationsCapped = snapshot.stations.length >= RAIL_MAX_STATIONS
   const activeFilter: StationFilter = state.stationFilter ?? "all"
   const visibleStations = filterStations(snapshot.stations, activeFilter)
   const pollSec = clampPollIntervalSeconds(settings.autoRefreshSeconds)
@@ -1169,37 +1187,112 @@ function renderStationsBody(
     ],
   )
 
+  const cappedNotice = stationsCapped
+    ? ui.frame(
+        {
+          key: "rail-stations-capped",
+          direction: "row",
+          w: "full",
+          px: 10,
+          py: 7,
+          gap: 7,
+          align: "center",
+          radius: 8,
+          fill: "status-warning-bg",
+          border: "status-warning",
+          borderWidth: 1,
+        },
+        [
+          ui.icon("warning", { size: 12, color: "status-warning" }),
+          ui.text(
+            `Showing first ${RAIL_MAX_STATIONS} stations; more may exist. Summary and filter counts are bounded to the first ${RAIL_MAX_STATIONS}.`,
+            { size: 11, color: "text-strong", grow: 1, wrap: true },
+          ),
+        ],
+      )
+    : null
+
+  const boundedSuffix = stationsCapped ? ` (in ${RAIL_MAX_STATIONS})` : ""
   const summaryTiles: any[] = [
-    renderStationSummaryTile(ui, "Registered", summary.total, "registered", "text-strong", "icon-base"),
     renderStationSummaryTile(
       ui,
-      "Cooking",
+      stationsCapped ? `Shown (first ${RAIL_MAX_STATIONS})` : "Registered",
+      summary.total,
+      "registered",
+      "text-strong",
+      "icon-base",
+      stationsCapped
+        ? {
+            valueText: `${RAIL_MAX_STATIONS}+`,
+            ariaLabel: `Showing first ${RAIL_MAX_STATIONS} stations; more may exist`,
+          }
+        : undefined,
+    ),
+    renderStationSummaryTile(
+      ui,
+      `Cooking${boundedSuffix}`,
       summary.cooking,
       "cooking",
       summary.cooking > 0 ? "accent" : "text-strong",
       summary.cooking > 0 ? "accent" : "icon-weak",
+      stationsCapped
+        ? { ariaLabel: `${summary.cooking} cooking stations in first ${RAIL_MAX_STATIONS}` }
+        : undefined,
     ),
-    renderStationSummaryTile(ui, "Pass idle", summary.idle, "idle", "text-strong", "icon-weak"),
+    renderStationSummaryTile(
+      ui,
+      `Pass idle${boundedSuffix}`,
+      summary.idle,
+      "idle",
+      "text-strong",
+      "icon-weak",
+      stationsCapped
+        ? { ariaLabel: `${summary.idle} pass idle stations in first ${RAIL_MAX_STATIONS}` }
+        : undefined,
+    ),
   ]
   if (summary.queued > 0) {
     summaryTiles.push(
-      renderStationSummaryTile(ui, "Queued", summary.queued, "queued", "text-strong", "icon-base"),
+      renderStationSummaryTile(
+        ui,
+        `Queued${boundedSuffix}`,
+        summary.queued,
+        "queued",
+        "text-strong",
+        "icon-base",
+        stationsCapped
+          ? { ariaLabel: `${summary.queued} queued stations in first ${RAIL_MAX_STATIONS}` }
+          : undefined,
+      ),
     )
   }
   if (summary.held > 0) {
     summaryTiles.push(
-      renderStationSummaryTile(ui, "Held", summary.held, "held", "status-warning", "status-warning"),
+      renderStationSummaryTile(
+        ui,
+        `Held${boundedSuffix}`,
+        summary.held,
+        "held",
+        "status-warning",
+        "status-warning",
+        stationsCapped
+          ? { ariaLabel: `${summary.held} held stations in first ${RAIL_MAX_STATIONS}` }
+          : undefined,
+      ),
     )
   }
   if (summary.blocked > 0) {
     summaryTiles.push(
       renderStationSummaryTile(
         ui,
-        "Blocked",
+        `Blocked${boundedSuffix}`,
         summary.blocked,
         "blocked",
         "status-danger-strong",
         "status-danger",
+        stationsCapped
+          ? { ariaLabel: `${summary.blocked} blocked stations in first ${RAIL_MAX_STATIONS}` }
+          : undefined,
       ),
     )
   }
@@ -1218,11 +1311,17 @@ function renderStationsBody(
         key: "rail-stations-filter",
         value: activeFilter,
         showLabels: true,
-        items: [
-          { id: "all", label: `All (${summary.total})` },
-          { id: "active", label: `In Pass (${summary.active})` },
-          { id: "idle", label: `Pass idle (${summary.idle})` },
-        ],
+        items: stationsCapped
+          ? [
+              { id: "all", label: `All shown (${RAIL_MAX_STATIONS}+)` },
+              { id: "active", label: `In Pass (${summary.active} shown)` },
+              { id: "idle", label: `Pass idle (${summary.idle} shown)` },
+            ]
+          : [
+              { id: "all", label: `All (${summary.total})` },
+              { id: "active", label: `In Pass (${summary.active})` },
+              { id: "idle", label: `Pass idle (${summary.idle})` },
+            ],
         onChange: view.Handler((ev: any) => {
           const val = ev?.value
           if (val === "all" || val === "active" || val === "idle") {
@@ -1262,9 +1361,12 @@ function renderStationsBody(
 
   let gridNode: any
   if (visibleStations.length === 0) {
-    const emptyMsg =
-      activeFilter === "active"
-        ? `No registered stations have active or queued Pass reservations (all ${summary.total} are Pass idle).`
+    const emptyMsg = stationsCapped
+      ? activeFilter === "active"
+        ? `None of the first ${RAIL_MAX_STATIONS} stations have active or queued Pass work; more stations may exist.`
+        : `All of the first ${RAIL_MAX_STATIONS} stations currently have Pass reservations or queued work; more stations may exist.`
+      : activeFilter === "active"
+        ? `No registered stations have active or queued Pass work (all ${summary.total} are Pass idle).`
         : `All ${summary.total} registered station${summary.total === 1 ? "" : "s"} currently have Pass reservations or queued work.`
     gridNode = ui.frame(
       {
@@ -1331,6 +1433,7 @@ function renderStationsBody(
     },
     [
       scopeNotice,
+      cappedNotice,
       ui.row(
         {
           key: "rail-stations-summary",
@@ -1353,6 +1456,7 @@ function renderStationSummaryTile(
   key: string,
   valueColor: string,
   dotColor: string,
+  opts?: { valueText?: string; ariaLabel?: string },
 ): any {
   return ui.frame(
     {
@@ -1365,10 +1469,10 @@ function renderStationSummaryTile(
       fill: "surface-1",
       border: "border-weak",
       borderWidth: 1,
-      label: `${count} ${label.toLowerCase()} stations`,
+      label: opts?.ariaLabel ?? `${count} ${label.toLowerCase()} stations`,
     },
     [
-      ui.text(String(count), {
+      ui.text(opts?.valueText ?? String(count), {
         size: 16,
         weight: "semibold",
         color: valueColor,

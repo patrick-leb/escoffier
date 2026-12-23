@@ -1498,3 +1498,134 @@ test("Stations tab supports stations command, queued/blocked/overflow states, di
 
   host.dispose()
 })
+
+test("regression: queued-only stations label 'in Pass' (not 'reserved') and 256+ station cap shows bounded inventory warnings", async () => {
+  let stationList = [
+    {
+      id: "prep-a",
+      status: "queued",
+      agent: null,
+      capacity: 2,
+      activeCount: 0,
+      queuedCount: 1,
+      needsApproval: false,
+      blocked: false,
+      active: [],
+    },
+    {
+      id: "prep-b",
+      status: "queued",
+      agent: null,
+      capacity: 2,
+      activeCount: 0,
+      queuedCount: 2,
+      needsApproval: false,
+      blocked: false,
+      active: [],
+    },
+    {
+      id: "pastry",
+      status: "idle",
+      agent: null,
+      capacity: 1,
+      activeCount: 0,
+      queuedCount: 0,
+      needsApproval: false,
+      blocked: false,
+      active: [],
+    },
+  ]
+
+  const host = createMockGuiHost({
+    routedSession: { id: "s1", serverId: "local", directory: "/home/kitchen" },
+    rpcHandler: async () => ({
+      ok: true,
+      status: 200,
+      json: makeSnapshot({ stations: stationList }),
+    }),
+  })
+
+  setupRailWindow(host.ctx, host.ui, host.scheduler)
+  await flushMicrotasks()
+
+  const sidebarSpec = host.contributions.slots.get("sidebar")
+  const panelSpec = host.contributions.panels.get("rail")
+  const view = createMockView()
+  const renderSidebar = () => sidebarSpec.render(view, { server: "local", directory: "/home/kitchen" })
+  const renderPanel = () =>
+    panelSpec.render(view, {
+      sessionId: "s1",
+      directory: "/home/kitchen",
+      active: true,
+      placement: "side",
+      width: 900,
+      height: 700,
+    })
+
+  // 1. Queued-only stations (no cooking/reservations) must say "in Pass", never "reserved"
+  const queuedSidebar = renderSidebar()
+  const queuedSidebarTexts = collectText(queuedSidebar)
+  assert.ok(queuedSidebarTexts.includes("Pass stations: 2 in Pass · 1 Pass idle"))
+  assert.equal(queuedSidebarTexts.some((t) => /reserved/i.test(t)), false)
+  assert.equal(findByKey(queuedSidebar, "rail-sidebar-stations-capped"), null)
+
+  // 2. At server cap (256 stations), UI indicates bounded first-256 inventory across sidebar, header tab, banner, summary tiles, filter bar, and empty filter state
+  stationList = Array.from({ length: 256 }, (_, i) => ({
+    id: `st-${String(i).padStart(3, "0")}`,
+    status: "idle",
+    agent: null,
+    capacity: 1,
+    activeCount: 0,
+    queuedCount: 0,
+    needsApproval: false,
+    blocked: false,
+    active: [],
+  }))
+
+  findByKey(queuedSidebar, "rail-sidebar-refresh").props.onPress({})
+  await flushMicrotasks()
+
+  const cappedSidebar = renderSidebar()
+  const cappedSidebarTexts = collectText(cappedSidebar)
+  assert.ok(cappedSidebarTexts.includes("Pass stations (first 256): 256 Pass idle"))
+  assert.ok(findByKey(cappedSidebar, "rail-sidebar-stations-capped"))
+  assert.ok(
+    cappedSidebarTexts.some((t) => t.includes("Showing first 256 stations; more may exist")),
+  )
+
+  // Open Stations tab
+  host.contributions.commands.get("stations").run()
+  const cappedPanel = renderPanel()
+
+  // Tab label uses bounded 256+, never exact (256)
+  const tabs = findByKey(cappedPanel, "rail-view-tabs")
+  assert.equal(tabs.props.items.find((item) => item.id === "stations")?.label, "Stations (256+)")
+
+  // Bounded cap banner & bounded summary tiles
+  assert.ok(findByKey(cappedPanel, "rail-stations-capped"))
+  const cappedTexts = collectText(cappedPanel)
+  assert.ok(cappedTexts.some((t) => t.includes("Showing first 256 stations; more may exist")))
+  assert.ok(cappedTexts.includes("256+"))
+  assert.ok(cappedTexts.includes("Shown (first 256)"))
+  assert.ok(cappedTexts.includes("Cooking (in 256)"))
+  assert.ok(cappedTexts.includes("Pass idle (in 256)"))
+  assert.equal(cappedTexts.includes("Registered"), false)
+
+  // Filter bar labels are bounded
+  const filterCtrl = findByKey(cappedPanel, "rail-stations-filter")
+  assert.deepEqual(
+    filterCtrl.props.items.map((item) => item.label),
+    ["All shown (256+)", "In Pass (0 shown)", "Pass idle (256 shown)"],
+  )
+
+  // Filtering to In Pass (0 in first 256) avoids claiming exact registered inventory
+  filterCtrl.props.onChange({ value: "active" })
+  const emptyCappedActive = renderPanel()
+  assert.ok(
+    collectText(emptyCappedActive).some((t) =>
+      t.includes("None of the first 256 stations have active or queued Pass work; more stations may exist."),
+    ),
+  )
+
+  host.dispose()
+})
