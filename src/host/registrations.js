@@ -20,6 +20,7 @@ const REGISTRY_FILENAME = "registrations.json"
 const REGISTRY_LOCK_FILENAME = "registrations.lock"
 const DEFAULT_AREA = "main"
 const MAX_PRODUCT_LEN = 64
+const MAX_STATION_LEN = 64
 const MAX_GIT_CONFIG_BYTES = 1_048_576
 const MAX_REGISTRY_BYTES = 1_048_576
 const LOCK_TIMEOUT_MS = 2_000
@@ -29,6 +30,8 @@ const STALE_LOCK_MS = 30_000
 const REGISTRY_DOC_KEYS = ["version", "profile", "headRoot", "entries"]
 const ENTRY_KEYS = ["product", "area", "station", "root", "forgeRepo"]
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
+const APOSTROPHE_RE = /['\u2018\u2019\u02BC]/g
+const COMBINING_MARKS_RE = /[\u0300-\u036f]/g
 const DIGEST_HEX_RE = /^[0-9a-f]{64}$/
 const GITHUB_SEGMENT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/
 
@@ -312,6 +315,22 @@ function normalizeStation(station) {
     throw registrationError("invalid_station")
   }
   return trimmed.toLowerCase()
+}
+
+function deriveStationFromProduct(product) {
+  const slug = product
+    .replace(APOSTROPHE_RE, "")
+    .normalize("NFKD")
+    .replace(COMBINING_MARKS_RE, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, MAX_STATION_LEN)
+    .replace(/-+$/g, "")
+  if (!SAFE_ID_RE.test(slug)) {
+    throw registrationError("invalid_station")
+  }
+  return slug
 }
 
 function normalizeArea(area) {
@@ -1057,7 +1076,8 @@ function prepareInternal({ kitchenHome, policy, path: repoPath, product, station
   const safeKitchenHome = validateKitchenHome(kitchenHome)
   const boundPolicy = resolveHomeHqPolicy(policy, { allowNonHomeHqEmpty: false })
   const normalizedProduct = normalizeProduct(product)
-  const normalizedStation = normalizeStation(station)
+  const normalizedStation =
+    station === undefined ? deriveStationFromProduct(normalizedProduct) : normalizeStation(station)
   const normalizedArea = normalizeArea(area)
 
   const repo = inspectGitHubRepo(repoPath, {

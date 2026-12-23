@@ -787,6 +787,208 @@ test("registrations: rejects duplicates/conflicts against policy and registry, a
   }
 })
 
+test("registrations: derives safe lowercase station slug from product when omitted, supports override, rejects conflicts safely", () => {
+  const sb = makeTempSandbox("escoffier-reg-derive-")
+  try {
+    const { policy } = setupHomeHqPolicy(sb, {
+      policyStations: [
+        {
+          id: "harbor-app",
+          manifest: ".opencode/stations/harbor-app.json",
+          forgeRepo: "acme-kitchen/harbor-app",
+          jiraSite: null,
+          legacy: {},
+        },
+      ],
+    })
+
+    const repoSailors = createFakeGitRepo(
+      path.join(sb.base, "sailors-path"),
+      makeStandardConfig("https://github.com/acme-kitchen/sailors-path.git"),
+    )
+    const repoDupSlug = createFakeGitRepo(
+      path.join(sb.base, "sailors-path-alt"),
+      makeStandardConfig("https://github.com/acme-kitchen/sailors-path-alt.git"),
+    )
+    const repoPolicyClash = createFakeGitRepo(
+      path.join(sb.base, "harbor-clash"),
+      makeStandardConfig("https://github.com/acme-kitchen/harbor-clash.git"),
+    )
+    const repoCurly = createFakeGitRepo(
+      path.join(sb.base, "chefs-pantry"),
+      makeStandardConfig("https://github.com/acme-kitchen/chefs-pantry.git"),
+    )
+    const repoAccent = createFakeGitRepo(
+      path.join(sb.base, "cafe-grill"),
+      makeStandardConfig("https://github.com/acme-kitchen/cafe-grill.git"),
+    )
+
+    // 1. Default derivation removes ASCII apostrophes first: Sailor's Path -> sailors-path
+    const prepSailors = prepareRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoSailors,
+      product: "Sailor's Path",
+    })
+    assert.equal(prepSailors.alreadyRegistered, false)
+    assert.deepEqual(prepSailors.entry, {
+      product: "Sailor's Path",
+      area: "main",
+      station: "sailors-path",
+      root: repoSailors,
+      forgeRepo: "acme-kitchen/sailors-path",
+    })
+    assert.equal(fs.existsSync(getRegistrationsPath(sb.kitchenHome)), false)
+
+    const commitSailors = commitRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoSailors,
+      product: "Sailor's Path",
+      digest: prepSailors.digest,
+    })
+    assert.deepEqual(commitSailors, {
+      entry: prepSailors.entry,
+      digest: prepSailors.digest,
+      alreadyRegistered: false,
+    })
+
+    // 2. Idempotent repeat without station/area and with explicit matching station/area
+    const repeatOmitted = prepareRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoSailors,
+      product: "Sailor's Path",
+    })
+    assert.equal(repeatOmitted.alreadyRegistered, true)
+    assert.equal(repeatOmitted.digest, prepSailors.digest)
+
+    const repeatExplicit = commitRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoSailors,
+      product: "Sailor's Path",
+      station: "sailors-path",
+      area: "main",
+      digest: prepSailors.digest,
+    })
+    assert.equal(repeatExplicit.alreadyRegistered, true)
+    assert.equal(repeatExplicit.digest, prepSailors.digest)
+
+    // 3. Derived slug removes curly apostrophes and normalizes diacritics/punctuation
+    const prepCurly = prepareRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoCurly,
+      product: "Chef’s Pantry",
+    })
+    assert.equal(prepCurly.entry.station, "chefs-pantry")
+    assert.equal(prepCurly.entry.area, "main")
+
+    const prepAccent = prepareRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoAccent,
+      product: "Café & Grill v2.0!",
+    })
+    assert.equal(prepAccent.entry.station, "cafe-grill-v2-0")
+    assert.equal(prepAccent.entry.area, "main")
+
+    // 4. Derived slug conflicts fail safely without auto-suffixing or mutating registry
+    assert.throws(
+      () =>
+        prepareRegistration({
+          kitchenHome: sb.kitchenHome,
+          policy,
+          path: repoDupSlug,
+          product: "Sailors Path",
+        }),
+      (err) => err.code === "duplicate_station",
+    )
+    assert.throws(
+      () =>
+        prepareRegistration({
+          kitchenHome: sb.kitchenHome,
+          policy,
+          path: repoDupSlug,
+          product: "Sailor's Path",
+        }),
+      (err) => err.code === "duplicate_station",
+    )
+    assert.throws(
+      () =>
+        prepareRegistration({
+          kitchenHome: sb.kitchenHome,
+          policy,
+          path: repoPolicyClash,
+          product: "Harbor App",
+        }),
+      (err) => err.code === "station_conflicts_with_policy",
+    )
+
+    // 5. Explicit station override resolves derived slug conflict cleanly
+    const prepOverride = prepareRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoDupSlug,
+      product: "Sailors Path",
+      station: "Sailors_Alt-1",
+    })
+    assert.equal(prepOverride.entry.station, "sailors_alt-1")
+    commitRegistration({
+      kitchenHome: sb.kitchenHome,
+      policy,
+      path: repoDupSlug,
+      product: "Sailors Path",
+      station: "Sailors_Alt-1",
+      digest: prepOverride.digest,
+    })
+
+    // 6. Explicit empty/null station and non-alphanumeric product still fail closed
+    for (const badStation of ["", "   ", null]) {
+      assert.throws(
+        () =>
+          prepareRegistration({
+            kitchenHome: sb.kitchenHome,
+            policy,
+            path: repoPolicyClash,
+            product: "Valid Name",
+            station: badStation,
+          }),
+        (err) => err.code === "invalid_station",
+      )
+    }
+    for (const badProduct of ["'''", "!!!"]) {
+      assert.throws(
+        () =>
+          prepareRegistration({
+            kitchenHome: sb.kitchenHome,
+            policy,
+            path: repoPolicyClash,
+            product: badProduct,
+          }),
+        (err) => err.code === "invalid_station",
+      )
+    }
+
+    // 7. Persisted entry with missing station is still rejected as corrupt
+    const regPath = getRegistrationsPath(sb.kitchenHome)
+    const doc = JSON.parse(fs.readFileSync(regPath, "utf8"))
+    const saved = doc.entries.map((e) => ({ ...e }))
+    delete doc.entries[0].station
+    fs.writeFileSync(regPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 })
+    assert.throws(
+      () => loadRegistrations({ kitchenHome: sb.kitchenHome, policy }),
+      (err) => err.code === "corrupt_registry",
+    )
+    doc.entries = saved
+    fs.writeFileSync(regPath, JSON.stringify(doc, null, 2) + "\n", { mode: 0o600 })
+    assert.equal(loadRegistrations({ kitchenHome: sb.kitchenHome, policy }).length, 2)
+  } finally {
+    sb.cleanup()
+  }
+})
+
 test("registrations: commitRegistration revalidates digest and rejects tampered state without writing", () => {
   const sb = makeTempSandbox("escoffier-reg-digest-")
   try {

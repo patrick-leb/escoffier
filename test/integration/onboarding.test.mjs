@@ -617,3 +617,205 @@ test("Simulated Home HQ observe-mode onboarding: denies unconfirmed/non-head cal
     sb.cleanup()
   }
 })
+
+// 3. Simulated host integration: actual path+product prompt (no station, no area)
+test("Simulated Home HQ observe-mode onboarding with path+product only: derives station slug, prompts natively, handles duplicates and override safely", async () => {
+  const sb = makeTempSandbox("escoffier-onboard-minimal-")
+  const dbPath = path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite")
+  const registrationsPath = path.join(sb.kitchenHome, "escoffier", "home", "registrations.json")
+  let pass = null
+  let rejectCleanup = null
+  let approveCleanup = null
+
+  try {
+    const hqDir = path.join(sb.base, "home-hq")
+    fs.mkdirSync(hqDir, { recursive: true, mode: 0o700 })
+    const realHq = fs.realpathSync(hqDir)
+    const repoMain = createSyntheticGitRepo(
+      path.join(sb.base, "sailors-path"),
+      "https://github.com/example-org/sailors-path.git",
+    )
+    const repoDup = createSyntheticGitRepo(
+      path.join(sb.base, "sailors-alt"),
+      "https://github.com/example-org/sailors-alt.git",
+    )
+
+    writeStationManifest(
+      realHq,
+      ".opencode/stations/hq-ops.json",
+      createDemoManifest("hq-ops", realHq, { profile: "home", maxConcurrentWorktrees: 1 }),
+    )
+    const { file: policyFile } = writePrivatePolicy(
+      sb.kitchenHome,
+      "home",
+      buildHomeObservePolicy(realHq, [
+        {
+          id: "hq-ops",
+          manifest: ".opencode/stations/hq-ops.json",
+          forgeRepo: "example/hq-ops",
+          jiraSite: null,
+          legacy: {},
+        },
+      ]),
+    )
+    const policyBefore = fs.readFileSync(policyFile, "utf8")
+    const options = {
+      profile: "home",
+      stations: [".opencode/stations/hq-ops.json"],
+      mode: "observe",
+    }
+
+    let t = 1_700_000_200_000
+    const now = () => (t += 100)
+    pass = await openPass({ file: dbPath, profile: "home" })
+
+    // Phase A: native ask rejects minimal path+product prompt -> zero persistence
+    const rejectCtx = createFakeCtx({
+      directory: realHq,
+      options,
+      permissionBehavior: "reject",
+      enableRpc: true,
+      serverID: "srv-minimal-reject",
+    })
+    rejectCleanup = await start(rejectCtx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const rejected = await rejectCtx.__test.invokeTool(
+      "pass_register_project",
+      { path: repoMain, product: "Sailor's Path" },
+      { agent: "head-chef", sessionID: "ses-minimal-reject" },
+    )
+    assert.equal(rejected.ok, false)
+    assert.equal(rejected.registered, false)
+    const rejectAsserts = rejectCtx.__test.permissionAsserts.filter((p) => p.action === "escoffier_register_project")
+    assert.equal(rejectAsserts.length, 1)
+    assert.deepEqual(rejectAsserts[0].save, [])
+    assert.equal(rejectAsserts[0].resources[1], "sailors-path")
+    assert.equal(rejectAsserts[0].resources[2], repoMain)
+    assert.equal(fs.existsSync(registrationsPath), false)
+    assert.equal(fs.readFileSync(policyFile, "utf8"), policyBefore)
+
+    await rejectCleanup()
+    rejectCleanup = null
+
+    // Phase B: native ask approves minimal path+product prompt -> derives sailors-path/main
+    const approveCtx = createFakeCtx({
+      directory: realHq,
+      options,
+      permissionBehavior: "once",
+      enableRpc: true,
+      serverID: "srv-minimal-approve",
+    })
+    approveCleanup = await start(approveCtx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const registered = await approveCtx.__test.invokeTool(
+      "pass_register_project",
+      { path: repoMain, product: "Sailor's Path" },
+      { agent: "head-chef", sessionID: "ses-minimal-approve" },
+    )
+    assert.equal(registered.ok, true, `Expected minimal registration success, got ${JSON.stringify(registered)}`)
+    assert.equal(registered.registered, true)
+    assert.equal(registered.alreadyRegistered, false)
+    assert.equal(registered.mode, "observe")
+    assert.equal(registered.dispatchable, false)
+    assert.deepEqual(registered.entry, {
+      product: "Sailor's Path",
+      area: "main",
+      station: "sailors-path",
+      root: repoMain,
+      forgeRepo: "example-org/sailors-path",
+    })
+
+    let regAsserts = approveCtx.__test.permissionAsserts.filter((p) => p.action === "escoffier_register_project")
+    assert.equal(regAsserts.length, 1)
+    assert.deepEqual(regAsserts[0].save, [])
+    assert.equal(regAsserts[0].resources[1], "sailors-path")
+
+    // Exact duplicate (omitted station/area) is idempotent without re-prompting
+    const dupOmitted = await approveCtx.__test.invokeTool(
+      "pass_register_project",
+      { path: repoMain, product: "Sailor's Path" },
+      { agent: "head-chef", sessionID: "ses-minimal-approve" },
+    )
+    assert.equal(dupOmitted.ok, true)
+    assert.equal(dupOmitted.alreadyRegistered, true)
+    assert.equal(dupOmitted.registered, false)
+
+    // Matching explicit station/area is also idempotent without re-prompting
+    const dupExplicit = await approveCtx.__test.invokeTool(
+      "pass_register_project",
+      { path: repoMain, product: "Sailor's Path", station: "sailors-path", area: "main" },
+      { agent: "head-chef", sessionID: "ses-minimal-approve" },
+    )
+    assert.equal(dupExplicit.ok, true)
+    assert.equal(dupExplicit.alreadyRegistered, true)
+    assert.equal(dupExplicit.registered, false)
+
+    // Conflicting derived station on another repo fails safely without prompting or mutating registry
+    const conflict = await approveCtx.__test.invokeTool(
+      "pass_register_project",
+      { path: repoDup, product: "Sailors Path" },
+      { agent: "head-chef", sessionID: "ses-minimal-approve" },
+    )
+    assert.equal(conflict.ok, false)
+    assert.equal(conflict.reason, "duplicate_station")
+    regAsserts = approveCtx.__test.permissionAsserts.filter((p) => p.action === "escoffier_register_project")
+    assert.equal(regAsserts.length, 1)
+
+    // Explicit station override succeeds after confirmation
+    const overridden = await approveCtx.__test.invokeTool(
+      "pass_register_project",
+      { path: repoDup, product: "Sailors Path", station: "sailors-alt" },
+      { agent: "head-chef", sessionID: "ses-minimal-approve" },
+    )
+    assert.equal(overridden.ok, true, `Expected override success, got ${JSON.stringify(overridden)}`)
+    assert.equal(overridden.registered, true)
+    assert.equal(overridden.entry.station, "sailors-alt")
+    assert.equal(overridden.entry.area, "main")
+
+    regAsserts = approveCtx.__test.permissionAsserts.filter((p) => p.action === "escoffier_register_project")
+    assert.equal(regAsserts.length, 2)
+    assert.deepEqual(regAsserts[1].save, [])
+    assert.equal(regAsserts[1].resources[1], "sailors-alt")
+
+    // Verify persisted registry and live RailRpc snapshot
+    const persisted = JSON.parse(fs.readFileSync(registrationsPath, "utf8"))
+    assert.equal(persisted.entries.length, 2)
+    assert.equal(fs.readFileSync(policyFile, "utf8"), policyBefore)
+
+    const rpc = approveCtx.rpc(RailRpc)
+    const afterRail = await rpc.snapshot({ query: "", offset: 0 })
+    assert.deepEqual(
+      afterRail.stations.map((s) => ({ id: s.id, status: s.status, capacity: s.capacity, agent: s.agent })),
+      [
+        { id: "hq-ops", status: "idle", capacity: 1, agent: null },
+        { id: "sailors-alt", status: "idle", capacity: null, agent: null },
+        { id: "sailors-path", status: "idle", capacity: null, agent: null },
+      ],
+    )
+    const railJson = JSON.stringify(afterRail)
+    for (const secret of [realHq, repoMain, repoDup, "example-org/sailors-path", "Sailor's Path"]) {
+      assert.equal(railJson.includes(secret), false, `Rail snapshot leaked forbidden value: ${secret}`)
+    }
+  } finally {
+    await rejectCleanup?.()
+    await approveCleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})
