@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <rect width="64" height="64" rx="16" fill="#FBF7F0"/>
+  <rect x="4" y="4" width="56" height="56" rx="13" stroke="#E6DAC8" stroke-width="2"/>
+  <!-- Chef Toque -->
+  <path d="M21 36V31C16.5 30.2 14 26.8 14 22.8C14 18.4 17.6 15 22 15C23.5 15 24.9 15.4 26.1 16.1C27.5 13.6 30 12 33 12C36 12 38.6 13.7 39.9 16.2C41.1 15.5 42.4 15 44 15C48.4 15 52 18.4 52 22.8C52 26.8 49.4 30.2 45 31V36H21Z" fill="#FFFDF9" stroke="#241C18" stroke-width="2.6" stroke-linejoin="round"/>
+  <!-- Copper Toque Band -->
+  <rect x="20" y="35" width="26" height="8" rx="3" fill="#C8553D" stroke="#241C18" stroke-width="2.6"/>
+  <!-- Pleats -->
+  <path d="M27 25V31M33 23V31M39 25V31" stroke="#D8C8B4" stroke-width="2.2" stroke-linecap="round"/>
+  <!-- Brass Order Rail -->
+  <rect x="14" y="48" width="36" height="4.5" rx="2.25" fill="#D99226" stroke="#241C18" stroke-width="2.2"/>
+  <circle cx="22" cy="50.25" r="1.4" fill="#FFFDF9"/>
+  <circle cx="32" cy="50.25" r="1.4" fill="#FFFDF9"/>
+  <circle cx="42" cy="50.25" r="1.4" fill="#FFFDF9"/>
+</svg>
