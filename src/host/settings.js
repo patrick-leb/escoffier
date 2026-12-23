@@ -21,6 +21,7 @@ import {
 } from "./policy.js"
 
 export const SETTINGS_FILENAME = "settings.json"
+export const MAX_CONSENT_SUMMARY_LEN = 2000
 
 export const VALID_MODEL_AGENTS = Object.freeze([
   "head-chef",
@@ -131,12 +132,22 @@ export async function listAvailableModels(ctx) {
     }
     const result = []
     for (const m of items) {
-      if (!m || typeof m.providerID !== "string" || typeof m.id !== "string") continue
-      const variants = Array.isArray(m.variants)
-        ? m.variants
-            .map((v) => (isPlainObject(v) && typeof v.id === "string" && v.id.length > 0 ? v.id : null))
-            .filter((id) => id !== null)
-        : []
+      if (!isPlainObject(m) || typeof m.providerID !== "string" || m.providerID.length === 0 || typeof m.id !== "string" || m.id.length === 0) {
+        return { ok: false, reason: "model_availability_unavailable" }
+      }
+      let variants = []
+      if (m.variants !== undefined) {
+        if (!Array.isArray(m.variants)) {
+          return { ok: false, reason: "model_availability_unavailable" }
+        }
+        variants = []
+        for (const v of m.variants) {
+          if (!isPlainObject(v) || typeof v.id !== "string" || v.id.length === 0) {
+            return { ok: false, reason: "model_availability_unavailable" }
+          }
+          variants.push(v.id)
+        }
+      }
       result.push({
         ref: `${m.providerID}/${m.id}`,
         providerID: m.providerID,
@@ -476,12 +487,13 @@ export function validateSettingsChanges({
       normalized.catalog = structuredClone(changes.catalog)
       targets.push("catalog")
       const catalogDesc = changes.catalog
-        .slice(0, 5)
-        .map((c) => `${c?.product ?? "?"}/${c?.area ?? "?"}->${c?.station ?? "?"}`)
-        .join(";")
-      const suffix = changes.catalog.length > 5 ? `;+${changes.catalog.length - 5}` : ""
+        .map((c) => {
+          const reqs = Array.isArray(c?.requires) && c.requires.length > 0 ? c.requires.join("+") : "none"
+          return `${c?.product ?? "?"}/${c?.area ?? "?"}->${c?.station ?? "?"}[requires=${reqs}]`
+        })
+        .join("; ")
       summaryParts.push(
-        changes.catalog.length > 0 ? `catalog(${changes.catalog.length}:${catalogDesc}${suffix})` : "catalog(0)",
+        changes.catalog.length > 0 ? `catalog(${changes.catalog.length}: ${catalogDesc})` : "catalog(0)",
       )
     }
 
@@ -493,12 +505,14 @@ export function validateSettingsChanges({
       normalized.jobs = structuredClone(changes.jobs)
       targets.push("jobs")
       const jobsDesc = changes.jobs
-        .slice(0, 5)
-        .map((j) => `${j?.job?.id ?? "?"}@${j?.job?.cron ?? "?"}`)
-        .join(";")
-      const suffix = changes.jobs.length > 5 ? `;+${changes.jobs.length - 5}` : ""
+        .map((j) => {
+          const st = Array.isArray(j?.stations) ? j.stations.join("+") : "?"
+          const spec = j?.job ?? {}
+          return `${spec.id ?? "?"}(kind=${spec.kind ?? "?"},root=${j?.root ?? "?"},stations=${st},cron=${spec.cron ?? "?"},zone=${spec.zone ?? "?"},paused=${spec.paused},catchupMs=${spec.catchupMs})`
+        })
+        .join("; ")
       summaryParts.push(
-        changes.jobs.length > 0 ? `jobs(${changes.jobs.length}:${jobsDesc}${suffix})` : "jobs(0)",
+        changes.jobs.length > 0 ? `jobs(${changes.jobs.length}: ${jobsDesc})` : "jobs(0)",
       )
     }
 
@@ -579,10 +593,16 @@ export function validateSettingsChanges({
     summaryParts.push(`station.${id}.maxConcurrentWorktrees=${limit}`)
   }
 
-  const summary = clampString(
-    `Update Escoffier settings (${state.policy.profile}): ${summaryParts.join(", ")}`,
-    600,
-  )
+  const rawSummary = `Update Escoffier settings (${state.policy.profile}): ${summaryParts.join(", ")}`
+  const summary = rawSummary.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim()
+  if (summary.length > MAX_CONSENT_SUMMARY_LEN) {
+    return {
+      ok: false,
+      reason: "summary_too_large",
+      length: summary.length,
+      maxLength: MAX_CONSENT_SUMMARY_LEN,
+    }
+  }
 
   return {
     ok: true,
@@ -633,22 +653,28 @@ export function mergePersistedSettingsIntoPolicy(policy, persistedSettings) {
   }
 }
 
-function rollbackFiles(writtenSnapshots) {
+function rollbackFiles(writtenSnapshots, { writeRaw = writeRawAtomic, unlink = fs.unlinkSync } = {}) {
+  const failures = []
   for (let i = writtenSnapshots.length - 1; i >= 0; i--) {
     const snap = writtenSnapshots[i]
     try {
       if (snap.existed) {
-        writeRawAtomic(snap.filePath, snap.content, {
+        writeRaw(snap.filePath, snap.content, {
           mode: snap.mode,
           confineRoot: snap.confineRoot,
         })
       } else {
-        fs.unlinkSync(snap.filePath)
+        unlink(snap.filePath)
       }
-    } catch {
-      // Best-effort rollback of remaining snapshots
+    } catch (err) {
+      if (!snap.existed && err?.code === "ENOENT") continue
+      failures.push({
+        filePath: snap.filePath,
+        reason: clampString(err?.message || "rollback_failed", 200),
+      })
     }
   }
+  return { ok: failures.length === 0, failures }
 }
 
 export async function applySettingsChanges({
@@ -660,6 +686,8 @@ export async function applySettingsChanges({
   installedProfile = null,
   expectedPolicyRev = null,
   writeFile = writeJsonAtomic,
+  restoreFile = writeRawAtomic,
+  unlinkFile = fs.unlinkSync,
 }) {
   if (!state?.policy?.ok) {
     return { ok: false, code: "denied", reason: "policy_disabled" }
@@ -668,7 +696,12 @@ export async function applySettingsChanges({
   const profile = state.policy.profile
   const profileDir = getPrivateProfileDir(profile, kitchenHome)
 
-  // 1. Re-verify disk policyRev against both live state.policy.policyRev and frozen proposal policyRev
+  // 1. Perform the async model availability check BEFORE the synchronous revision check & commit
+  const modelsRes = await listAvailableModels(ctx)
+  const availableModels = modelsRes.ok ? modelsRes.models : null
+
+  // 2. Synchronously re-verify disk policyRev against live state.policy.policyRev and expectedPolicyRev
+  //    (zero awaits between this check, staging, and committing to disk)
   const diskPolicy = loadAndIntersectPolicy({
     options: ctx?.options ?? {},
     locationDirectory: ctx?.location?.directory,
@@ -686,10 +719,6 @@ export async function applySettingsChanges({
   ) {
     return { ok: false, code: "stale", reason: "policy_changed_during_consent" }
   }
-
-  // 2. Re-fetch live model availability right before applying
-  const modelsRes = await listAvailableModels(ctx)
-  const availableModels = modelsRes.ok ? modelsRes.models : null
 
   // 3. Re-validate all requested changes against live state & models
   const validated = validateSettingsChanges({
@@ -882,19 +911,41 @@ export async function applySettingsChanges({
         homeDir,
       })
       if (!reloaded.ok) {
-        rollbackFiles(writtenSnapshots)
-        return { ok: false, code: "invalid", reason: reloaded.reason, rolledBack: true }
+        const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
+        return {
+          ok: false,
+          code: "invalid",
+          reason: reloaded.reason,
+          rolledBack: rollback.ok,
+          ...(rollback.failures.length > 0 ? { rollbackFailures: rollback.failures } : {}),
+        }
+      }
+      // Verify reloaded state matches staged station/policy mutations (no concurrent disk drift)
+      const stationConsistent =
+        !needsStationWrite ||
+        reloaded.manifestsById.get(normalized.station.id)?.maxConcurrentWorktrees ===
+          normalized.station.patch.maxConcurrentWorktrees
+      if (!stationConsistent) {
+        const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
+        return {
+          ok: false,
+          code: "stale",
+          reason: "policy_changed_during_apply",
+          rolledBack: rollback.ok,
+          ...(rollback.failures.length > 0 ? { rollbackFailures: rollback.failures } : {}),
+        }
       }
       reloadedPolicy = reloaded
     }
   } catch (err) {
-    rollbackFiles(writtenSnapshots)
+    const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
     return {
       ok: false,
       code: "error",
       reason: "settings_write_failed",
       detail: clampString(err?.message || "write_error", 200),
-      rolledBack: true,
+      rolledBack: rollback.ok,
+      ...(rollback.failures.length > 0 ? { rollbackFailures: rollback.failures } : {}),
     }
   }
 
@@ -904,6 +955,11 @@ export async function applySettingsChanges({
       models: nextSettingsState.models,
       rail: nextSettingsState.rail,
       compaction: nextSettingsState.compaction,
+    }
+    if (normalized.models !== undefined && state.invalidPersistedModels instanceof Set) {
+      for (const agentId of Object.keys(normalized.models)) {
+        state.invalidPersistedModels.delete(agentId)
+      }
     }
   }
 
@@ -918,7 +974,12 @@ export async function applySettingsChanges({
       state.policy.rail = nextSettingsState.rail
     }
     if (nextSettingsState.compactionTouched) {
-      state.policy.compaction = nextSettingsState.compaction
+      if (nextSettingsState.compaction !== null) {
+        state.policy.compaction = { ...nextSettingsState.compaction }
+      } else {
+        const baseCompaction = validateCompactionOptions(ctx?.options?.compaction)
+        state.policy.compaction = baseCompaction.ok ? baseCompaction.settings : null
+      }
     }
   }
 

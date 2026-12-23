@@ -1005,3 +1005,325 @@ test("Rail continues working after consented pass_settings changes policyRev, an
     sb.cleanup()
   }
 })
+
+test("Policy changed during async ctx.model.list() rejects apply before any write", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, policyPath, settingsPath, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+    })
+
+    let tamperDuringModelList = false
+    ctx.model = {
+      async list() {
+        if (tamperDuringModelList) {
+          tamperDuringModelList = false
+          const doc = JSON.parse(fs.readFileSync(policyPath, "utf8"))
+          doc.mode = "auto"
+          fs.writeFileSync(policyPath, JSON.stringify(doc, null, 2) + "\n", "utf8")
+          fs.chmodSync(policyPath, 0o600)
+        }
+        return [{ providerID: "openai", id: "gpt-5.4", variants: [] }]
+      },
+    }
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    tamperDuringModelList = true
+    const res = await applySettingsChanges({
+      ctx,
+      state: cleanup.controller.state,
+      changes: { models: { "head-chef": "openai/gpt-5.4" }, policy: { mode: "triage" } },
+      kitchenHome: sb.kitchenHome,
+      expectedPolicyRev: cleanup.controller.state.policy.policyRev,
+    })
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, "policy_changed_during_consent")
+    assert.equal(fs.existsSync(settingsPath), false)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Malformed native Model.Info.variants fails closed and unavailable persisted overrides are skipped at startup", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  let cleanup2 = null
+  try {
+    const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+
+    // 1. Malformed variants: "bad" -> fails closed with model_availability_unavailable
+    const ctxBad = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+    })
+    ctxBad.model = {
+      async list() {
+        return [{ providerID: "anthropic", id: "claude-sonnet-4-5", variants: "bad" }]
+      },
+    }
+    cleanup = await start(ctxBad, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => true,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+    const badVariantsRes = await ctxBad.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { models: { "head-chef": "anthropic/claude-sonnet-4-5" } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(badVariantsRes.ok, false)
+    assert.equal(badVariantsRes.reason, "model_availability_unavailable")
+    await cleanup()
+    cleanup = null
+
+    // 2. Persisted settings.json with unavailable model -> NOT applied at startup, reported in verificationErrors
+    writeJsonAtomic(
+      settingsPath,
+      { models: { "head-chef": "anthropic/retired-model", "sous-chef": "openai/gpt-5.4" } },
+      { mode: 0o600 },
+    )
+    const ctxStartup = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+    })
+    attachModelDomain(ctxStartup, [{ providerID: "openai", id: "gpt-5.4", variants: [] }])
+    cleanup2 = await start(ctxStartup, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const headAgent = await ctxStartup.agent.get({ agentID: "head-chef" })
+    const sousAgent = await ctxStartup.agent.get({ agentID: "sous-chef" })
+    assert.equal(headAgent.model, undefined)
+    assert.deepEqual(sousAgent.model, { providerID: "openai", id: "gpt-5.4" })
+    assert.equal(cleanup2.controller.state.verificationErrors["model:head-chef"], "model_not_available")
+  } finally {
+    if (cleanup) await cleanup()
+    if (cleanup2) await cleanup2()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Rollback restoration failure reports rolledBack: false with rollbackFailures", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+    })
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    let count = 0
+    const res = await applySettingsChanges({
+      ctx,
+      state: cleanup.controller.state,
+      changes: {
+        rail: { autoRefreshSeconds: 20 },
+        policy: { mode: "triage" },
+      },
+      kitchenHome: sb.kitchenHome,
+      expectedPolicyRev: cleanup.controller.state.policy.policyRev,
+      writeFile(filePath, data, opts) {
+        count += 1
+        if (count === 2) throw new Error("disk full on policy.json")
+        writeJsonAtomic(filePath, data, opts)
+      },
+      unlinkFile() {
+        throw new Error("unlink permission denied")
+      },
+    })
+
+    assert.equal(res.ok, false)
+    assert.equal(res.reason, "settings_write_failed")
+    assert.equal(res.rolledBack, false)
+    assert.equal(res.rollbackFailures?.length, 1)
+    assert.match(res.rollbackFailures[0].reason, /unlink permission denied/)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("compaction: null reset restores underlying project-level options.compaction identically to restart", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: {
+        profile: "home",
+        stations: [".opencode/stations/demo.json"],
+        compaction: { autoCompactTokens: 276_000 },
+      },
+      formBehavior: "auto-approve",
+    })
+    attachModelDomain(ctx, [
+      { providerID: "anthropic", id: "large-ctx", limit: { context: 1_000_000, output: 64_000 }, variants: [] },
+    ])
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => true,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const baseCap = cleanup.controller.state.policy.compaction.windowCapTokens
+    assert.equal(cleanup.controller.state.policy.compaction.autoCompactTokens, 276_000)
+
+    // Override compaction to 200,000
+    const setRes = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { compaction: { autoCompactTokens: 200_000 } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(setRes.ok, true)
+    assert.equal(setRes.settings.compaction.autoCompactTokens, 200_000)
+    assert.equal((await ctx.model.list())[0].limit.context, setRes.settings.compaction.windowCapTokens)
+
+    // Reset compaction override with null -> must restore project options.compaction (276,000)
+    const resetRes = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { compaction: null } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(resetRes.ok, true)
+    assert.equal(resetRes.settings.compaction.autoCompactTokens, 276_000)
+    assert.equal(resetRes.settings.compaction.windowCapTokens, baseCap)
+    assert.equal((await ctx.model.list())[0].limit.context, baseCap)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Consent summary includes complete job/catalog fields and rejects oversized summaries instead of truncating", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+    })
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async () => true,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    // Full catalog + job fields appear in consent summary
+    const res = await ctx.__test.invokeTool(
+      "pass_settings",
+      {
+        action: "apply",
+        changes: {
+          catalog: [
+            { product: "Orchard", area: "Core", station: "demo", requires: [] },
+            { product: "Orchard", area: "Web", station: "demo", requires: ["Core"] },
+          ],
+          jobs: [
+            {
+              root: repo,
+              stations: ["demo"],
+              job: {
+                id: "gh-poll",
+                kind: "deterministic",
+                cron: "*/10 * * * *",
+                zone: "America/Toronto",
+                paused: true,
+                catchupMs: 300_000,
+              },
+            },
+          ],
+        },
+      },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(res.ok, true)
+    const summary = ctx.__test.permissionAsserts[0]?.metadata?.summary ?? ""
+    assert.match(summary, /Orchard\/Web->demo\[requires=Core\]/)
+    assert.match(summary, /gh-poll\(kind=deterministic,root=.*,stations=demo,cron=\*\/10 \* \* \* \*,zone=America\/Toronto,paused=true,catchupMs=300000\)/)
+
+    // Oversized catalog summary is rejected with summary_too_large instead of truncating
+    const hugeCatalog = Array.from({ length: 60 }, (_, idx) => ({
+      product: `ProductWithLongName${idx}`,
+      area: `AreaWithLongName${idx}`,
+      station: "demo",
+      requires: [],
+    }))
+    const oversized = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { catalog: hugeCatalog } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(oversized.ok, false)
+    assert.equal(oversized.reason, "summary_too_large")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})

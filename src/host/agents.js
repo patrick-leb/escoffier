@@ -6,7 +6,7 @@ import {
   STATION_AGENT_ID,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
-import { validateModelRef } from "./settings.js"
+import { listAvailableModels, validateModelRef } from "./settings.js"
 
 const HEAD_SYSTEM_PROMPT = [
   "You are Head Chef, the conversational coordinator for Escoffier.",
@@ -171,9 +171,45 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       ]
     : []
 
+  // Validate persisted model overrides against current host model availability at startup
+  const invalidPersistedModels = new Set()
+  state.invalidPersistedModels = invalidPersistedModels
+  const startupModels = state.settings?.models ?? {}
+  if (Object.keys(startupModels).length > 0 && typeof ctx?.model?.list === "function") {
+    const modelsRes = await listAvailableModels(ctx)
+    if (!modelsRes.ok) {
+      verificationErrors.models = modelsRes.reason
+      for (const agentId of Object.keys(startupModels)) {
+        invalidPersistedModels.add(agentId)
+      }
+    } else {
+      for (const [agentId, rawRef] of Object.entries(startupModels)) {
+        const parsed = validateModelRef(rawRef)
+        if (!parsed.ok) {
+          invalidPersistedModels.add(agentId)
+          verificationErrors[`model:${agentId}`] = parsed.reason
+          continue
+        }
+        const match = modelsRes.models.find(
+          (m) => m.providerID === parsed.providerID && m.id === parsed.modelID,
+        )
+        if (!match) {
+          invalidPersistedModels.add(agentId)
+          verificationErrors[`model:${agentId}`] = "model_not_available"
+          continue
+        }
+        if (parsed.variant !== null && !match.variants.includes(parsed.variant)) {
+          invalidPersistedModels.add(agentId)
+          verificationErrors[`model:${agentId}`] = "model_variant_not_available"
+        }
+      }
+    }
+  }
+
   const reg = await ctx.agent.transform((editor) => {
     const configuredModels = state.settings?.models ?? {}
     const applyConfiguredModel = (agentId, agent) => {
+      if (invalidPersistedModels.has(agentId)) return
       const rawRef = configuredModels[agentId]
       if (typeof rawRef !== "string") return
       const parsed = validateModelRef(rawRef)
