@@ -50,6 +50,7 @@ The SQLite driver was probed on Node 24.1.0 and in OpenCode 2.5.1 with embedded 
 From the repository root, with a supported Node.js version:
 
 ```sh
+npm ci --ignore-scripts
 node --test test/docs/*.test.mjs
 ```
 

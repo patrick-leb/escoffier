@@ -146,7 +146,7 @@ OpenCode watches `opencode.json(c)` and reloads configuration on save (use `/rel
 Policy version remains `1` and Pass schema remains `1`. Because `rail` is optional, an existing `opencode.json` continues to work with default Rail settings after upgrading to 0.4.0.
 
 1. Finish or pause active work and reconcile any outstanding orders, worktrees or pending approvals.
-2. Back up your private state directory (`$OPENCODE_KITCHEN_HOME/escoffier/<profile>`, including `pass.sqlite`, SQLite sidecars, policy and station boards).
+2. Back up your private profile state (`$OPENCODE_KITCHEN_HOME/escoffier/<profile>`, including `policy.json`, `pass.sqlite` and SQLite sidecars) and your separate station boards (`$OPENCODE_KITCHEN_HOME/state/<station>/board.json`).
 3. Update the checkout to a reviewed **0.4.0** commit, run `npm ci --ignore-scripts`, optionally add `options.rail` to `opencode.json`, and run `/reload`.
 4. To roll back, restore the previous reviewed checkout and `opencode.json` (removing `options.rail` if added) and run `/reload`. Because Pass schema remains `1` and The Rail is read-only, rolling back does not require modifying `pass.sqlite`.
 
