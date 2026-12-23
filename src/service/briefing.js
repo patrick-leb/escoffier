@@ -1,0 +1,66 @@
+const id = text => typeof text === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(text) ? text : "unknown"
+const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown"
+const time = value => count(value) !== "unknown" && value < 8.64e15 ? new Date(value).toISOString() : "unknown"
+const list = value => Array.isArray(value) ? value : []
+
+// Host may enrich its scoped Pass snapshot with stations, lastBriefing
+// and verified completion timestamps. Do not interpolate briefs, errors,
+// ticket text, refs, or model recommendations.
+export function briefing(snapshot, now) {
+  const lines = [`Kitchen briefing · ${time(now)}`]
+  const records = list(snapshot?.records)
+  const groups = new Map()
+  function group(station) {
+    const key = id(station)
+    if (!groups.has(key)) groups.set(key,{product:"unknown",free:"unknown",active:[],done:[],blocked:[]})
+    return groups.get(key)
+  }
+  for (const station of list(snapshot?.stations)) {
+    const entry = group(station.id)
+    entry.product = id(station.product)
+    entry.free = count(station.free)
+  }
+  const since = snapshot?.lastBriefing ?? 0
+  const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key,r.data?.completedAt]))
+  if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
+  for (const order of list(snapshot?.orders)) {
+    for (const node of list(order.nodes)) {
+      const entry = group(node.station)
+      const key = `${id(order.id)}:${id(node.id)}`
+      if (node.state === "done") {
+        const at = completed.get(`dispatch:${key}`) ?? node.completedAt
+        if (!Number.isSafeInteger(at) || at > now) entry.done.push(`${key} (time unknown)`)
+        else if (at > since) entry.done.push(key)
+      } else if (["reserved","sent","leased"].includes(node.state)) entry.active.push(key)
+      else entry.blocked.push(key)
+    }
+  }
+  const ordered = [...groups].sort(([a,left],[b,right]) =>
+    left.product.localeCompare(right.product) || a.localeCompare(b))
+  for (const [station,entry] of ordered) {
+    lines.push(`${entry.product} / ${station} · free slots: ${entry.free}`,
+      `Delivered since ${time(since)}: ${entry.done.join(", ") || "—"}`,
+      `In flight: ${entry.active.join(", ") || "—"}`)
+    if (entry.blocked.length) lines.push(`Blocked / waiting: ${entry.blocked.join(", ")} · ${station}: check prerequisites`)
+  }
+  for (const task of list(snapshot?.tasks)) {
+    if (task.state === "uncertain") {
+      lines.push(`${id(task.target)}: uncertain delivery · Head: reconcile before retry`)
+    }
+  }
+  for (const {space,key,data} of records) {
+    if (space === "decision" && !["approved","denied","consumed"].includes(data?.state)) {
+      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
+    } else if (space === "schedule" || space === "health") {
+      const stale = time(data?.lastSuccess) === "unknown" || data.lastSuccess > now ||
+        data.lastAttempt > data.lastSuccess || data.error || data.lastError ||
+        data.stale === true || data.available === false || data.ok === false ||
+        ["failed","unavailable","degraded","stale"].includes(data.status) ||
+        (data.expires != null && data.expires <= now)
+      lines.push(`${id(key)}: ${stale ? "stale / unavailable" : "current"} · last success: ${time(data?.lastSuccess)}`)
+      if (space === "schedule") lines.push(`Next run: ${data?.paused ? "paused" : time(data?.nextDue)} · skipped: ${count(data?.skipped)}`)
+    }
+  }
+  if (!records.some(r => r.space === "health" || r.space === "schedule")) lines.push("Source freshness unavailable")
+  return lines.join("\n")
+}

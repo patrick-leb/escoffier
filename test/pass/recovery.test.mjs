@@ -1,0 +1,177 @@
+import assert from "node:assert/strict"
+import { execFile } from "node:child_process"
+import { chmodSync, copyFileSync, linkSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
+import { test } from "node:test"
+import { promisify } from "node:util"
+import { openPass } from "../../src/pass/index.js"
+import { fixture, node, options, order, settle, slot, worker } from "./helpers.mjs"
+
+const child = `
+  import { DatabaseSync } from "node:sqlite"
+  import { openPass } from "${new URL("../../src/pass/index.js", import.meta.url)}"
+  const [config, command, crash] = JSON.parse(process.argv[1])
+  const pass = await openPass(config)
+  if (crash === "before") {
+    const exec = DatabaseSync.prototype.exec
+    DatabaseSync.prototype.exec = function (sql) {
+      if (sql === "COMMIT") process.kill(process.pid, "SIGKILL")
+      return exec.call(this, sql)
+    }
+  }
+  const result = await pass.apply(command)
+  if (crash === "after") process.kill(process.pid, "SIGKILL")
+  if (crash === "prompt" && result.value.state === "leased") {
+    process.stdout.write("prompt", () => process.kill(process.pid, "SIGKILL"))
+  } else {
+    console.log(JSON.stringify(result))
+    await pass.close()
+  }
+`
+async function processApply(config, command, crash) {
+  const args = ["--input-type=module", "-e", child, JSON.stringify([config, command, crash])]
+  const {stdout} = await promisify(execFile)(process.execPath, args, {timeout: 10000})
+  return JSON.parse(stdout)
+}
+
+for (const shared of [true, false]) {
+  test(`independent writers race for one ${shared ? "source" : "slot"}`, async t => {
+    const {run, config, pass} = await fixture(t)
+    await run("submit", order("a", node("n")))
+    await run("submit", order("b", shared ? node("n", [], "web") : node("n", [], "demo", "other")))
+    const results = await Promise.all(["a", "b"].map(id =>
+      processApply(config, {type: "reserve", id, now: 11, ...slot("n", id)})))
+    assert.equal(results.filter(r => r.ok).length, 1)
+    assert.equal(results.find(r => !r.ok).code, shared ? "conflict" : "full")
+    const snap = await pass.read()
+    assert.equal(snap.rev, 3)
+    assert.equal(snap.tasks.length, 1)
+    assert.equal(snap.orders.filter(o => o.nodes[0].held).length, 1)
+  })
+}
+
+test("processes racing to update a record or acquire a lease see a single winner", async t => {
+  const {config, run, pass} = await fixture(t)
+  const race = (type, fields) => Promise.all(["a", "b"].map(id =>
+    processApply(config, {type, now: 10, ...fields(id), id: `${type}:${id}`})))
+  const writes = await race("put", id => ({space: "cursor", key: "daily", version: 0, data: {id}}))
+  assert.equal(writes.filter(r => r.ok).length, 1)
+  assert.equal(writes.find(r => !r.ok).code, "stale")
+  await run("submit", order("o", node("n")))
+  await run("reserve", slot("n"))
+  const leases = await race("lease", id => ({...worker, worker: id}))
+  assert.equal(leases.filter(r => r.value === null).length, 1)
+  const snap = await pass.read()
+  assert.equal(snap.rev, 4)
+  assert.equal(snap.records[0].version, 1)
+  assert.deepEqual(leases.find(r => r.value).value, snap.tasks[0])
+  assert.equal(snap.tasks[0].attempt, 1)
+})
+
+test("a failed audit insert rolls back both the task and its node", async t => {
+  const {config, run, pass} = await fixture(t)
+  await run("submit", order("o", node("n")))
+  const before = await pass.read()
+  const db = new DatabaseSync(config.file)
+  db.exec(`CREATE TRIGGER fault BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'audit fault'); END`)
+  db.close()
+  await assert.rejects(run("reserve", slot("n")), /audit fault/)
+  const {pass: reopened} = await fixture(t, config)
+  assert.deepEqual(await reopened.read(), before)
+})
+
+test("crash either side of commit, then after prompt before receipt, preserves a single hold", async t => {
+  const {pass, run, config, reject} = await fixture(t)
+  await run("submit", order("o", node("n")))
+  const reserve = {type: "reserve", id: "r", now: 10, ...slot("n")}
+  const before = await pass.read()
+  await assert.rejects(processApply(config, reserve, "before"), {signal: "SIGKILL"})
+  assert.deepEqual(await pass.read(), before)
+  await assert.rejects(processApply(config, reserve, "after"), {signal: "SIGKILL"})
+  const {value: task} = await pass.apply({...reserve, now: 11})
+  assert.equal(task.due, 10)
+  assert.equal((await pass.read()).rev, 2)
+  const lease = {type: "lease", id: "l", now: 12, ...worker}
+  await assert.rejects(processApply(config, lease, "prompt"), {signal: "SIGKILL", stdout: "prompt"})
+  assert.equal(await run("recover", {now: 17}), 1)
+  assert.equal(await run("lease", {...worker, now: 18}), null)
+  await reject("stale", "settle", {...settle(task.id, "sent"), now: 18})
+  await reject("conflict", "release", {orderId: "o", nodeId: "n"})
+  const snap = await pass.read()
+  assert.deepEqual(snap.tasks.map(t => t.state), ["uncertain"])
+  assert.equal(snap.orders[0].nodes[0].held, true)
+  await run("resolve", {taskId: task.id, state: "sent", result: {verified: true}, now: 19})
+  assert.equal(await run("lease", {...worker, now: 20}), null)
+})
+
+test("offline backup restores replay history and profile; refuse future and foreign schemas", async t => {
+  const {pass, run, config} = await fixture(t)
+  const submit = {type: "submit", id: "o", now: 1, ...order("o", node("n"))}
+  const receipt = await pass.apply(submit)
+  await run("reserve", slot("n"))
+  const snapshot = await pass.read()
+  await pass.close()
+  const backup = options(t)
+  copyFileSync(config.file, backup.file)
+  const restored = await openPass(backup)
+  assert.deepEqual(await restored.apply({...submit, now: 100}), receipt)
+  assert.deepEqual(await restored.read(), snapshot)
+  await restored.close()
+  await assert.rejects(openPass({...backup, profile: "work"}), /profile mismatch/)
+  const live = await openPass(config)
+  const db = new DatabaseSync(config.file)
+  db.exec("PRAGMA user_version=2")
+  db.close()
+  await assert.rejects(live.apply(submit), /schema/)
+  await assert.rejects(openPass(config), /schema/)
+  const other = options(t)
+  writeFileSync(other.file, "", {mode: 0o600})
+  const foreign = new DatabaseSync(other.file)
+  foreign.exec("CREATE TABLE unrelated (id)")
+  foreign.close()
+  await assert.rejects(openPass(other), /schema/)
+})
+
+test("storage faults close the handle; busy timeout leaves no partial writes", async t => {
+  const {pass, config} = await fixture(t)
+  const other = new DatabaseSync(config.file)
+  other.exec("BEGIN IMMEDIATE")
+  try {
+    await assert.rejects(pass.apply({type: "submit", id: "s", now: 1, ...order("o", node("n"))}), /locked/)
+  } finally {
+    other.exec("ROLLBACK")
+    other.close()
+  }
+  await assert.rejects(pass.apply({type: "recover", id: "r", now: 2}), /closed/)
+  const {pass: reopened} = await fixture(t, config)
+  assert.equal((await reopened.read()).rev, 0)
+})
+
+test("private profile paths reject unsafe modes, links and sidecars", async t => {
+  const config = options(t)
+  const {file} = config
+  await assert.rejects(openPass({...config, file: "relative"}), /path/)
+  await assert.rejects(openPass({...config, profile: "test"}), /profile/)
+  const pass = await openPass({...config, profile: "work"})
+  await pass.close()
+  assert.equal(statSync(file).mode & 0o777, 0o600)
+  chmodSync(file, 0o644)
+  await assert.rejects(openPass(config), /Unsafe/)
+  chmodSync(file, 0o600)
+  chmodSync(dirname(file), 0o755)
+  await assert.rejects(openPass(config), /Unsafe/)
+  chmodSync(dirname(file), 0o700)
+  const alias = join(dirname(file), "alias")
+  symlinkSync(file, alias)
+  await assert.rejects(openPass({...config, file: alias}), /Unsafe/)
+  unlinkSync(alias)
+  symlinkSync(dirname(file), alias)
+  await assert.rejects(openPass({...config, file: join(alias, "nested", "db")}), /Unsafe/)
+  unlinkSync(alias)
+  linkSync(file, alias)
+  await assert.rejects(openPass(config), /Unsafe/)
+  unlinkSync(alias)
+  symlinkSync(file, file + "-journal")
+  await assert.rejects(openPass(config), /Unsafe/)
+})

@@ -1,2 +1,57 @@
-# escoffier
-Coordinate AI coding agents across projects with OpenCode, isolated worktrees and a live order board.
+# Escoffier for OpenCode V2
+
+**0.4.0 · The Rail · Standalone public plugin.** [Project website](https://patrick-leb.github.io/escoffier/) · Start with [the sandbox](docs/install.md) or [an offline order](docs/first-order.md). Neither exercise needs a provider account.
+
+Escoffier is designed to answer three questions across projects: **Who owns this work? What can start now? What needs my decision?** You give an order in OpenCode. Each project keeps its own lead, worktrees and review process. A shared local ledger called **The Pass** records the handoffs.
+
+**Observation and planning by default.** A clean installation can save proposals, not dispatch them or change schedules. Configure independent consent in trusted installation code first. Work Jira requires a separate site-specific scope check. These gates do not cancel previously admitted work.
+
+## Start here
+
+| I want to… | Read |
+|---|---|
+| Watch active orders, live Stations and history on the read-only board | [The Rail](docs/rail.md) |
+| Install from source, check the native host or uninstall | [Local setup and sandbox](docs/install.md) |
+| Try an example without changing my setup | [Your first order](docs/first-order.md) |
+| Run a real dependency graph and simulate waking a scheduler | [Offline labs](docs/offline.md) |
+| Trace a missed merge from Core or Market to Website | [Orchard product walkthrough](docs/orchard.md) |
+| Understand who can approve or change work | [Roles, decisions and handoffs](docs/flow.md) |
+| Compare Home and Work, review defaults or enable optional compaction | [Configuration reference](docs/configuration.md) |
+| Check tool inputs and interpret an order's status | [Conversation tools](docs/tools.md) |
+| Approve one proposal from a separate signing device | [Offline approval cookbook](docs/approvals.md) |
+| Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
+| Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
+| Review provider access and merge gates | [Safety boundaries](docs/safety.md) |
+| Diagnose a stalled order or undo a rollout | [Troubleshooting and recovery](docs/recovery.md) |
+
+## What you can rely on
+
+The evidence below covers the standalone plugin and its individual components. It does not certify unattended live provider deployments.
+
+| Status | Scope |
+|---|---|
+| Verified offline | The Pass: SQLite reservations, dependencies, task leases, reload handoff and recovery. |
+| Verified with local data and fakes | Service: clock calculations, intake decisions, briefings and guarded Slack logic. |
+| Verified with simulated evidence | Product: routing, merge audits, cleanup decisions, read-only adapters and downstream impact detection. |
+| Native smoke test | OpenCode 2.5.1 activation, Head and Sous permission checks and SQLite initialization; OpenCode 2.6.7 packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery. |
+| Tested with a simulated host | Signed approval, Jira scope checks, station handoff, scheduling, uncertain delivery, hold release, durable drift candidates, Slack teardown, opt-in compaction (`autoCompactTokens: 276000`), and Rail projection (orders, live Stations, `escoffier.rail` RPC, TUI and Desktop GUI harnesses with fake transports). |
+| Not verified end to end | Live OpenCode Desktop app rendering and trust-prompt approval, mobile pairing and remote access, live model and cook execution, unattended external jobs, Slack delivery and forge or tracker mutations. |
+| Not activated | GitHub, GitLab, Jira, Slack and optional Kitchen Memory. |
+| Outside the design | Rail approvals or actions, mobile Rail UI, Slack DMs or group DMs, unattended sensitive merges, automatic elevation of permissions. |
+
+The [offline labs](docs/offline.md) run implementation code. The handbook tests load both example policies through the host parser. The [operating model](docs/flow.md) describes the full intended workflow. Review [what loading connects](docs/install.md#what-loading-does-not-connect) and [who can answer an approval](docs/safety.md#an-order-is-not-an-approval) before planning a rollout.
+
+## Runtime decision
+
+`opencode-escoffier` targets Node.js `^22.15.0 || >=24` (22.15 or newer within 22, or 24 and later) and pins `@opencode/plugin@2.5.1`.
+
+The SQLite driver was probed on Node 24.1.0 and in OpenCode 2.5.1 with embedded Bun 1.4.4. The assembled plugin passed the native load test on OpenCode 2.5.1. Other host versions have not been verified. See [storage requirements](docs/recovery.md#pass-will-not-open).
+
+From the repository root, with a supported Node.js version:
+
+```sh
+npm ci --ignore-scripts
+node --test test/docs/*.test.mjs
+```
+
+This checks navigation and runs reviewed examples with disposable state. It does not load OpenCode, contact a provider or write operator state.

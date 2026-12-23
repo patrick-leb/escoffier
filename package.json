@@ -1,0 +1,35 @@
+{
+  "name": "opencode-escoffier",
+  "version": "0.4.0",
+  "type": "module",
+  "description": "Escoffier — native OpenCode V2 multi-station brigade coordinator plugin.",
+  "license": "MIT",
+  "homepage": "https://patrick-leb.github.io/escoffier/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/patrick-leb/escoffier.git"
+  },
+  "engines": {
+    "node": "^22.15.0 || >=24"
+  },
+  "exports": {
+    ".": "./src/index.js",
+    "./host": "./src/host/index.js",
+    "./tui": "./src/tui/index.tsx",
+    "./gui-experimental": "./src/gui/plugin.toml"
+  },
+  "files": [
+    "README.md",
+    "docs",
+    "examples",
+    "src"
+  ],
+  "scripts": {
+    "test": "node --test test/*/*.test.mjs",
+    "test:host": "node --test test/host/*.test.mjs",
+    "test:integration": "node --test test/integration/*.test.mjs"
+  },
+  "dependencies": {
+    "@opencode/plugin": "2.5.1"
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "profile": "work",
+  "headRoot": "/srv/platform",
+  "mode": "observe",
+  "memory": false,
+  "locations": [
+    {
+      "root": "/srv/platform",
+      "stations": [
+        {
+          "id": "billing",
+          "manifest": ".opencode/stations/billing.json",
+          "forgeRepo": "example/platform",
+          "jiraSite": "jira.example.invalid",
+          "legacy": {}
+        }
+      ]
+    }
+  ],
+  "jobs": [],
+  "catalog": [],
+  "jiraReadTools": [],
+  "slack": { "enabled": false, "team": null, "channels": [] }
+}

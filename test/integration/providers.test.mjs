@@ -1,0 +1,295 @@
+import assert from "node:assert/strict"
+import { generateKeyPairSync, sign } from "node:crypto"
+import fs from "node:fs"
+import path from "node:path"
+import test from "node:test"
+import { setImmediate } from "node:timers/promises"
+import * as entry from "opencode-escoffier"
+import { consentMessage, createEscoffierPlugin, createSignedConsentVerifier } from "opencode-escoffier/host"
+import { openPass } from "../../src/pass/index.js"
+import {
+  createDemoManifest, createFakeCtx, makeTempSandbox, writePrivatePolicy, writeStationManifest,
+} from "../host/helpers.mjs"
+
+const target = { product: "Demo", area: "Core", station: "core", forge: "github", repo: "org/core", base: "main" }
+const policies = [{
+  id: "api", product: "Demo", upstreamArea: "Core", upstreamStation: "core",
+  downstreamArea: "Web", downstreamStation: "web", matchPaths: ["api/**"],
+}]
+
+async function fixture(t, profile, ids, { formBehavior = "reject", jira = false } = {}) {
+  const sb = makeTempSandbox()
+  const root = fs.realpathSync(sb.base)
+  const previous = { home: process.env.OPENCODE_KITCHEN_HOME, profile: process.env.ESCOFFIER_PROFILE }
+  process.env.OPENCODE_KITCHEN_HOME = sb.kitchenHome
+  process.env.ESCOFFIER_PROFILE = profile
+  const work = profile === "work"
+  const stations = ["core", "web"].map(id => {
+    const manifest = `.opencode/stations/${id}.json`
+    writeStationManifest(root, manifest, createDemoManifest(id, root,
+      work ? { profile, intake: { provider: "jira-mcp", mcpServer: "jira", jql: "project = DEMO" } } : {}))
+    return { id, manifest, forgeRepo: `org/${id}`, jiraSite: work ? "jira.example.com" : null, legacy: {} }
+  })
+  const { dir } = writePrivatePolicy(sb.kitchenHome, profile, {
+    version: 1, profile, headRoot: root, mode: "auto", memory: false, locations: [{ root, stations }],
+    jobs: ids.map(id => ({
+      root, stations: ["core"],
+      job: { id, kind: jira ? "agent" : "deterministic", cron: "0 0 * * *", zone: "UTC", paused: false, catchupMs: 60000 },
+    })),
+    catalog: ["Core", "Web"].map(area => ({ product: "Demo", area, station: area.toLowerCase(), requires: [] })),
+    jiraReadTools: jira ? ["jira_search_issues"] : [],
+    slack: work ? { enabled: true, team: "T123", channels: ["C123", "C456"] }
+      : { enabled: false, team: null, channels: [] },
+  })
+  const file = path.join(dir, "pass.sqlite")
+  const pass = await openPass({ file, profile })
+  const ctx = createFakeCtx({
+    directory: root, options: { profile, stations: [stations[0].manifest] }, formBehavior,
+  })
+  const { id: headSessionID } = await ctx.session.create({})
+  await ctx.session.switchAgent({ sessionID: headSessionID, agent: "head-chef" })
+  const cleanups = []
+  t.after(async () => {
+    for (const cleanup of cleanups) await cleanup()
+    await pass.close()
+    if (previous.home === undefined) delete process.env.OPENCODE_KITCHEN_HOME
+    else process.env.OPENCODE_KITCHEN_HOME = previous.home
+    if (previous.profile === undefined) delete process.env.ESCOFFIER_PROFILE
+    else process.env.ESCOFFIER_PROFILE = previous.profile
+    sb.cleanup()
+  })
+  async function setup(ports) {
+    const plugin = ports ? createEscoffierPlugin({ profile, headSessionID, ...ports }) : entry.default
+    const cleanup = await plugin.setup(ctx)
+    cleanups.push(cleanup)
+    return cleanup
+  }
+  async function run(...names) {
+    for (const target of names) {
+      const taskId = `manual:${target}`
+      assert.ok((await pass.apply({
+        type: "enqueue", id: taskId, now: 1, taskId, kind: "job", target, due: 1, payload: {},
+      })).ok)
+    }
+    ctx.__test.emitEvent({ type: "session.idle" })
+    await setImmediate()
+    return pass.read()
+  }
+  return { ctx, pass, setup, run, headSessionID, root }
+}
+
+test("scripted once and digest cannot schedule; only a pinned signature on this form and proposal works", async t => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519")
+  let mode = "missing"
+  const { ctx, pass, setup, headSessionID, root } = await fixture(t, "home", ["daily"], {
+    async formBehavior(form) {
+      const { proposalId, digest } = form.metadata
+      const { proposal } = (await pass.read()).records.find(r => r.key === proposalId).data
+      if (mode !== "missing") {
+        const bytes = consentMessage({ proposal, sessionID: form.sessionID,
+          formID: mode === "foreign" ? "different-form" : form.id })
+        fs.writeFileSync(path.join(directory, `${digest}.sig`), sign(null, bytes, privateKey), { mode: 0o600 })
+      }
+      form.state = { status: "answered", answer: { approve: true, digest } }
+    },
+  })
+  const directory = path.join(root, "approvals")
+  fs.mkdirSync(directory, { mode: 0o700 })
+  const verifyConsent = createSignedConsentVerifier({
+    publicKey: publicKey.export({ type: "spki", format: "pem" }), directory,
+  })
+  const schedule = () => ctx.__test.invokeTool("pass_schedule", { jobId: "daily", action: "pause" },
+    { agent: "head-chef", sessionID: headSessionID })
+  const dispose = await setup()
+  assert.equal((await schedule()).reason, "trusted_consent_unavailable")
+  await dispose()
+  ctx.options.verifyConsent = async () => true
+  const untrusted = await setup()
+  await assert.rejects(schedule, /workflow disabled/)
+  await untrusted()
+  delete ctx.options.verifyConsent
+  await setup({ verifyConsent })
+  assert.equal((await schedule()).reason, "unverified_consent_provenance")
+  mode = "foreign"
+  assert.equal((await schedule()).reason, "unverified_consent_provenance")
+  assert.equal((await pass.read()).records.some(r => r.space === "schedule"), false)
+  mode = "signed"
+  assert.equal((await schedule()).ok, true)
+  assert.equal((await pass.read()).records.find(r => r.space === "schedule").data.paused, true)
+})
+
+test("Work grants no MCP actions until the operator verifies the exact registered scope", async t => {
+  const { ctx, setup } = await fixture(t, "work", ["intake"], { jira: true })
+  for (const verifyJiraScope of [undefined, async () => ({ verified: true }), async () => { throw Error() }]) {
+    const dispose = await setup({ verifyJiraScope })
+    assert.equal(await ctx.agent.get({ agentID: "aboyeur-jira" }), undefined)
+    assert.deepEqual(ctx.__test.runContextHooks("aboyeur-jira", { jira_search_issues: {}, pass_intake_report: {} }), {})
+    await dispose()
+  }
+  await setup({ verifyJiraScope: async scope =>
+    scope.profile === "work" && scope.tools.join() === "jira_search_issues" &&
+    scope.mcpServer === "jira" && scope.station.jiraSite === "jira.example.com" &&
+    scope.station.id === "core" && scope.jql === "project = DEMO" })
+  const agent = await ctx.agent.get({ agentID: "aboyeur-jira" })
+  assert.ok(agent.permissions.some(r => r.action === "jira_search_issues" && r.effect === "allow"))
+})
+
+test("factory runs scoped Home reads and briefing through the real worker, without consent or dispatch", async t => {
+  assert.deepEqual(Object.keys(entry), ["default"])
+  assert.throws(() => createEscoffierPlugin({ jobs: {} }), /pin a profile/)
+  const { ctx, pass, setup, run, headSessionID } = await fixture(t, "home", ["issues", "poll", "impact", "daily"])
+  const ref = { forge: "github", repo: "org/core", base: "main", number: 4, head: "abcdef1" }
+  assert.ok((await pass.apply({
+    type: "put", id: "report", space: "delivery", key: "dispatch:ord:n", version: 0, now: 1,
+    data: { stationId: "core", outcome: "pr-open", ref, summary: "private text" },
+  })).ok)
+  const calls = []
+  await setup({ jobs: {
+    issues: { handler: "github", gh(argv) {
+      calls.push(argv)
+      return { incomplete_results: false, total_count: 1, items: [{
+        repository_url: "https://api.github.com/repos/org/core", number: 7, state: "open",
+        assignee: null, assignees: [], labels: [{ name: "chef-ready" }], updated_at: "v1", title: "private text",
+      }] }
+    } },
+    poll: { handler: "forge", forgeRead(input) {
+      calls.push(input)
+      return { ...input, state: "open", mergeSha: null, files: ["api/orders"], ci: "passed",
+        approvals: 1, unresolved: 0, mergeable: true, complete: true }
+    } },
+    impact: { handler: "drift", targets: [target], policies, readMergedChanges(input, watermark) {
+      calls.push({ input, watermark })
+      return { ...input, headSha: "abcdef2", watermarkAncestry: "none", complete: true,
+        changes: [{ mergeSha: "abcdef2", number: 4, files: ["api/orders"], source: "pr", complete: true }] }
+    } },
+    daily: { handler: "briefing" },
+  } })
+  const snap = await run("issues", "poll", "impact", "daily")
+  assert.deepEqual(snap.tasks.map(task => task.state), Array(4).fill("done"))
+  assert.ok(calls[0].includes("GET") && calls[0].some(arg => arg.startsWith("q=repo:org/core ")))
+  assert.deepEqual(calls.slice(1), [ref, { input: target, watermark: null }])
+  const candidates = snap.records.filter(r => r.space === "candidate")
+  assert.equal(candidates.length, 2)
+  assert.equal(candidates[0].key, "github:org/core#7")
+  assert.equal(candidates[0].data.action, "propose")
+  assert.equal(candidates[1].data.proposal.autoApproved, false)
+  assert.equal(candidates[1].data.stationId, "web")
+  assert.ok(snap.records.some(r => r.space === "drift" && r.data.obligations.length === 1))
+  assert.equal(ctx.__test.prompts.length, 1)
+  assert.equal(ctx.__test.prompts[0].sessionID, headSessionID)
+  assert.match(ctx.__test.prompts[0].text, /Demo \/ core/)
+  assert.doesNotMatch(JSON.stringify([ctx.__test.prompts, candidates]), /private text/)
+  assert.deepEqual(snap.orders, [])
+  assert.equal(ctx.__test.forms.size, 0)
+})
+
+test("default, narrowed options, untrusted config and profile mismatch cannot activate providers", async t => {
+  const { ctx, setup, run } = await fixture(t, "home", ["issues"])
+  let calls = 0
+  const jobs = { issues: { handler: "github", gh() { calls++ } } }
+  const dispose = await setup()
+  assert.equal((await run("issues")).tasks[0].state, "pending")
+  await dispose()
+  for (const [options, profile] of [
+    [{ stations: [] }, "home"], [{ jobs: [] }, "home"], [{ providers: { jobs } }, "home"], [{}, "work"],
+  ]) {
+    ctx.options = { profile: "home", stations: [".opencode/stations/core.json"], ...options }
+    const cleanup = await setup({ profile, jobs })
+    assert.equal((await run()).tasks[0].state, "pending")
+    await cleanup()
+  }
+  assert.equal(calls, 0)
+})
+
+test("rejects foreign drift reads and pauses GitHub auth failures without persisting provider errors", async t => {
+  const { setup, run } = await fixture(t, "home", ["issues", "impact"])
+  let reads = 0
+  await setup({ jobs: {
+    issues: { handler: "github", gh() { throw Object.assign(new Error("private text"), { status: 401 }) } },
+    impact: { handler: "drift", targets: [{ ...target, repo: "other/repo" }], policies,
+      readMergedChanges() { reads++ } },
+  } })
+  const snap = await run("issues", "impact")
+  assert.deepEqual(snap.tasks.map(task => task.state), ["failed", "failed"])
+  assert.equal(reads, 0)
+  assert.ok(snap.records.find(r => r.space === "schedule" && r.key === "issues").data.paused)
+  assert.doesNotMatch(JSON.stringify(snap), /private text/)
+})
+
+test("paused schedules block even a queued manual read; observe stores IDs without revisions", async t => {
+  const { ctx, pass, setup, run } = await fixture(t, "home", ["issues"])
+  ctx.options.mode = "observe"
+  let reads = 0
+  await setup({ jobs: { issues: { handler: "github", gh() {
+    reads++
+    return { incomplete_results: false, total_count: 1, items: [{
+      repository_url: "https://api.github.com/repos/org/core", number: 9, state: "open",
+      assignee: null, assignees: [], labels: [{ name: "chef-ready" }], updated_at: "v1",
+    }] }
+  } } } })
+  const paused = { jobId: "issues", paused: true, cursor: Math.floor(Date.now() / 60000) * 60000 }
+  assert.ok((await pass.apply({
+    type: "put", space: "schedule", key: "issues", version: 0, id: "pause", now: 1, data: paused,
+  })).ok)
+  const snap = await run("issues")
+  assert.equal(reads, 0)
+  assert.equal(snap.tasks[0].state, "pending")
+  const schedule = snap.records.find(r => r.space === "schedule")
+  assert.ok((await pass.apply({
+    type: "put", space: "schedule", key: "issues", version: schedule.version, id: "resume",
+    now: Date.now(), data: { ...schedule.data, paused: false },
+  })).ok)
+  const resumed = await run()
+  assert.equal(reads, 1)
+  const candidate = resumed.records.find(r => r.space === "candidate")
+  assert.equal(candidate.data.action, "observe")
+  assert.equal(candidate.data.revision, undefined)
+})
+
+test("Work subscribes only to narrowed public metadata, queues opaque asks once, and fences disposal", async t => {
+  const { ctx, pass, setup, run, headSessionID } = await fixture(t, "work", ["issues"])
+  ctx.options.slack = { enabled: true, team: "T123", channels: ["C123"] }
+  let receive, scope, stopped = 0, reads = 0, posts = 0
+  const slack = {
+    publicOnly: true,
+    subscribe(options, callback) { scope = options; receive = callback; return () => { stopped++ } },
+    metadata: (team, id) => ({ team, id, type: "channel", shared: false, private: false }),
+    read() { reads++; return { topic: "private text" } },
+    fact: () => null,
+    post() { posts++ },
+  }
+  await (await setup({ slack: { ...slack, publicOnly: false } }))()
+  assert.equal(receive, undefined)
+  const cleanup = await setup({ slack, jobs: { issues: { handler: "github", gh() { reads++ } } } })
+  assert.equal((await run("issues")).tasks[0].state, "pending")
+  assert.deepEqual(scope.channels, ["C123"])
+  const event = { team: "T123", channel: "C123", ts: "123.45", threadTs: null, bot: false }
+  assert.equal((await receive({ ...event, channel: "C456" })).action, "deny")
+  assert.equal((await receive(event)).action, "ask")
+  assert.equal((await receive(event)).action, "deny")
+  assert.equal(reads, 1)
+  const decision = (await pass.read()).records.find(r => r.space === "decision")
+  assert.equal(decision.data.status, "pending")
+  assert.ok(ctx.__test.prompts[0].text.includes(decision.key))
+  assert.doesNotMatch(ctx.__test.prompts[0].text, /private text|C123|123\.45/)
+  assert.equal(posts, 0)
+  slack.fact = () => ({
+    approved: true, verified: true, public: true, lowRisk: true, expires: Date.now() + 60000, text: "Ready",
+  })
+  slack.post = (...args) => {
+    assert.deepEqual(args, ["T123", "C123", "120.45", "Verified update: Ready"])
+    posts++
+    return { ts: "128.45" }
+  }
+  assert.equal((await receive({ ...event, ts: "126.45", threadTs: "120.45" })).action, "posted")
+  slack.fact = () => null
+  await ctx.session.switchAgent({ sessionID: headSessionID, agent: "build" })
+  await receive({ ...event, ts: "124.45" })
+  assert.equal(ctx.__test.prompts.length, 1)
+  assert.equal(posts, 1)
+  await cleanup()
+  assert.equal(stopped, 1)
+  assert.equal(scope.signal.aborted, true)
+  await receive({ ...event, ts: "125.45" })
+  assert.equal(reads, 3)
+})

@@ -1,0 +1,568 @@
+import { execFileSync } from "node:child_process"
+import fs from "node:fs"
+import path from "node:path"
+import {
+  DIRECT_SOURCE_RE,
+  GITHUB_SOURCE_RE,
+  JIRA_KEY_RE,
+  JIRA_SOURCE_RE,
+  isDirectSource,
+  isPlainObject,
+  isValidSource,
+  sanitizeSlug,
+} from "./constants.js"
+import { isPathInside, safeRealpath } from "./policy.js"
+
+export function getStationBoardPath(stationId, kitchenHome) {
+  return path.join(kitchenHome, "state", sanitizeSlug(stationId), "board.json")
+}
+
+function lstatSafe(targetPath) {
+  try {
+    return { exists: true, stat: fs.lstatSync(targetPath) }
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+      return { exists: false, stat: null }
+    }
+    return { exists: false, error: true, code: err?.code ?? "EIO" }
+  }
+}
+
+export function readBoardReadOnly(stationId, kitchenHome) {
+  const boardPath = getStationBoardPath(stationId, kitchenHome)
+  const probe = lstatSafe(boardPath)
+  if (probe.error) {
+    return { ok: false, reason: "unreadable_board_json", stationId }
+  }
+  if (!probe.exists) {
+    return { ok: true, missing: true, board: { stationId, active: {}, history: [] }, boardPath }
+  }
+  if (probe.stat.isSymbolicLink() || !probe.stat.isFile()) {
+    return { ok: false, reason: "unsafe_board_file", stationId }
+  }
+  try {
+    const parsed = JSON.parse(fs.readFileSync(boardPath, "utf8"))
+    if (!isPlainObject(parsed) || !isPlainObject(parsed.active)) {
+      return { ok: false, reason: "malformed_board_json", stationId }
+    }
+    if (parsed.history !== undefined && !Array.isArray(parsed.history)) {
+      return { ok: false, reason: "malformed_board_history", stationId }
+    }
+    return { ok: true, missing: false, board: parsed, boardPath }
+  } catch {
+    return { ok: false, reason: "unreadable_board_json", stationId }
+  }
+}
+
+export function resolveBoardTicketSource(ticket, stationReg, persistedTicketRecords, profile) {
+  const recordKey = `${stationReg.id}:${ticket}`
+  const persisted = persistedTicketRecords.get(recordKey)
+  const legacySource = stationReg.legacy?.[ticket] ?? null
+
+  if (persisted) {
+    if (legacySource && legacySource !== persisted) {
+      return { ok: false, reason: "conflicting_ticket_mapping", ticket }
+    }
+    return { ok: true, source: persisted }
+  }
+
+  if (legacySource) {
+    return { ok: true, source: legacySource }
+  }
+
+  // Unambiguous Work Jira key + registered jiraSite
+  if (profile === "work" && stationReg.jiraSite && JIRA_KEY_RE.test(ticket)) {
+    return { ok: true, source: `jira:${stationReg.jiraSite.toLowerCase()}:${ticket.toUpperCase()}` }
+  }
+
+  // Unambiguous Home numeric GitHub issue + registered forgeRepo
+  if (profile === "home" && stationReg.forgeRepo) {
+    const numMatch = /^(?:gh-)?([1-9][0-9]*)$/i.exec(ticket)
+    if (numMatch) {
+      return { ok: true, source: `github:${stationReg.forgeRepo.toLowerCase()}#${numMatch[1]}` }
+    }
+  }
+
+  // Direct sources or anything else require persisted or explicit legacy mapping; fail closed!
+  return { ok: false, reason: "unknown_board_ticket_mapping", ticket, stationId: stationReg.id }
+}
+
+export function collectStationOccupancy({
+  stationReg,
+  profile,
+  kitchenHome,
+  records,
+  readBoard = readBoardReadOnly,
+}) {
+  const loaded = readBoard(stationReg.id, kitchenHome)
+  if (!loaded.ok) return loaded
+
+  const persistedTicketRecords = new Map()
+  for (const rec of records) {
+    if (rec.space === "ticket" && typeof rec.key === "string" && typeof rec.data?.source === "string") {
+      persistedTicketRecords.set(rec.key, rec.data.source)
+    }
+  }
+
+  const occupied = []
+  const seenSources = new Set()
+  const entriesBySource = new Map()
+
+  for (const [ticket, entry] of Object.entries(loaded.board.active)) {
+    const resolved = resolveBoardTicketSource(ticket, stationReg, persistedTicketRecords, profile)
+    if (!resolved.ok) return resolved
+    if (!isValidSource(resolved.source)) {
+      return { ok: false, reason: "invalid_resolved_board_source", ticket, source: resolved.source }
+    }
+    if (seenSources.has(resolved.source)) {
+      return { ok: false, reason: "duplicate_board_source_collision", source: resolved.source, stationId: stationReg.id }
+    }
+    seenSources.add(resolved.source)
+    occupied.push(resolved.source)
+    entriesBySource.set(resolved.source, { ticket, entry })
+  }
+
+  return {
+    ok: true,
+    missing: Boolean(loaded.missing),
+    occupied,
+    entriesBySource,
+    board: loaded.board,
+  }
+}
+
+export function collectProfileOccupancy({
+  stationsById,
+  profile,
+  kitchenHome,
+  records,
+  readBoard = readBoardReadOnly,
+}) {
+  const byStation = new Map()
+  const sourceOwners = new Map()
+
+  for (const [stationId, stationReg] of stationsById.entries()) {
+    const res = collectStationOccupancy({
+      stationReg,
+      profile,
+      kitchenHome,
+      records,
+      readBoard,
+    })
+    if (!res.ok) return res
+    byStation.set(stationId, res)
+    for (const source of res.occupied) {
+      if (sourceOwners.has(source)) {
+        return {
+          ok: false,
+          reason: "cross_station_board_collision",
+          source,
+          stations: [sourceOwners.get(source), stationId],
+        }
+      }
+      sourceOwners.set(source, stationId)
+    }
+  }
+
+  return { ok: true, byStation, sourceOwners }
+}
+
+function defaultInspectWorktreeGit(worktreePath) {
+  const branch = execFileSync("git", ["-C", worktreePath, "rev-parse", "--abbrev-ref", "HEAD"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim()
+  const head = execFileSync("git", ["-C", worktreePath, "rev-parse", "HEAD"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim()
+  const status = execFileSync(
+    "git",
+    ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+    {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  )
+  return { branch, head, dirtyLines: status.split("\n").filter((l) => l.length > 0) }
+}
+
+function parseGitWorktreePorcelain(stdout) {
+  const entries = []
+  let current = null
+  for (const line of String(stdout).split("\n")) {
+    if (line.startsWith("worktree ")) {
+      if (current) entries.push(current)
+      current = { path: line.slice("worktree ".length).trim(), branch: null }
+    } else if (line.startsWith("branch ") && current) {
+      current.branch = line.slice("branch ".length).trim().replace(/^refs\/heads\//, "")
+    }
+  }
+  if (current) entries.push(current)
+  return entries
+}
+
+function defaultListGitWorktrees(repoRoot) {
+  if (!repoRoot) return { ok: true, entries: [] }
+  const dotGit = lstatSafe(path.join(repoRoot, ".git"))
+  if (dotGit.error) return { ok: false, reason: "unverifiable_git_worktree_list" }
+  if (!dotGit.exists) return { ok: true, entries: [] }
+  try {
+    const out = execFileSync("git", ["-C", repoRoot, "worktree", "list", "--porcelain"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    return { ok: true, entries: parseGitWorktreePorcelain(out) }
+  } catch {
+    return { ok: false, reason: "unverifiable_git_worktree_list" }
+  }
+}
+
+function inspectExistingTreePath({
+  worktreePath,
+  stationReg,
+  expectedBranch,
+  expectedHead,
+  kitchenHome,
+  inspectGit,
+  orphanMode = false,
+}) {
+  const probe = lstatSafe(worktreePath)
+  if (probe.error) {
+    return { ok: false, reason: "unverifiable_worktree_filesystem", worktreePath }
+  }
+  if (!probe.exists) {
+    return { ok: true, absent: true }
+  }
+  if (probe.stat.isSymbolicLink()) {
+    return { ok: false, reason: "symlink_worktree_path", worktreePath }
+  }
+
+  const realTree = safeRealpath(worktreePath)
+  const expectedParent = safeRealpath(path.join(kitchenHome, "worktrees"))
+  if (!realTree) {
+    return { ok: false, reason: "unverifiable_worktree_path", worktreePath }
+  }
+  if (stationReg?.root && realTree === stationReg.root) {
+    return { ok: false, reason: "primary_checkout_forbidden", worktreePath }
+  }
+  if (!expectedParent || !isPathInside(expectedParent, realTree)) {
+    return { ok: false, reason: "unregistered_worktree_path", worktreePath }
+  }
+
+  let gitInfo
+  try {
+    gitInfo = inspectGit(realTree)
+  } catch {
+    return {
+      ok: false,
+      reason: orphanMode ? "orphan_worktree_exists" : "unverifiable_worktree_git",
+      worktreePath,
+    }
+  }
+
+  if (expectedBranch && gitInfo.branch !== expectedBranch) {
+    return { ok: false, reason: "mismatched_worktree_branch", expectedBranch, observedBranch: gitInfo.branch }
+  }
+  if (expectedHead && gitInfo.head !== expectedHead) {
+    return { ok: false, reason: "mismatched_worktree_head", expectedHead, observedHead: gitInfo.head }
+  }
+  if (!Array.isArray(gitInfo.dirtyLines) || gitInfo.dirtyLines.length > 0) {
+    return { ok: false, reason: "dirty_or_ignored_worktree", count: gitInfo.dirtyLines?.length ?? -1, worktreePath }
+  }
+
+  return {
+    ok: false,
+    reason: orphanMode ? "orphan_worktree_exists" : "supervised_cleanup_required",
+    worktreePath,
+    clean: true,
+  }
+}
+
+function collectSourceEvidence({ source, stationReg, profile, records, board }) {
+  const persistedTicketRecords = new Map()
+  const mappedTickets = new Set()
+  const prefix = `${stationReg.id}:`
+
+  for (const rec of records || []) {
+    if (rec?.space === "ticket" && typeof rec.key === "string" && typeof rec.data?.source === "string") {
+      persistedTicketRecords.set(rec.key, rec.data.source)
+      if (rec.key.startsWith(prefix) && rec.data.source === source) {
+        mappedTickets.add(rec.key.slice(prefix.length))
+      }
+    }
+  }
+
+  for (const [ticket, mappedSource] of Object.entries(stationReg.legacy || {})) {
+    if (mappedSource === source) {
+      mappedTickets.add(ticket)
+    }
+  }
+
+  const archivedWorktreePaths = new Set()
+  if (board && board.history !== undefined) {
+    if (!Array.isArray(board.history)) {
+      return { ok: false, reason: "malformed_board_history" }
+    }
+    for (const entry of board.history) {
+      if (!isPlainObject(entry)) continue
+      let matches = entry.source === source
+      if (!matches && typeof entry.ticket === "string" && entry.ticket.length > 0) {
+        const res = resolveBoardTicketSource(entry.ticket, stationReg, persistedTicketRecords, profile)
+        if (res.ok && res.source === source) {
+          matches = true
+        }
+      }
+      if (matches) {
+        if (typeof entry.ticket === "string" && entry.ticket.length > 0) {
+          mappedTickets.add(entry.ticket)
+        }
+        if (typeof entry.worktreePath === "string" && entry.worktreePath.length > 0) {
+          archivedWorktreePaths.add(entry.worktreePath)
+        }
+      }
+    }
+  }
+
+  const candidateSlugs = new Set()
+  for (const t of mappedTickets) {
+    const slug = sanitizeSlug(t)
+    if (slug) candidateSlugs.add(slug)
+  }
+
+  const ghMatch = GITHUB_SOURCE_RE.exec(source)
+  if (ghMatch) {
+    const num = ghMatch[2]
+    candidateSlugs.add(num)
+    candidateSlugs.add(`gh-${num}`)
+  }
+
+  const jiraMatch = JIRA_SOURCE_RE.exec(source)
+  if (jiraMatch) {
+    const slug = sanitizeSlug(jiraMatch[2])
+    if (slug) candidateSlugs.add(slug)
+  }
+
+  const directMatch = DIRECT_SOURCE_RE.exec(source)
+  if (directMatch) {
+    const [, orderId, nodeId] = directMatch
+    for (const raw of [`${orderId}-${nodeId}`, orderId, source]) {
+      const slug = sanitizeSlug(raw)
+      if (slug) candidateSlugs.add(slug)
+    }
+  }
+
+  return {
+    ok: true,
+    persistedTicketRecords,
+    mappedTickets,
+    archivedWorktreePaths,
+    candidateSlugs,
+  }
+}
+
+/**
+ * Verifies whether a terminal node can safely release its Pass slot.
+ * NEVER invokes forced worktree cleanup (`cleanupWorktree` / `git branch -D` / `rm -rf`).
+ * Requires positive filesystem absence verification for both tracker and direct sources:
+ * checks active board entries, archived board history, ticket/legacy mappings, worktree
+ * directories, symlinks (including dangling symlinks), orphan dirty worktrees, and git worktree list.
+ */
+export function verifySafeForRelease({
+  source,
+  stationReg,
+  profile = null,
+  boardEntry = null,
+  board = null,
+  boardMissing = false,
+  records = [],
+  deliveryRecord = null,
+  expectedBranch,
+  expectedHead,
+  kitchenHome,
+  inspectGit = defaultInspectWorktreeGit,
+  listGitWorktrees = defaultListGitWorktrees,
+}) {
+  if (!stationReg?.id || !kitchenHome) {
+    return { ok: false, reason: "unverifiable_release_context" }
+  }
+
+  // 1. Active board entry ALWAYS blocks release (never release while active on board)
+  if (boardEntry) {
+    const worktreePath = boardEntry.worktreePath
+    if (!worktreePath || typeof worktreePath !== "string") {
+      return { ok: false, reason: "unverifiable_board_entry" }
+    }
+    const probe = lstatSafe(worktreePath)
+    if (probe.error) {
+      return { ok: false, reason: "unverifiable_worktree_filesystem", worktreePath }
+    }
+    if (!probe.exists) {
+      // Worktree is absent on disk; still require board entry to be finalized (moved out of active)
+      return { ok: false, reason: "board_entry_still_active", worktreePath }
+    }
+    return inspectExistingTreePath({
+      worktreePath,
+      stationReg,
+      expectedBranch,
+      expectedHead,
+      kitchenHome,
+      inspectGit,
+      orphanMode: false,
+    })
+  }
+
+  // 2. Collect all associated mappings, archived history paths, and candidate slugs
+  const ev = collectSourceEvidence({ source, stationReg, profile, records, board })
+  if (!ev.ok) return ev
+
+  const stationSlug = sanitizeSlug(stationReg.id)
+  const worktreesRoot = path.join(kitchenHome, "worktrees")
+  const stationWorktreesDir = path.join(worktreesRoot, stationSlug)
+
+  // 3. Validate worktrees root & station worktrees directory are never symlinks or non-directories
+  const rootProbe = lstatSafe(worktreesRoot)
+  if (rootProbe.error) {
+    return { ok: false, reason: "unverifiable_worktree_filesystem", path: worktreesRoot }
+  }
+  if (rootProbe.exists) {
+    if (rootProbe.stat.isSymbolicLink() || !rootProbe.stat.isDirectory()) {
+      return { ok: false, reason: "unsafe_worktrees_root", path: worktreesRoot }
+    }
+  }
+
+  const stationDirProbe = lstatSafe(stationWorktreesDir)
+  if (stationDirProbe.error) {
+    return { ok: false, reason: "unverifiable_worktree_filesystem", path: stationWorktreesDir }
+  }
+  if (stationDirProbe.exists) {
+    if (stationDirProbe.stat.isSymbolicLink() || !stationDirProbe.stat.isDirectory()) {
+      return { ok: false, reason: "unsafe_station_worktrees_dir", path: stationWorktreesDir }
+    }
+  }
+
+  // 4. Positive absence check on EVERY archived board.history worktreePath for this source
+  for (const archivedPath of ev.archivedWorktreePaths) {
+    const check = inspectExistingTreePath({
+      worktreePath: archivedPath,
+      stationReg,
+      expectedBranch,
+      expectedHead,
+      kitchenHome,
+      inspectGit,
+      orphanMode: true,
+    })
+    if (!check.ok) return check
+  }
+
+  // 5. Positive absence check on EVERY candidate path under <kitchenHome>/worktrees/<stationSlug>/
+  const hasMappedEvidence =
+    ev.mappedTickets.size > 0 ||
+    ev.archivedWorktreePaths.size > 0 ||
+    deliveryRecord?.data?.ref != null ||
+    ["claimed", "worktree-ready", "pr-open"].includes(deliveryRecord?.data?.outcome)
+  const isPureDirectReportOnly = isDirectSource(source) && !hasMappedEvidence
+
+  if (stationDirProbe.exists) {
+    for (const slug of ev.candidateSlugs) {
+      const candidatePath = path.join(stationWorktreesDir, slug)
+      const check = inspectExistingTreePath({
+        worktreePath: candidatePath,
+        stationReg,
+        expectedBranch,
+        expectedHead,
+        kitchenHome,
+        inspectGit,
+        orphanMode: true,
+      })
+      if (!check.ok) return check
+    }
+
+    // Scan the station worktrees directory for symlinks, case-insensitive matches, or unknown orphans
+    let dirEntries
+    try {
+      dirEntries = fs.readdirSync(stationWorktreesDir)
+    } catch {
+      return { ok: false, reason: "unverifiable_worktree_filesystem", path: stationWorktreesDir }
+    }
+
+    const activeTicketSlugs = new Set(
+      Object.keys(board?.active || {}).map((t) => sanitizeSlug(t)).filter(Boolean),
+    )
+
+    for (const name of dirEntries) {
+      const entryPath = path.join(stationWorktreesDir, name)
+      const entryProbe = lstatSafe(entryPath)
+      if (entryProbe.error) {
+        return { ok: false, reason: "unverifiable_worktree_filesystem", path: entryPath }
+      }
+      if (entryProbe.exists && entryProbe.stat.isSymbolicLink()) {
+        return { ok: false, reason: "symlink_in_station_worktrees", path: entryPath }
+      }
+
+      const lower = name.toLowerCase()
+      if (ev.candidateSlugs.has(lower)) {
+        const check = inspectExistingTreePath({
+          worktreePath: entryPath,
+          stationReg,
+          expectedBranch,
+          expectedHead,
+          kitchenHome,
+          inspectGit,
+          orphanMode: true,
+        })
+        if (!check.ok) return check
+      }
+
+      // Check if directory entry name resolves to this source via ticket/legacy/tracker rules
+      const resolved = resolveBoardTicketSource(name, stationReg, ev.persistedTicketRecords, profile)
+      if (resolved.ok && resolved.source === source) {
+        const check = inspectExistingTreePath({
+          worktreePath: entryPath,
+          stationReg,
+          expectedBranch,
+          expectedHead,
+          kitchenHome,
+          inspectGit,
+          orphanMode: true,
+        })
+        if (!check.ok) return check
+      }
+
+      // If board.json is missing/deleted and non-pure-direct work sees any unmapped/unknown
+      // directory under the station's worktrees dir, preserve the hold rather than guessing!
+      if (!isPureDirectReportOnly && (boardMissing || !activeTicketSlugs.has(lower))) {
+        if (!resolved.ok) {
+          return { ok: false, reason: "unknown_orphan_worktrees_present", path: entryPath }
+        }
+      }
+    }
+  }
+
+  // 6. Check git worktree list when repo is a git repo (catches out-of-band orphan worktrees)
+  const gitList = listGitWorktrees(stationReg.root)
+  if (!gitList?.ok) {
+    return { ok: false, reason: gitList?.reason ?? "unverifiable_git_worktree_list" }
+  }
+  const realRepoRoot = safeRealpath(stationReg.root) ?? stationReg.root
+  for (const wt of gitList.entries || []) {
+    if (!wt?.path) continue
+    const realWt = safeRealpath(wt.path) ?? wt.path
+    if (realWt === realRepoRoot) continue
+    const wtBase = path.basename(wt.path).toLowerCase()
+    const branchPrefix = `chef/${stationSlug}/`
+    const branchTicket =
+      typeof wt.branch === "string" && wt.branch.startsWith(branchPrefix)
+        ? wt.branch.slice(branchPrefix.length).toLowerCase()
+        : null
+    if (
+      ev.archivedWorktreePaths.has(wt.path) ||
+      ev.candidateSlugs.has(wtBase) ||
+      (branchTicket && ev.candidateSlugs.has(branchTicket))
+    ) {
+      return { ok: false, reason: "orphan_git_worktree_exists", worktreePath: wt.path, branch: wt.branch }
+    }
+  }
+
+  return { ok: true, mode: isPureDirectReportOnly ? "direct_no_tree" : "verified_absent" }
+}

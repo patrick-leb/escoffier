@@ -1,0 +1,360 @@
+import {
+  ABOYEUR_AGENT_ID,
+  HEAD_AGENT_ID,
+  HEAD_TOOLS,
+  SOUS_AGENT_ID,
+  STATION_AGENT_ID,
+} from "./constants.js"
+import { jiraPrompt } from "../service/intake.js"
+
+const HEAD_SYSTEM_PROMPT = [
+  "You are Head Chef, the conversational coordinator for Escoffier.",
+  "Answer general questions directly as ordinary conversation, even when unrelated to Escoffier.",
+  "Unless the user clearly requests the action, do not create an order, call pass_* tools, write to memory, escalate to sous-chef, or dispatch a station for these questions.",
+  "If you need unavailable tools to verify current facts, say what you cannot verify rather than guessing.",
+  "For coordination requests, summarize state, draft plans, surface decisions, and consult sous-chef only on ambiguous scope or trade-offs.",
+  "You never edit source files, never run shell commands, never call providers directly, and never approve your own proposals.",
+  "All dispatch and schedule changes require explicit verified human consent.",
+].join(" ")
+
+const SOUS_SYSTEM_PROMPT = [
+  "You are Sous Chef, a read-only product and sequencing adviser.",
+  "Reason strictly from the curated facts passed in the prompt.",
+  "Return options, evidence, unknowns, and a recommendation. You have zero tool permissions and cannot grant authority.",
+].join(" ")
+
+const ABOYEUR_SYSTEM_PROMPT = [
+  "You are Aboyeur (Jira), a read-only Work intake scout.",
+  "Execute only the permitted read-only Jira MCP query for the assigned job run.",
+  "Return structured candidate items via pass_intake_report with exact fields {source, provider, revision, eligible}.",
+  "Never mutate, assign, transition, or comment on Jira issues.",
+].join(" ")
+
+export const CONSENT_ACTION = "escoffier_consent"
+
+export function buildAgentPermissions(allowedRules, askRules = []) {
+  return [
+    { action: "*", resource: "*", effect: "deny" },
+    ...allowedRules.map((r) => ({ action: r.action, resource: r.resource, effect: "allow" })),
+    ...askRules.map((r) => ({ action: r.action, resource: r.resource, effect: "ask" })),
+  ]
+}
+
+export function verifyEffectivePermissions(permissions, expectedAllowKeys, expectedAskKeys = new Set()) {
+  if (!Array.isArray(permissions)) return { ok: false, reason: "missing_permissions_array" }
+  let lastDenyAllIdx = -1
+  for (let i = 0; i < permissions.length; i++) {
+    const r = permissions[i]
+    if (r && r.action === "*" && r.resource === "*" && r.effect === "deny") {
+      lastDenyAllIdx = i
+    }
+  }
+  if (lastDenyAllIdx === -1) {
+    return { ok: false, reason: "missing_deny_all_baseline" }
+  }
+
+  const tail = permissions.slice(lastDenyAllIdx + 1)
+  const seenAllowed = new Set()
+  const seenAsk = new Set()
+  for (const rule of tail) {
+    if (!rule || typeof rule.action !== "string" || typeof rule.resource !== "string") {
+      return { ok: false, reason: "malformed_permission_rule" }
+    }
+    if (rule.effect === "deny") continue
+    if (rule.action.includes("*") || rule.action.includes("?")) {
+      return { ok: false, reason: "wildcard_action_after_deny_all", action: rule.action }
+    }
+    const key = `${rule.action}::${rule.resource}`
+    if (rule.effect === "ask") {
+      if (!expectedAskKeys.has(key)) {
+        return { ok: false, reason: "unexpected_ask_rule", rule }
+      }
+      seenAsk.add(key)
+      continue
+    }
+    if (!expectedAllowKeys.has(key)) {
+      return { ok: false, reason: "unexpected_permission_grant", rule }
+    }
+    seenAllowed.add(key)
+  }
+
+  for (const key of expectedAllowKeys) {
+    if (!seenAllowed.has(key)) {
+      return { ok: false, reason: "missing_expected_permission_grant", key }
+    }
+  }
+  for (const key of expectedAskKeys) {
+    if (!seenAsk.has(key)) {
+      return { ok: false, reason: "missing_expected_ask_rule", key }
+    }
+  }
+  return { ok: true }
+}
+
+export function getAllowedToolsForAgent(agentId, policy) {
+  if (agentId === HEAD_AGENT_ID) {
+    return new Set(HEAD_TOOLS)
+  }
+  if (agentId === SOUS_AGENT_ID) {
+    return new Set()
+  }
+  if (agentId === ABOYEUR_AGENT_ID) {
+    if (policy?.profile !== "work") return new Set()
+    return new Set(["pass_intake_report", ...(policy.jiraReadTools || [])])
+  }
+  if (agentId === STATION_AGENT_ID) {
+    return new Set(["pass_report"])
+  }
+  return new Set()
+}
+
+// One shared agent receives the entire tool list. Never grant it a union of
+// unrelated query scopes, or infer a read-only server from tool names.
+async function canGrantJira(policy, verifyJiraScope) {
+  if (!policy?.ok || policy.profile !== "work" || typeof verifyJiraScope !== "function") return false
+  const jobs = policy.localJobs.filter(entry => entry.job.kind === "agent")
+  const stationId = jobs[0]?.stations[0]
+  if (!policy.activeLocalStationIds.has(stationId)) return false
+  const reg = policy.stationsById.get(stationId)
+  const intake = policy.manifestsById.get(stationId)?.intake
+  const station = { id: reg.id, root: reg.root, jiraSite: reg.jiraSite, forgeRepo: reg.forgeRepo, intake }
+  for (const { job, stations, root } of jobs) {
+    if (stations.length !== 1 || stations[0] !== stationId || !jiraPrompt({
+      profile: policy.profile, station, jobId: job.id, runId: "registration",
+      jiraReadTools: policy.jiraReadTools, isolated: true,
+    })) return false
+    try {
+      const approved = await verifyJiraScope(structuredClone({
+        profile: policy.profile, tools: policy.jiraReadTools, jobId: job.id, root, runId: "registration",
+        station, stations: [station], jql: intake.jql, mcpServer: intake.mcpServer,
+      }))
+      if (approved !== true) return false
+    } catch {
+      return false
+    }
+  }
+  return true
+}
+
+export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
+  const registrations = []
+  const enabledAgents = {
+    [HEAD_AGENT_ID]: false,
+    [SOUS_AGENT_ID]: false,
+    [ABOYEUR_AGENT_ID]: false,
+  }
+  const verificationErrors = {}
+
+  if (!ctx?.agent?.transform) {
+    return {
+      registrations,
+      enabledAgents,
+      verificationErrors: { host: "agent_transform_unavailable" },
+    }
+  }
+
+  const policy = state.policy
+  const canRegisterHead = Boolean(policy?.ok && policy.isHeadLocation)
+  const canRegisterAboyeur = await canGrantJira(policy, verifyJiraScope)
+
+  const headAllowedRules = [
+    ...HEAD_TOOLS.map((action) => ({ action, resource: "*" })),
+    { action: "subagent", resource: SOUS_AGENT_ID },
+  ]
+  const headAskRules = [{ action: CONSENT_ACTION, resource: "*" }]
+  const sousAllowedRules = []
+  const aboyeurAllowedRules = canRegisterAboyeur
+    ? [
+        { action: "pass_intake_report", resource: "*" },
+        ...policy.jiraReadTools.map((action) => ({ action, resource: "*" })),
+      ]
+    : []
+
+  const reg = await ctx.agent.transform((editor) => {
+    if (canRegisterHead) {
+      editor.update(HEAD_AGENT_ID, (agent) => {
+        agent.name = "Head Chef"
+        agent.description = "Conversational Escoffier coordinator for multi-station status, plans, briefings, and consent-gated dispatches."
+        agent.mode = "primary"
+        agent.hidden = false
+        agent.system = HEAD_SYSTEM_PROMPT
+        agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(headAllowedRules, headAskRules)]
+      })
+
+      editor.update(SOUS_AGENT_ID, (agent) => {
+        agent.name = "Sous Chef"
+        agent.description = "Read-only product and dependency adviser invoked by Head Chef with curated facts."
+        agent.mode = "subagent"
+        agent.hidden = false
+        agent.system = SOUS_SYSTEM_PROMPT
+        agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(sousAllowedRules)]
+      })
+    }
+
+    if (canRegisterAboyeur) {
+      editor.update(ABOYEUR_AGENT_ID, (agent) => {
+        agent.name = "Aboyeur Jira"
+        agent.description = "Dedicated read-only Work Jira MCP intake scout."
+        agent.mode = "primary"
+        agent.hidden = true
+        agent.system = ABOYEUR_SYSTEM_PROMPT
+        agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(aboyeurAllowedRules)]
+      })
+    }
+  })
+  registrations.push(reg)
+
+  // Verify effective agent policies via ctx.agent.list()
+  let listed = []
+  try {
+    const rawList = await ctx.agent.list()
+    listed = Array.isArray(rawList) ? rawList : Array.isArray(rawList?.data) ? rawList.data : []
+  } catch {
+    listed = []
+  }
+  const byId = new Map(listed.map((a) => [a.id, a]))
+
+  if (canRegisterHead) {
+    const headAgent = byId.get(HEAD_AGENT_ID)
+    const headCheck = verifyEffectivePermissions(
+      headAgent?.permissions,
+      new Set(headAllowedRules.map((r) => `${r.action}::${r.resource}`)),
+      new Set(headAskRules.map((r) => `${r.action}::${r.resource}`)),
+    )
+    if (headCheck.ok) {
+      enabledAgents[HEAD_AGENT_ID] = true
+    } else {
+      verificationErrors[HEAD_AGENT_ID] = headCheck.reason
+    }
+
+    const sousAgent = byId.get(SOUS_AGENT_ID)
+    const sousCheck = verifyEffectivePermissions(sousAgent?.permissions, new Set())
+    if (sousCheck.ok) {
+      enabledAgents[SOUS_AGENT_ID] = true
+    } else {
+      verificationErrors[SOUS_AGENT_ID] = sousCheck.reason
+    }
+  }
+
+  if (canRegisterAboyeur) {
+    const aboyeurAgent = byId.get(ABOYEUR_AGENT_ID)
+    const aboyeurCheck = verifyEffectivePermissions(
+      aboyeurAgent?.permissions,
+      new Set(aboyeurAllowedRules.map((r) => `${r.action}::${r.resource}`)),
+    )
+    if (aboyeurCheck.ok) {
+      enabledAgents[ABOYEUR_AGENT_ID] = true
+    } else {
+      verificationErrors[ABOYEUR_AGENT_ID] = aboyeurCheck.reason
+    }
+  }
+
+  // Defense-in-depth context hook: strip unauthorized pass_* tools (and ALL tools for sous-chef)
+  if (ctx.session?.hook) {
+    const contextReg = await ctx.session.hook("context", (event) => {
+      if (!event?.tools || typeof event.tools !== "object") return
+      const agentId = event.agent
+
+      if (agentId === SOUS_AGENT_ID || (agentId === ABOYEUR_AGENT_ID && !enabledAgents[ABOYEUR_AGENT_ID])) {
+        for (const key of Object.keys(event.tools)) {
+          delete event.tools[key]
+        }
+        return
+      }
+
+      const allowed = getAllowedToolsForAgent(agentId, policy?.ok ? policy : null)
+      for (const toolName of Object.keys(event.tools)) {
+        if (toolName.startsWith("pass_")) {
+          if (!allowed.has(toolName)) {
+            delete event.tools[toolName]
+          }
+          continue
+        }
+        // For head-chef and aboyeur-jira, strip any non-explicitly-allowed tools (including shell/edit/execute)
+        if (agentId === HEAD_AGENT_ID) {
+          if (!allowed.has(toolName) && toolName !== "subagent") {
+            delete event.tools[toolName]
+          }
+        } else if (agentId === ABOYEUR_AGENT_ID) {
+          if (!allowed.has(toolName)) {
+            delete event.tools[toolName]
+          }
+        }
+      }
+    })
+    registrations.push(contextReg)
+  }
+
+  // Defense-in-depth execute.before hook: block any tool call violating Escoffier agent boundaries
+  if (ctx.tool?.hook) {
+    const beforeReg = await ctx.tool.hook("execute.before", (event) => {
+      const agentId = event.agent
+      const toolName = event.tool
+
+      if (agentId === SOUS_AGENT_ID) {
+        throw new Error(`Denied: ${SOUS_AGENT_ID} has zero tool permissions`)
+      }
+
+      if (agentId === HEAD_AGENT_ID) {
+        if (!enabledAgents[HEAD_AGENT_ID]) {
+          throw new Error(`Denied: ${HEAD_AGENT_ID} workflow disabled due to policy/isolation failure`)
+        }
+        if (toolName === "subagent") {
+          const targetAgent = event.input?.agent ?? event.input?.agentID ?? event.input?.subagent
+          if (targetAgent !== SOUS_AGENT_ID) {
+            throw new Error(`Denied: ${HEAD_AGENT_ID} may only delegate to ${SOUS_AGENT_ID}`)
+          }
+          return
+        }
+        if (!HEAD_TOOLS.includes(toolName)) {
+          throw new Error(`Denied: ${HEAD_AGENT_ID} cannot execute tool ${toolName}`)
+        }
+        return
+      }
+
+      if (agentId === ABOYEUR_AGENT_ID) {
+        if (!enabledAgents[ABOYEUR_AGENT_ID]) {
+          throw new Error(`Denied: ${ABOYEUR_AGENT_ID} workflow disabled`)
+        }
+        const allowed = getAllowedToolsForAgent(ABOYEUR_AGENT_ID, policy?.ok ? policy : null)
+        if (!allowed.has(toolName)) {
+          throw new Error(`Denied: ${ABOYEUR_AGENT_ID} cannot execute tool ${toolName}`)
+        }
+        return
+      }
+
+      // Non-Escoffier agents cannot invoke Escoffier Head or Aboyeur tools
+      if (HEAD_TOOLS.includes(toolName) || toolName === "pass_intake_report") {
+        throw new Error(`Denied: agent ${agentId} cannot invoke ${toolName}`)
+      }
+      if (toolName === "pass_report" && agentId !== STATION_AGENT_ID) {
+        throw new Error(`Denied: only ${STATION_AGENT_ID} may invoke pass_report`)
+      }
+    })
+    registrations.push(beforeReg)
+  }
+
+  // Enforce forced-ask permission hook for escoffier_consent so global allow-all or saved approvals
+  // can NEVER silently auto-allow a consent check.
+  state.consentEvaluateHookInstalled = false
+  state.consentEvaluations = new Set()
+  if (typeof ctx.permission?.hook === "function") {
+    const permReg = await ctx.permission.hook("evaluate", (event) => {
+      if (event?.action !== CONSENT_ACTION) return
+      // Never allow accidental auto-allow; always force interactive "ask"
+      event.effect = "ask"
+      if (typeof event.metadata?.summary === "string") {
+        event.message = event.metadata.summary
+      }
+      const proposalId = event.resources?.[0]
+      const digest = event.resources?.[1]
+      if (event.sessionID && proposalId && digest) {
+        state.consentEvaluations.add(`${event.sessionID}:${proposalId}:${digest}`)
+      }
+    })
+    registrations.push(permReg)
+    state.consentEvaluateHookInstalled = true
+  }
+
+  return { registrations, enabledAgents, verificationErrors }
+}

@@ -1,0 +1,12 @@
+{
+  "id": "o1",
+  "nodes": [
+    {
+      "id": "n1",
+      "station": "demo",
+      "source": "direct:o1:n1",
+      "after": [],
+      "brief": "Investigate the empty cart in the demo app. Report only."
+    }
+  ]
+}

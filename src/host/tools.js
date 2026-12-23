@@ -1,0 +1,1108 @@
+import {
+  ABOYEUR_AGENT_ID,
+  HEAD_AGENT_ID,
+  JIRA_SOURCE_RE,
+  MAX_BRIEF_LEN,
+  MAX_INTAKE_ITEMS,
+  MAX_REVISION_LEN,
+  MAX_SUMMARY_LEN,
+  STATION_AGENT_ID,
+  TERMINAL_OUTCOMES,
+  VALID_REPORT_OUTCOMES,
+  canonicalJson,
+  clampString,
+  hasExactKeys,
+  isDirectSource,
+  isPlainObject,
+  isSafeId,
+  isValidSource,
+} from "./constants.js"
+import { collectProfileOccupancy } from "./board.js"
+import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
+import { revalidateBoundRoot } from "./sessions.js"
+
+const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
+const INTAKE_ITEM_KEYS = ["source", "provider", "revision", "eligible"]
+
+function findRecord(snapshot, space, key) {
+  return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
+}
+
+function jsonContent(payload) {
+  return { content: JSON.stringify(payload) }
+}
+
+function isValidForgeRef(ref) {
+  if (!hasExactKeys(ref, FORGE_REF_KEYS)) return false
+  if (ref.forge !== "github" && ref.forge !== "gitlab") return false
+  if (typeof ref.repo !== "string" || ref.repo.length === 0 || ref.repo.length > 200) return false
+  if (!Number.isInteger(ref.number) || ref.number < 1) return false
+  if (typeof ref.base !== "string" || ref.base.length === 0 || ref.base.length > 128) return false
+  if (typeof ref.head !== "string" || !/^[0-9a-f]{7,64}$/i.test(ref.head)) return false
+  return true
+}
+
+/**
+ * Validates an order DAG against policy station registrations before proposing/submitting.
+ */
+export function validateOrderAgainstPolicy(order, policy) {
+  if (!isPlainObject(order) || !isSafeId(order.id)) {
+    return { ok: false, reason: "invalid_order_id" }
+  }
+  if (!Array.isArray(order.nodes) || order.nodes.length === 0 || order.nodes.length > 64) {
+    return { ok: false, reason: "invalid_order_nodes" }
+  }
+
+  const nodeIds = new Set()
+  const sources = new Set()
+  const sanitizedNodes = []
+
+  for (const node of order.nodes) {
+    if (!hasExactKeys(node, ["id", "station", "source", "after", "brief"])) {
+      return { ok: false, reason: "invalid_node_shape" }
+    }
+    if (!isSafeId(node.id) || nodeIds.has(node.id)) {
+      return { ok: false, reason: "invalid_or_duplicate_node_id", nodeId: node.id }
+    }
+    if (!policy.stationsById.has(node.station)) {
+      return { ok: false, reason: "unregistered_station", station: node.station }
+    }
+    if (!isValidSource(node.source) || sources.has(node.source)) {
+      return { ok: false, reason: "invalid_or_duplicate_source", source: node.source }
+    }
+    if (!Array.isArray(node.after) || !node.after.every((id) => isSafeId(id))) {
+      return { ok: false, reason: "invalid_node_after", nodeId: node.id }
+    }
+    if (typeof node.brief !== "string" || node.brief.trim().length === 0) {
+      return { ok: false, reason: "invalid_node_brief", nodeId: node.id }
+    }
+
+    nodeIds.add(node.id)
+    sources.add(node.source)
+    sanitizedNodes.push({
+      id: node.id,
+      station: node.station,
+      source: node.source,
+      after: [...node.after],
+      brief: clampString(node.brief, MAX_BRIEF_LEN),
+    })
+  }
+
+  // Validate edges and detect cycles via Kahn's algorithm
+  const inDegree = new Map(sanitizedNodes.map((n) => [n.id, 0]))
+  const adj = new Map(sanitizedNodes.map((n) => [n.id, []]))
+  for (const n of sanitizedNodes) {
+    const seenAfter = new Set()
+    for (const dep of n.after) {
+      if (dep === n.id) return { ok: false, reason: "self_dependency", nodeId: n.id }
+      if (!nodeIds.has(dep)) return { ok: false, reason: "missing_dependency", nodeId: n.id, dep }
+      if (seenAfter.has(dep)) return { ok: false, reason: "duplicate_dependency", nodeId: n.id, dep }
+      seenAfter.add(dep)
+      adj.get(dep).push(n.id)
+      inDegree.set(n.id, inDegree.get(n.id) + 1)
+    }
+  }
+
+  const queue = []
+  for (const [id, deg] of inDegree.entries()) {
+    if (deg === 0) queue.push(id)
+  }
+  let visited = 0
+  while (queue.length > 0) {
+    const cur = queue.shift()
+    visited++
+    for (const next of adj.get(cur)) {
+      const nextDeg = inDegree.get(next) - 1
+      inDegree.set(next, nextDeg)
+      if (nextDeg === 0) queue.push(next)
+    }
+  }
+  if (visited !== sanitizedNodes.length) {
+    return { ok: false, reason: "cyclic_dependency" }
+  }
+
+  return { ok: true, order: { id: order.id, nodes: sanitizedNodes } }
+}
+
+function assertHeadCaller(context, state) {
+  if (!state.policy?.ok) {
+    return { ok: false, code: "denied", reason: `policy_disabled:${state.policy?.reason ?? "unknown"}` }
+  }
+  if (!state.policy.isHeadLocation) {
+    return { ok: false, code: "denied", reason: "not_head_location" }
+  }
+  if (!state.enabledAgents?.[HEAD_AGENT_ID]) {
+    return { ok: false, code: "denied", reason: "head_agent_isolation_unverified" }
+  }
+  if (context?.agent !== HEAD_AGENT_ID) {
+    return { ok: false, code: "denied", reason: "caller_not_head_chef" }
+  }
+  if (!context?.sessionID) {
+    return { ok: false, code: "denied", reason: "missing_session_id" }
+  }
+  return { ok: true }
+}
+
+export async function registerTools({
+  ctx,
+  pass,
+  service,
+  product,
+  state,
+  worker,
+  now,
+  kitchenHome,
+  deps = {},
+}) {
+  if (!ctx?.tool?.transform) return []
+
+  let proposalSeq = 0
+
+  const reg = await ctx.tool.transform((editor) => {
+    // 1. pass_status
+    editor.add({
+      name: "pass_status",
+      description: "Read redacted Escoffier profile status, station limits, orders, queue state, pending decisions, and integration health.",
+      input: {
+        type: "object",
+        properties: {
+          orderId: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+      options: { permission: "pass_status", codemode: false },
+      execute: async (input, context) => {
+        // Allow status inspection when Head Chef calls even if policy is degraded so operator can diagnose
+        if (context?.agent !== HEAD_AGENT_ID) {
+          return jsonContent({ ok: false, code: "denied", reason: "caller_not_head_chef" })
+        }
+        if (!state.policy?.ok) {
+          return jsonContent({
+            ok: false,
+            disabled: true,
+            reason: state.policy?.reason ?? "invalid_policy",
+            location: ctx.location?.directory ?? null,
+            memory: state.memoryHealth,
+          })
+        }
+        if (!state.policy.isHeadLocation || !state.enabledAgents?.[HEAD_AGENT_ID]) {
+          return jsonContent({ ok: false, code: "denied", reason: "head_not_enabled_here" })
+        }
+
+        const policy = state.policy
+        const snap = await pass.read()
+        const orderId = input?.orderId
+        if (orderId !== undefined && !isSafeId(orderId)) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_order_id" })
+        }
+
+        const orders = (orderId ? snap.orders.filter((o) => o.id === orderId) : snap.orders).map((o) => ({
+          id: o.id,
+          nodes: o.nodes.map((n) => ({
+            id: n.id,
+            station: n.station,
+            source: n.source,
+            after: n.after,
+            state: n.state,
+            held: n.held,
+          })),
+        }))
+
+        const tasks = snap.tasks
+          .filter((t) => !orderId || t.payload?.orderId === orderId)
+          .map((t) => ({
+            id: t.id,
+            kind: t.kind,
+            target: t.target,
+            state: t.state,
+            due: t.due,
+            attempt: t.attempt,
+          }))
+
+        const pendingDecisions = snap.records
+          .filter((r) => r.space === "decision" && r.data?.status === "pending")
+          .map((r) => ({
+            id: r.key,
+            action: r.data.proposal?.action ?? r.data.kind ?? "unknown",
+            reason: r.data.reason ?? null,
+            digest: r.data.digest ?? null,
+            expiresAt: r.data.proposal?.expiresAt ?? null,
+          }))
+
+        const stations = [...policy.stationsById.values()].map((regSt) => {
+          const manifest = policy.manifestsById.get(regSt.id)
+          const binding = findRecord(snap, "binding", regSt.id)
+          return {
+            id: regSt.id,
+            root: regSt.root,
+            limit: manifest?.maxConcurrentWorktrees ?? 0,
+            localActive: policy.activeLocalStationIds.has(regSt.id),
+            boundSessionId: binding?.data?.sessionID ?? null,
+            bindingStatus: binding?.data?.status ?? "unbound",
+          }
+        })
+
+        return jsonContent({
+          ok: true,
+          profile: policy.profile,
+          mode: policy.mode,
+          canonicalLocation: policy.canonicalDir,
+          policyRev: policy.policyRev,
+          rev: snap.rev,
+          stations,
+          orders,
+          tasks,
+          pendingDecisions,
+          integrations: {
+            memory: state.memoryHealth,
+            slack: policy.slack.enabled ? "enabled" : "disabled",
+            jiraAgent: state.enabledAgents?.[ABOYEUR_AGENT_ID] ? "enabled" : "disabled",
+          },
+        })
+      },
+    })
+
+    // 2. pass_plan
+    editor.add({
+      name: "pass_plan",
+      description: "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest.",
+      input: {
+        type: "object",
+        properties: {
+          order: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              nodes: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    id: { type: "string" },
+                    station: { type: "string" },
+                    source: { type: "string" },
+                    after: { type: "array", items: { type: "string" } },
+                    brief: { type: "string" },
+                  },
+                  required: ["id", "station", "source", "after", "brief"],
+                  additionalProperties: false,
+                },
+              },
+            },
+            required: ["id", "nodes"],
+            additionalProperties: false,
+          },
+          product: { type: "string" },
+          areas: { type: "array", items: { type: "string" } },
+          orderId: { type: "string" },
+          brief: { type: "string" },
+        },
+        additionalProperties: false,
+      },
+      options: { permission: "pass_plan", codemode: false },
+      execute: async (input, context) => {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+
+        const policy = state.policy
+        let candidateOrder = input?.order ?? null
+
+        if (!candidateOrder && input?.product && Array.isArray(input?.areas)) {
+          if (!product?.route) {
+            return jsonContent({ ok: false, code: "denied", reason: "product_router_unavailable" })
+          }
+          const routed = product.route({ product: input.product, areas: input.areas }, policy.catalog)
+          if (!routed || !Array.isArray(routed.stations) || routed.stations.length === 0) {
+            return jsonContent({
+              ok: false,
+              code: "blocked",
+              reason: routed?.reason ?? "unroutable_product_areas",
+              nextAction: "Consult sous-chef with curated catalog facts; do not expand scope automatically.",
+            })
+          }
+          const oid = input.orderId
+          if (!isSafeId(oid)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_order_id" })
+          }
+          const brief = clampString(input.brief ?? `${input.product} (${input.areas.join(", ")})`, MAX_BRIEF_LEN)
+          const stationToNodeId = new Map(routed.stations.map((st, idx) => [st, `n${idx + 1}`]))
+          const depsByStation = new Map(routed.stations.map((st) => [st, []]))
+          for (const [before, after] of routed.edges || []) {
+            if (depsByStation.has(after) && stationToNodeId.has(before)) {
+              depsByStation.get(after).push(stationToNodeId.get(before))
+            }
+          }
+          candidateOrder = {
+            id: oid,
+            nodes: routed.stations.map((st) => {
+              const nid = stationToNodeId.get(st)
+              return {
+                id: nid,
+                station: st,
+                source: `direct:${oid}:${nid}`,
+                after: depsByStation.get(st),
+                brief,
+              }
+            }),
+          }
+        }
+
+        if (!candidateOrder) {
+          return jsonContent({ ok: false, code: "invalid", reason: "missing_order_or_product_route" })
+        }
+
+        const validated = validateOrderAgainstPolicy(candidateOrder, policy)
+        if (!validated.ok) {
+          return jsonContent({ ok: false, code: "invalid", ...validated })
+        }
+
+        const order = validated.order
+        const proposalId = `prop-order-${order.id}-${now()}-${++proposalSeq}`
+        const stations = [...new Set(order.nodes.map((n) => n.station))]
+        const summary = `Order ${order.id}: ${order.nodes.length} node(s) on station(s) [${stations.join(", ")}]`
+
+        const frozen = await freezeProposal({
+          pass,
+          now,
+          proposalId,
+          profile: policy.profile,
+          actor: context.agent,
+          sessionID: context.sessionID,
+          action: "dispatch_order",
+          targets: stations,
+          payload: { order },
+          policyRev: policy.policyRev,
+          summary,
+          ttlMs: deps.consentTtlMs,
+        })
+
+        if (!frozen.ok) return jsonContent(frozen)
+
+        return jsonContent({
+          ok: true,
+          proposalId: frozen.proposalId,
+          digest: frozen.digest,
+          orderId: order.id,
+          stations,
+          expiresAt: frozen.proposal.expiresAt,
+          nextAction: `Present scope and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
+        })
+      },
+    })
+
+    // 3. pass_dispatch
+    editor.add({
+      name: "pass_dispatch",
+      description: "Obtain verified human consent bound to the proposal digest, then submit the order to Pass and admit ready nodes.",
+      input: {
+        type: "object",
+        properties: {
+          proposalId: { type: "string" },
+        },
+        required: ["proposalId"],
+        additionalProperties: false,
+      },
+      options: { permission: "pass_dispatch", codemode: false },
+      execute: async (input, context) => {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+
+        const proposalId = input?.proposalId
+        if (!isSafeId(proposalId)) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_proposal_id" })
+        }
+
+        const toolSource =
+          context?.messageID && context?.id
+            ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
+            : null
+
+        const consent = await requestAndVerifyConsent({
+          ctx,
+          pass,
+          state,
+          now,
+          proposalId,
+          sessionID: context.sessionID,
+          actor: context.agent,
+          currentPolicyRev: state.policy.policyRev,
+          source: toolSource,
+          verifyConsent: deps.verifyConsent ?? null,
+          signal: context.signal,
+        })
+        if (!consent.ok) {
+          return jsonContent({ ok: false, code: consent.code, reason: consent.reason, dispatched: 0 })
+        }
+
+        if (consent.proposal.action !== "dispatch_order" || !consent.proposal.payload?.order) {
+          return jsonContent({ ok: false, code: "invalid", reason: "proposal_action_mismatch" })
+        }
+
+        const order = consent.proposal.payload.order
+        const submitRes = await pass.apply({
+          type: "submit",
+          id: `submit:${order.id}`,
+          now: now(),
+          order,
+        })
+        if (!submitRes.ok) {
+          return jsonContent({ ok: false, code: submitRes.code, reason: "order_submit_failed" })
+        }
+
+        // Attempt immediate admission without waiting for station execution
+        const admission = await worker.admitWaitingNodes()
+        return jsonContent({
+          ok: true,
+          orderId: order.id,
+          proposalId,
+          digest: consent.digest,
+          admitted: admission.admitted,
+          blocked: admission.blocked,
+          nextAction: "Queued dispatches run asynchronously on registered station workers; check pass_status.",
+        })
+      },
+    })
+
+    // 4. pass_schedule
+    editor.add({
+      name: "pass_schedule",
+      description: "Pause, resume, or trigger a manual run for a registered Escoffier job after verified human consent.",
+      input: {
+        type: "object",
+        properties: {
+          jobId: { type: "string" },
+          action: { type: "string", enum: ["pause", "resume", "run"] },
+        },
+        required: ["jobId", "action"],
+        additionalProperties: false,
+      },
+      options: { permission: "pass_schedule", codemode: false },
+      execute: async (input, context) => {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+
+        const { jobId, action } = input || {}
+        if (!isSafeId(jobId) || !["pause", "resume", "run"].includes(action)) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_schedule_args" })
+        }
+
+        const jobEntry = state.policy.jobs.find((j) => j.job.id === jobId)
+        if (!jobEntry) {
+          return jsonContent({ ok: false, code: "missing", reason: "unregistered_job" })
+        }
+
+        const proposalId = `prop-sched-${jobId}-${action}-${now()}-${++proposalSeq}`
+        const frozen = await freezeProposal({
+          pass,
+          now,
+          proposalId,
+          profile: state.policy.profile,
+          actor: context.agent,
+          sessionID: context.sessionID,
+          action: `schedule_${action}`,
+          targets: [jobId],
+          payload: { jobId, action },
+          policyRev: state.policy.policyRev,
+          summary: `Schedule action "${action}" on job "${jobId}"`,
+          ttlMs: deps.consentTtlMs,
+        })
+        if (!frozen.ok) return jsonContent(frozen)
+
+        const toolSource =
+          context?.messageID && context?.id
+            ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
+            : null
+
+        const consent = await requestAndVerifyConsent({
+          ctx,
+          pass,
+          state,
+          now,
+          proposalId: frozen.proposalId,
+          sessionID: context.sessionID,
+          actor: context.agent,
+          currentPolicyRev: state.policy.policyRev,
+          source: toolSource,
+          verifyConsent: deps.verifyConsent ?? null,
+          signal: context.signal,
+        })
+        if (!consent.ok) {
+          return jsonContent({ ok: false, code: consent.code, reason: consent.reason })
+        }
+
+        const ts = now()
+        const snap = await pass.read()
+        const schedRec = findRecord(snap, "schedule", jobId)
+        const flooredNow = Math.floor(ts / 60_000) * 60_000
+
+        if (action === "pause" || action === "resume") {
+          const prevData = schedRec?.data ?? {
+            jobId,
+            paused: jobEntry.job.paused,
+            cursor: flooredNow,
+            skipped: 0,
+            nextDue: null,
+            lastAttempt: null,
+            lastSuccess: null,
+            lag: 0,
+            lastError: null,
+          }
+          const nextCursor = action === "resume" ? Math.max(prevData.cursor ?? flooredNow, flooredNow) : prevData.cursor
+          const putRes = await pass.apply({
+            type: "put",
+            id: `schedule:${action}:${jobId}:${ts}`,
+            now: ts,
+            space: "schedule",
+            key: jobId,
+            version: schedRec?.version ?? 0,
+            data: {
+              ...prevData,
+              paused: action === "pause",
+              cursor: nextCursor,
+            },
+          })
+          if (!putRes.ok) return jsonContent({ ok: false, code: putRes.code, reason: "schedule_update_failed" })
+          return jsonContent({ ok: true, jobId, action, paused: action === "pause", cursor: nextCursor })
+        }
+
+        // Manual run: unique request ID, does NOT shift schedule cursor/cadence
+        const runId = `manual:${jobId}:${ts}`
+        const enqRes = await pass.apply({
+          type: "enqueue",
+          id: `enqueue:${runId}`,
+          now: ts,
+          taskId: `job:${runId}`,
+          kind: "job",
+          target: jobId,
+          payload: { at: ts, runId, manual: true },
+          due: ts,
+        })
+        if (!enqRes.ok) return jsonContent({ ok: false, code: enqRes.code, reason: "manual_run_enqueue_failed" })
+        return jsonContent({ ok: true, jobId, action: "run", taskId: enqRes.value.id, runId })
+      },
+    })
+
+    // 5. pass_briefing
+    editor.add({
+      name: "pass_briefing",
+      description: "Format a scoped executive briefing from Pass state, labeling unavailable or disabled sources.",
+      input: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      options: { permission: "pass_briefing", codemode: false },
+      execute: async (_input, context) => {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+
+        const snap = await pass.read()
+        const text = service?.briefing
+          ? service.briefing(snap, now())
+          : `Escoffier (${state.policy.profile}) rev=${snap.rev} orders=${snap.orders.length} tasks=${snap.tasks.length}`
+
+        const notes = []
+        if (state.memoryHealth !== "enabled") notes.push(`memory=${state.memoryHealth}`)
+        if (!state.policy.slack.enabled) notes.push("slack=disabled")
+        if (!state.enabledAgents?.[ABOYEUR_AGENT_ID]) notes.push("jira_intake=disabled")
+
+        return jsonContent({
+          ok: true,
+          profile: state.policy.profile,
+          briefing: text,
+          sources: notes,
+        })
+      },
+    })
+
+    // 6. pass_intake_report (Work aboyeur-jira ONLY)
+    editor.add({
+      name: "pass_intake_report",
+      description: "Submit structured Work Jira intake candidates from the bound aboyeur-jira session for an active job run.",
+      input: {
+        type: "object",
+        properties: {
+          jobId: { type: "string" },
+          runId: { type: "string" },
+          items: {
+            type: "array",
+            maxItems: MAX_INTAKE_ITEMS,
+            items: {
+              type: "object",
+              properties: {
+                source: { type: "string" },
+                provider: { type: "string", enum: ["jira"] },
+                revision: { type: "string" },
+                eligible: { type: "boolean" },
+              },
+              required: ["source", "provider", "revision", "eligible"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["jobId", "runId", "items"],
+        additionalProperties: false,
+      },
+      options: { permission: "pass_intake_report", codemode: false },
+      execute: async (input, context) => {
+        if (!state.policy?.ok || state.policy.profile !== "work") {
+          return jsonContent({ ok: false, code: "denied", reason: "work_profile_required" })
+        }
+        if (!state.enabledAgents?.[ABOYEUR_AGENT_ID] || context?.agent !== ABOYEUR_AGENT_ID) {
+          return jsonContent({ ok: false, code: "denied", reason: "caller_not_aboyeur_jira" })
+        }
+
+        const { jobId, runId, items } = input || {}
+        if (!isSafeId(jobId) || typeof runId !== "string" || !/^[A-Za-z0-9:_-]{1,160}$/.test(runId)) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_intake_envelope" })
+        }
+        if (!Array.isArray(items) || items.length > MAX_INTAKE_ITEMS) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_intake_items_length" })
+        }
+
+        const jobEntry = state.policy.localJobs.find((j) => j.job.id === jobId && j.job.kind === "agent")
+        if (!jobEntry) {
+          return jsonContent({ ok: false, code: "denied", reason: "wrong_job_or_location" })
+        }
+
+        const snap = await pass.read()
+        const binding = findRecord(snap, "binding", `aboyeur:${jobId}`)
+        if (!binding?.data?.sessionID || binding.data.sessionID !== context.sessionID) {
+          return jsonContent({ ok: false, code: "denied", reason: "unbound_aboyeur_session" })
+        }
+
+        const activeRec = findRecord(snap, "jobrun", jobId)
+        if (!activeRec?.data?.active || activeRec.data.runId !== runId) {
+          return jsonContent({ ok: false, code: "stale", reason: "no_matching_pending_run" })
+        }
+
+        // Build allowed Jira site -> stations lookup for this job
+        const allowedSites = new Map()
+        for (const sid of jobEntry.stations) {
+          const stReg = state.policy.stationsById.get(sid)
+          if (stReg?.jiraSite) {
+            if (!allowedSites.has(stReg.jiraSite)) allowedSites.set(stReg.jiraSite, [])
+            allowedSites.get(stReg.jiraSite).push(sid)
+          }
+        }
+
+        const seenSources = new Set()
+        const validatedItems = []
+        for (const item of items) {
+          if (!hasExactKeys(item, INTAKE_ITEM_KEYS)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_intake_item_keys" })
+          }
+          if (item.provider !== "jira") {
+            return jsonContent({ ok: false, code: "invalid", reason: "intake_provider_must_be_jira" })
+          }
+          if (typeof item.eligible !== "boolean") {
+            return jsonContent({ ok: false, code: "invalid", reason: "intake_eligible_must_be_boolean" })
+          }
+          if (
+            typeof item.revision !== "string" ||
+            item.revision.length === 0 ||
+            item.revision.length > MAX_REVISION_LEN ||
+            !/^[a-zA-Z0-9_.:+-]{1,128}$/.test(item.revision)
+          ) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_intake_revision" })
+          }
+          const m = JIRA_SOURCE_RE.exec(item.source)
+          if (!m) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_jira_source", source: item.source })
+          }
+          const site = m[1]
+          if (!allowedSites.has(site)) {
+            return jsonContent({ ok: false, code: "denied", reason: "foreign_jira_site", site })
+          }
+          if (typeof service?.validItem === "function" && !service.validItem(item, "work", site)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_intake_item", source: item.source })
+          }
+          if (seenSources.has(item.source)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "duplicate_intake_source", source: item.source })
+          }
+          seenSources.add(item.source)
+          validatedItems.push({
+            source: item.source,
+            provider: "jira",
+            revision: item.revision,
+            eligible: item.eligible,
+            stations: allowedSites.get(site),
+          })
+        }
+
+        // Evaluate through C's `service.intake` and persist candidates only (NEVER claim Jira here!)
+        const recorded = []
+        for (const item of validatedItems) {
+          const ready = item.stations.length === 1
+          const decision = service?.intake
+            ? service.intake(
+                { source: item.source, provider: "jira", revision: item.revision, eligible: item.eligible },
+                { profile: "work", mode: state.policy.mode, ready, free: 1 },
+              )
+            : { action: "observe", reason: "no_intake_service" }
+
+          const existingCand = findRecord(snap, "candidate", item.source)
+          const candPut = await pass.apply({
+            type: "put",
+            id: `candidate:${jobId}:${runId}:${item.source}`,
+            now: now(),
+            space: "candidate",
+            key: item.source,
+            version: existingCand?.version ?? 0,
+            data: {
+              source: item.source,
+              provider: "jira",
+              revision: item.revision,
+              eligible: item.eligible,
+              action: decision.action,
+              reason: decision.reason,
+              jobId,
+              runId,
+              observedAt: now(),
+            },
+          })
+          if (!candPut.ok) {
+            return jsonContent({ ok: false, code: candPut.code, reason: "candidate_store_failed", source: item.source })
+          }
+          recorded.push({ source: item.source, action: decision.action, reason: decision.reason })
+        }
+
+        // Release active-run lock in `jobrun` space (never call `finish` on `kind: "job"` tasks)
+        const unlockRes = await pass.apply({
+          type: "put",
+          id: `jobrun:unlock:intake:${jobId}:${runId}`,
+          now: now(),
+          space: "jobrun",
+          key: jobId,
+          version: activeRec.version,
+          data: {
+            ...activeRec.data,
+            active: false,
+            finishedAt: now(),
+            status: "done",
+            count: recorded.length,
+          },
+        })
+        if (!unlockRes.ok) {
+          return jsonContent({ ok: false, code: unlockRes.code, reason: "jobrun_unlock_failed" })
+        }
+
+        // Update schedule lastSuccess now that the verified intake report completed
+        const schedRec = findRecord(snap, "schedule", jobId)
+        if (schedRec) {
+          await pass.apply({
+            type: "put",
+            id: `schedule:intake:done:${jobId}:${runId}`,
+            now: now(),
+            space: "schedule",
+            key: jobId,
+            version: schedRec.version,
+            data: {
+              ...schedRec.data,
+              lastSuccess: now(),
+              lastError: null,
+            },
+          })
+        }
+
+        return jsonContent({ ok: true, jobId, runId, recorded })
+      },
+    })
+
+    // 7. pass_report (bound station chef-de-partie ONLY)
+    editor.add({
+      name: "pass_report",
+      description: "Report station dispatch checkpoint or terminal outcome strictly from the bound station root session.",
+      input: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          outcome: {
+            type: "string",
+            enum: ["claimed", "claim-conflict", "worktree-ready", "pr-open", "done", "failed"],
+          },
+          summary: { type: "string" },
+          ref: {
+            anyOf: [
+              { type: "null" },
+              {
+                type: "object",
+                properties: {
+                  forge: { type: "string", enum: ["github", "gitlab"] },
+                  repo: { type: "string" },
+                  number: { type: "integer", minimum: 1 },
+                  base: { type: "string" },
+                  head: { type: "string" },
+                },
+                required: ["forge", "repo", "number", "base", "head"],
+                additionalProperties: false,
+              },
+            ],
+          },
+        },
+        required: ["taskId", "outcome", "summary", "ref"],
+        additionalProperties: false,
+      },
+      options: { permission: "pass_report", codemode: false },
+      execute: async (input, context) => {
+        if (!state.policy?.ok) {
+          return jsonContent({ ok: false, code: "denied", reason: "policy_disabled" })
+        }
+        if (context?.agent !== STATION_AGENT_ID) {
+          return jsonContent({ ok: false, code: "denied", reason: "caller_not_station_chef" })
+        }
+
+        const { taskId, outcome, summary, ref } = input || {}
+        if (typeof taskId !== "string" || !taskId.startsWith("dispatch:") || !VALID_REPORT_OUTCOMES.has(outcome)) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_report_args" })
+        }
+        if (typeof summary !== "string") {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_report_summary" })
+        }
+        if (ref !== null && !isValidForgeRef(ref)) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_forge_ref" })
+        }
+
+        const snap = await pass.read()
+        const task = snap.tasks.find((t) => t.id === taskId && t.kind === "station")
+        if (!task) {
+          return jsonContent({ ok: false, code: "missing", reason: "dispatch_task_not_found" })
+        }
+
+        const stationId = task.target
+        const stationReg = state.policy.stationsById.get(stationId)
+        const manifest = state.policy.manifestsById.get(stationId)
+        if (!stationReg || !manifest) {
+          return jsonContent({ ok: false, code: "denied", reason: "unregistered_station" })
+        }
+
+        // Strict local membership check: station must be active at THIS location
+        if (!state.policy.activeLocalStationIds.has(stationId) || stationReg.root !== state.policy.canonicalDir) {
+          return jsonContent({ ok: false, code: "denied", reason: "station_not_local_to_location" })
+        }
+
+        // Strict bound-station verification + live root session revalidation
+        const binding = findRecord(snap, "binding", stationId)
+        if (
+          !binding?.data ||
+          binding.data.status !== "ready" ||
+          binding.data.profile !== state.policy.profile ||
+          binding.data.root !== stationReg.root ||
+          binding.data.agent !== STATION_AGENT_ID ||
+          !binding.data.sessionID ||
+          binding.data.sessionID !== context.sessionID
+        ) {
+          return jsonContent({ ok: false, code: "denied", reason: "unbound_or_foreign_station_session" })
+        }
+
+        const liveRoot = await revalidateBoundRoot({
+          ctx,
+          binding: binding.data,
+          expectedRoot: stationReg.root,
+          expectedAgent: STATION_AGENT_ID,
+        })
+        if (!liveRoot.ok) {
+          return jsonContent({ ok: false, code: "denied", reason: `live_root_invalid:${liveRoot.reason}` })
+        }
+
+        // Only admitted / in-flight dispatches may report — reject pending and already-terminal tasks
+        if (task.state === "pending") {
+          return jsonContent({ ok: false, code: "conflict", reason: "dispatch_not_admitted" })
+        }
+        if (task.state !== "sent" && task.state !== "leased" && task.state !== "uncertain") {
+          return jsonContent({ ok: false, code: "conflict", reason: "dispatch_already_terminal", state: task.state })
+        }
+
+        // Verify order node membership and active reservation
+        const order = snap.orders.find((o) => o.id === task.payload?.orderId)
+        const orderNode = order?.nodes.find((n) => n.id === task.payload?.nodeId)
+        if (!orderNode || orderNode.station !== stationId || orderNode.state !== "reserved" || !orderNode.held) {
+          return jsonContent({ ok: false, code: "conflict", reason: "node_not_in_flight" })
+        }
+
+        const source = task.payload?.source ?? ""
+        const directReportOnly = isDirectSource(source)
+        const safeSummary = clampString(summary, MAX_SUMMARY_LEN)
+
+        // Prevent overwriting terminal delivery records; if a prior crash stranded a `sent` task
+        // after persisting the exact identical terminal delivery record, finish it idempotently
+        // without overwriting the delivery record.
+        const existingDelivery = findRecord(snap, "delivery", taskId)
+        if (existingDelivery?.data && TERMINAL_OUTCOMES.has(existingDelivery.data.outcome)) {
+          const d = existingDelivery.data
+          const exactSameTerminal =
+            task.state === "sent" &&
+            d.taskId === taskId &&
+            d.stationId === stationId &&
+            d.source === source &&
+            d.outcome === outcome &&
+            d.summary === safeSummary &&
+            canonicalJson(d.ref ?? null) === canonicalJson(ref ?? null)
+          if (exactSameTerminal) {
+            const finRes = await pass.apply({
+              type: "finish",
+              id: `finish:${taskId}:${d.outcome}`,
+              now: now(),
+              taskId,
+              state: d.outcome,
+              result: { outcome: d.outcome, summary: d.summary ?? "", ref: d.ref ?? null },
+            })
+            if (!finRes.ok) {
+              return jsonContent({ ok: false, code: finRes.code, reason: "task_finish_failed" })
+            }
+            return jsonContent({
+              ok: true,
+              taskId,
+              outcome: d.outcome,
+              finished: true,
+              held: true,
+              recovered: true,
+              nextAction: directReportOnly
+                ? "Recovered stranded terminal report; slot eligible for verified release."
+                : "Recovered stranded terminal delivery; verify clean supervised cleanup before slot release.",
+            })
+          }
+          return jsonContent({ ok: false, code: "conflict", reason: "delivery_already_terminal" })
+        }
+
+        // Delivery checkpoint verification (direct report-only tasks skip claim, tree, forge checkpoints)
+        let verifiedOutcome = outcome
+        let evidence = null
+
+        if (!directReportOnly) {
+          if (outcome === "claimed") {
+            if (typeof deps.verifyClaim !== "function") {
+              return jsonContent({ ok: false, code: "blocked", reason: "claim_verifier_unavailable" })
+            }
+            const okClaim = await deps.verifyClaim({ source, stationReg, manifest })
+            if (!okClaim) {
+              return jsonContent({ ok: false, code: "denied", reason: "claim_ownership_unverified" })
+            }
+          }
+
+          if (outcome === "claim-conflict") {
+            if (typeof deps.verifyClaimConflict === "function") {
+              const conflictCheck = await deps.verifyClaimConflict({ source, stationReg, manifest })
+              if (conflictCheck?.confirmedNonOwner && conflictCheck?.noWorktree) {
+                verifiedOutcome = "failed"
+              }
+            }
+          }
+
+          if (outcome === "pr-open" && ref === null) {
+            return jsonContent({ ok: false, code: "invalid", reason: "ref_required_for_pr_open" })
+          }
+
+          if (outcome === "done") {
+            if (ref === null) {
+              return jsonContent({ ok: false, code: "invalid", reason: "ref_required_for_delivery_done" })
+            }
+            if (!product?.inspect || !product?.reconcile || typeof deps.forgeRead !== "function") {
+              return jsonContent({ ok: false, code: "blocked", reason: "delivery_evidence_unavailable" })
+            }
+            const observed = await product.inspect(ref, deps.forgeRead)
+            if (!observed) {
+              return jsonContent({ ok: false, code: "blocked", reason: "forge_observation_unavailable" })
+            }
+            const occ = collectProfileOccupancy({
+              stationsById: new Map([[stationId, stationReg]]),
+              profile: state.policy.profile,
+              kitchenHome,
+              records: snap.records,
+              readBoard: deps.readBoard,
+            })
+            const boardEntry = occ.ok
+              ? occ.byStation.get(stationId)?.entriesBySource?.get(source)?.entry ?? null
+              : null
+            const review = {
+              boardEntry,
+              head: ref.head,
+              sharedAudited: Boolean(boardEntry?.sharedAudited),
+              humanApproved: Boolean(boardEntry?.humanApproved),
+            }
+            const reconciled = product.reconcile({
+              station: manifest,
+              expected: ref,
+              observed,
+              review,
+            })
+            evidence = { observedState: observed.state, reconcile: reconciled }
+            if (reconciled?.action !== "external-merge" && !(observed.state === "merged" && reconciled?.action === "eligible")) {
+              return jsonContent({
+                ok: false,
+                code: "blocked",
+                reason: "delivery_not_verified",
+                reconcile: reconciled,
+              })
+            }
+          }
+        }
+
+        if (existingDelivery?.data && existingDelivery.data.outcome === verifiedOutcome) {
+          return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
+        }
+
+        // Persist checkpoint/report in `delivery` space by taskId
+        const isTerminal = TERMINAL_OUTCOMES.has(verifiedOutcome)
+        const earlyTerminal = isTerminal && task.state !== "sent"
+        const deliveryPut = await pass.apply({
+          type: "put",
+          id: `delivery:${taskId}:${verifiedOutcome}:${existingDelivery?.version ?? 0}`,
+          now: now(),
+          space: "delivery",
+          key: taskId,
+          version: existingDelivery?.version ?? 0,
+          data: {
+            taskId,
+            stationId,
+            source,
+            outcome: verifiedOutcome,
+            summary: safeSummary,
+            ref,
+            evidence,
+            earlyTerminal,
+            reportedAt: now(),
+          },
+        })
+        if (!deliveryPut.ok) {
+          return jsonContent({ ok: false, code: deliveryPut.code, reason: "delivery_record_conflict" })
+        }
+
+        // Only terminal reports invoke `finish`; retain `held: true` until safe `release`
+        if (isTerminal && task.state === "sent") {
+          const finRes = await pass.apply({
+            type: "finish",
+            id: `finish:${taskId}:${verifiedOutcome}`,
+            now: now(),
+            taskId,
+            state: verifiedOutcome,
+            result: { outcome: verifiedOutcome, summary: safeSummary, ref },
+          })
+          if (!finRes.ok) {
+            return jsonContent({ ok: false, code: finRes.code, reason: "task_finish_failed" })
+          }
+          return jsonContent({
+            ok: true,
+            taskId,
+            outcome: verifiedOutcome,
+            finished: true,
+            held: true,
+            nextAction: directReportOnly
+              ? "Terminal report recorded; slot eligible for direct release."
+              : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
+          })
+        }
+
+        return jsonContent({
+          ok: true,
+          taskId,
+          outcome: verifiedOutcome,
+          finished: false,
+          earlyTerminal,
+        })
+      },
+    })
+  })
+
+  return [reg]
+}

@@ -1,0 +1,214 @@
+import { createHash } from "node:crypto"
+import { connect, transaction, verify } from "./storage.js"
+import { envelope, valid } from "./validate.js"
+
+const ok = value => ({ok: true, value})
+const fail = code => ({ok: false, code})
+const terminal = state => state === "done" || state === "failed"
+const decode = row => JSON.parse(row.body)
+const orders = db => db.prepare("SELECT body FROM orders ORDER BY rowid").all().map(decode)
+
+function snapshot(db) {
+  const events = db.prepare("SELECT rev,id,type,now FROM events ORDER BY rev").all().map(row => ({...row}))
+  const records = db.prepare("SELECT * FROM records ORDER BY rowid").all()
+    .map(row => ({...row, data: JSON.parse(row.data)}))
+  const tasks = db.prepare("SELECT body FROM tasks ORDER BY rowid").all().map(decode)
+  return {rev: events.at(-1)?.rev ?? 0, orders: orders(db), tasks, records, events}
+}
+
+// A pending proposal may bind a form and reach a final decision. Only the
+// host verifies consent. Neither the frozen proposal nor a decision can change.
+function advancesDecision(previous, next) {
+  if (previous?.status !== "pending" || !next?.status) return false
+  if (previous.formId != null && previous.formId !== next.formId) return false
+  const frozen = ({status, formId, consumedAt, settledAt, ...rest}) => JSON.stringify(rest)
+  return frozen(previous) === frozen(next)
+}
+
+function put(db, {space, key, version, data}) {
+  const old = db.prepare("SELECT version,data FROM records WHERE space=? AND key=?").get(space, key)
+  if ((old?.version ?? 0) !== version) return fail("stale")
+  if (old && (space === "ticket" || space === "decision" &&
+      !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
+  db.prepare(`INSERT INTO records VALUES (?,?,?,?)
+    ON CONFLICT(space,key) DO UPDATE SET version=excluded.version,data=excluded.data`)
+    .run(space, key, version + 1, JSON.stringify(data))
+  return ok({space, key, version: version + 1, data})
+}
+
+function enqueue(db, id, kind, target, payload, due) {
+  const task = {id, kind, target, payload, due, state: "pending",
+    worker: null, until: null, fence: 0, attempt: 0, result: null}
+  const {changes} = db.prepare("INSERT INTO tasks VALUES (?,?) ON CONFLICT(id) DO NOTHING")
+    .run(id, JSON.stringify(task))
+  return changes ? ok(task) : fail("conflict")
+}
+
+function saveOrder(db, order) {
+  db.prepare("UPDATE orders SET body=? WHERE id=?").run(JSON.stringify(order), order.id)
+}
+
+function touchOrder(order, now) {
+  order.updatedAt = Number.isSafeInteger(order.updatedAt) ? Math.max(order.updatedAt, now) : now
+  return order
+}
+
+function touchOrderById(db, orderId, now) {
+  if (typeof orderId !== "string") return
+  const row = db.prepare("SELECT body FROM orders WHERE id=?").get(orderId)
+  if (row) saveOrder(db, touchOrder(decode(row), now))
+}
+
+function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
+  // One serialized view of all profile reservations, including terminal holds.
+  const all = orders(db)
+  const order = all.find(o => o.id === orderId)
+  const node = order?.nodes.find(n => n.id === nodeId)
+  if (!node) return fail("missing")
+  if (type === "release") {
+    if (!terminal(node.state) || !node.held) return fail("conflict")
+    node.held = false
+    saveOrder(db, touchOrder(order, now))
+    return ok(node)
+  }
+  if (node.state !== "waiting") return fail("conflict")
+  const {station, source, brief} = node
+  const slots = new Set(occupied)
+  for (const {nodes} of all) {
+    for (const other of nodes) {
+      if (other.source === source && (other.held || other.state === "done")) return fail("conflict")
+      if (other.station === station && other.held) slots.add(other.source)
+    }
+  }
+  if (slots.has(source)) return fail("conflict")
+  const done = new Set(order.nodes.filter(n => n.state === "done").map(n => n.id))
+  if (!node.after.every(id => done.has(id))) return fail("blocked")
+  if (slots.size >= limit) return fail("full")
+  const result = enqueue(db, `dispatch:${orderId}:${nodeId}`, "station", station,
+    {orderId, nodeId, source, brief}, now)
+  if (result.ok) {
+    node.state = "reserved"
+    node.held = true
+    saveOrder(db, touchOrder(order, now))
+  }
+  return result
+}
+
+function saveTask(db, task) {
+  db.prepare("UPDATE tasks SET body=? WHERE id=?").run(JSON.stringify(task), task.id)
+  return ok(task)
+}
+
+function lease(db, {kind, target, worker, ttl, now}) {
+  const row = db.prepare(`SELECT body FROM tasks WHERE json_extract(body,'$.kind')=?
+    AND json_extract(body,'$.target')=? AND json_extract(body,'$.state')='pending'
+    AND json_extract(body,'$.due')<=? ORDER BY json_extract(body,'$.due'),id LIMIT 1`)
+    .get(kind, target, now)
+  if (!row) return ok(null)
+  const task = decode(row)
+  const leased = {...task, state: "leased", worker, until: now + ttl,
+    fence: task.fence + 1, attempt: task.attempt + 1}
+  if (leased.kind === "station") touchOrderById(db, leased.payload?.orderId, now)
+  return saveTask(db, leased)
+}
+
+function transition(db, c) {
+  const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(c.taskId)
+  if (!row) return fail("missing")
+  const task = decode(row)
+  if (c.type === "settle") {
+    if (task.state !== "leased" || task.fence !== c.fence || task.until <= c.now) return fail("stale")
+    if (c.state === "pending") task.due = c.due
+  } else if (c.type === "finish") {
+    if (task.kind !== "station" || task.state !== "sent") return fail("conflict")
+  } else if (task.state !== "uncertain") return fail("conflict")
+
+  if (task.kind === "station" && terminal(c.state)) {
+    const {orderId, nodeId} = task.payload
+    const order = decode(db.prepare("SELECT body FROM orders WHERE id=?").get(orderId))
+    const node = order.nodes.find(n => n.id === nodeId)
+    if (!node?.held || node.state !== "reserved") throw new Error("Broken dispatch reservation")
+    node.state = c.state
+    saveOrder(db, touchOrder(order, c.now))
+  } else if (task.kind === "station") {
+    touchOrderById(db, task.payload?.orderId, c.now)
+  }
+  return saveTask(db, {...task, state: c.state, result: c.result, worker: null, until: null})
+}
+
+function execute(db, c) {
+  switch (c.type) {
+    case "submit": {
+      const order = {
+        id: c.order.id,
+        createdAt: c.now,
+        updatedAt: c.now,
+        nodes: c.order.nodes.map(n => ({...n, state: "waiting", held: false})),
+      }
+      const {changes} = db.prepare("INSERT INTO orders VALUES (?,?) ON CONFLICT(id) DO NOTHING")
+        .run(order.id, JSON.stringify(order))
+      return changes ? ok(order) : fail("conflict")
+    }
+    case "reserve":
+    case "release": return admission(db, c)
+    case "put": return put(db, c)
+    case "enqueue": return enqueue(db, c.taskId, c.kind, c.target, c.payload, c.due)
+    case "lease": return lease(db, c)
+    case "settle":
+    case "finish":
+    case "resolve": return transition(db, c)
+    case "recover": {
+      const expired = db.prepare(`SELECT body FROM tasks WHERE json_extract(body,'$.state')='leased'
+        AND json_extract(body,'$.until')<=?`).all(c.now)
+      for (const row of expired) {
+        const task = decode(row)
+        saveTask(db, {...task, state: "uncertain", worker: null, until: null})
+        if (task.kind === "station") touchOrderById(db, task.payload?.orderId, c.now)
+      }
+      return ok(expired.length)
+    }
+  }
+}
+
+function apply(db, c) {
+  const {now, ...operation} = c
+  const digest = createHash("sha256").update(JSON.stringify(operation)).digest("hex")
+  const old = db.prepare("SELECT digest,receipt FROM events WHERE id=?").get(c.id)
+  if (old) return old.digest === digest ? ok(JSON.parse(old.receipt)) : fail("conflict")
+  if (!valid(c)) return fail("invalid")
+  const result = execute(db, c)
+  if (result.ok && result.value !== null && result.value !== 0) {
+    db.prepare("INSERT INTO events(id,type,now,digest,receipt) VALUES (?,?,?,?,?)")
+      .run(c.id, c.type, now, digest, JSON.stringify(result.value))
+  }
+  return result
+}
+
+export async function openPass({file, profile}) {
+  const db = connect(file, profile)
+  let closed = false
+  function close() {
+    if (!closed) db.close()
+    closed = true
+  }
+  function run(write, fn) {
+    if (closed) throw new Error("Pass closed")
+    try {
+      return transaction(db, write, () => {
+        verify(db, profile)
+        return fn()
+      })
+    } catch (error) {
+      close()
+      throw error
+    }
+  }
+  return {
+    async read() { return run(false, () => snapshot(db)) },
+    async apply(input) {
+      const command = envelope(input)
+      return command ? run(true, () => apply(db, command)) : fail("invalid")
+    },
+    async close() { close() },
+  }
+}

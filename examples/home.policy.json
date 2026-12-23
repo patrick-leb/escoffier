@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "profile": "home",
+  "headRoot": "/srv/demo",
+  "mode": "observe",
+  "memory": false,
+  "locations": [
+    {
+      "root": "/srv/demo",
+      "stations": [
+        {
+          "id": "demo",
+          "manifest": ".opencode/stations/demo.json",
+          "forgeRepo": "example/demo",
+          "jiraSite": null,
+          "legacy": {}
+        }
+      ]
+    }
+  ],
+  "jobs": [],
+  "catalog": [],
+  "jiraReadTools": [],
+  "slack": { "enabled": false, "team": null, "channels": [] }
+}
