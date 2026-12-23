@@ -419,3 +419,113 @@ test("controller: tracks lastSuccessAt across failures/recovery, selects clicked
     boardCtrl.dispose()
   }
 })
+
+test("controller: manages Stations view/filter/navigation, preserves board search/history, and isolates locations", async () => {
+  const timers = createFakeTimers()
+  const homeStations = [
+    {
+      id: "home-core",
+      status: "cooking",
+      agent: "chef-de-partie",
+      capacity: 2,
+      activeCount: 1,
+      queuedCount: 0,
+      needsApproval: false,
+      blocked: false,
+      active: [
+        {
+          orderId: "ORD-H1",
+          nodeId: "n1",
+          status: "running",
+          agent: "chef-de-partie",
+          updatedAt: 1_700_000_000_000,
+          needsApproval: false,
+          blocked: false,
+        },
+      ],
+    },
+    {
+      id: "home-idle",
+      status: "idle",
+      agent: null,
+      capacity: 1,
+      activeCount: 0,
+      queuedCount: 0,
+      needsApproval: false,
+      blocked: false,
+      active: [],
+    },
+  ]
+  const workStations = [
+    {
+      id: "work-billing",
+      status: "queued",
+      agent: null,
+      capacity: 4,
+      activeCount: 0,
+      queuedCount: 2,
+      needsApproval: true,
+      blocked: false,
+      active: [],
+    },
+  ]
+
+  const rpcClient = {
+    async snapshot(_input, options) {
+      const isWork = options?.location?.directory === "/kitchen/work"
+      return {
+        ...makeSnapshot({ settings: { autoRefreshSeconds: 0 } }),
+        stations: isWork ? workStations : homeStations,
+      }
+    },
+  }
+
+  const homeCtrl = createRailController({
+    rpcClient,
+    location: { directory: "/kitchen/home" },
+    ...timers,
+  })
+  const workCtrl = createRailController({
+    rpcClient,
+    location: { directory: "/kitchen/work" },
+    ...timers,
+  })
+
+  try {
+    await Promise.all([homeCtrl.refresh(), workCtrl.refresh()])
+    await homeCtrl.setQuery("ORD-H1")
+
+    // Switch to Stations view: preserves board query & closes detail
+    homeCtrl.selectCard("ORD-1", { openDetail: true })
+    assert.equal(homeCtrl.setView("stations"), "stations")
+    assert.equal(homeCtrl.getState().view, "stations")
+    assert.equal(homeCtrl.getState().query, "ORD-H1")
+    assert.equal(homeCtrl.getState().selection.detailCardId, null)
+
+    // Navigate & filter stations
+    assert.equal(homeCtrl.navigateStation("down"), 1)
+    assert.equal(homeCtrl.getState().stationIndex, 1)
+    assert.equal(homeCtrl.cycleStationFilter(), "active")
+    assert.equal(homeCtrl.getState().stationIndex, 0)
+    assert.equal(homeCtrl.cycleStationFilter(), "idle")
+    assert.equal(homeCtrl.cycleStationFilter(), "all")
+
+    // Toggle back to board preserves query
+    assert.equal(homeCtrl.toggleView(), "board")
+    assert.equal(homeCtrl.getState().query, "ORD-H1")
+
+    // Work controller has completely isolated station inventory & view state
+    assert.equal(workCtrl.getState().view, "board")
+    assert.deepEqual(
+      workCtrl.getState().snapshot.stations.map((s) => s.id),
+      ["work-billing"],
+    )
+    assert.deepEqual(
+      homeCtrl.getState().snapshot.stations.map((s) => s.id),
+      ["home-core", "home-idle"],
+    )
+  } finally {
+    homeCtrl.dispose()
+    workCtrl.dispose()
+  }
+})

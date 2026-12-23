@@ -10,6 +10,7 @@ import { OpenCode } from "@opencode/client"
 import { openPass } from "../../src/pass/index.js"
 import { start } from "../../src/host/index.js"
 import { loadAndIntersectPolicy, validateRailOptions } from "../../src/host/policy.js"
+import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_PAGE_SIZE,
@@ -730,6 +731,229 @@ test("rail RPC returns ALL registered stations (incl. idle & capacity) and isola
     await homePass?.close()
     await workPass?.close()
     sb.cleanup()
+  }
+})
+
+test("multi-location HQ setup: stations, manifest capacities, truthful bindings, showAgent=false suppression, and retired station exclusion", async () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-hq-stations-"))
+  const realBase = fs.realpathSync(base)
+  const hqRoot = path.join(realBase, "kitchen")
+  const extRepo = path.join(realBase, "store-repo")
+  const kitchenHome = path.join(realBase, "home-state")
+  let cleanup
+  let pass
+  try {
+    fs.mkdirSync(path.join(hqRoot, ".opencode/stations"), { recursive: true })
+    fs.mkdirSync(path.join(extRepo, ".opencode/stations"), { recursive: true })
+    fs.mkdirSync(kitchenHome, { recursive: true, mode: 0o700 })
+
+    // Real station manifests with distinct maxConcurrentWorktrees
+    writeStationManifest(hqRoot, ".opencode/stations/hq-ops.json", {
+      ...createDemoManifest("hq-ops", hqRoot),
+      maxConcurrentWorktrees: 2,
+      forge: { type: "github", repo: "example/hq-ops" },
+    })
+    writeStationManifest(extRepo, ".opencode/stations/store-api.json", {
+      ...createDemoManifest("store-api", extRepo),
+      maxConcurrentWorktrees: 3,
+      forge: { type: "github", repo: "example/store-api" },
+    })
+
+    // Private multi-location policy covering HQ and external repository
+    writePrivatePolicy(kitchenHome, "home", {
+      version: 1,
+      profile: "home",
+      headRoot: hqRoot,
+      mode: "observe",
+      memory: false,
+      locations: [
+        {
+          root: hqRoot,
+          stations: [
+            {
+              id: "hq-ops",
+              manifest: ".opencode/stations/hq-ops.json",
+              forgeRepo: "example/hq-ops",
+              jiraSite: null,
+              legacy: {},
+            },
+          ],
+        },
+        {
+          root: extRepo,
+          stations: [
+            {
+              id: "store-api",
+              manifest: ".opencode/stations/store-api.json",
+              forgeRepo: "example/store-api",
+              jiraSite: null,
+              legacy: {},
+            },
+          ],
+        },
+      ],
+      jobs: [],
+      catalog: [],
+      jiraReadTools: [],
+      slack: { enabled: false, team: null, channels: [] },
+    })
+
+    const compiledOptions = {
+      profile: "home",
+      stations: [".opencode/stations/hq-ops.json"],
+      mode: "observe",
+      rail: {
+        servedRetentionHours: 24,
+        autoRefreshSeconds: 10,
+        showAgent: true,
+        showElapsedTime: true,
+        highlightApprovals: true,
+      },
+    }
+
+    const dbPath = path.join(kitchenHome, "escoffier", "home", "pass.sqlite")
+    pass = await openPass({ file: dbPath, profile: "home" })
+
+    const ctx = createFakeCtx({
+      directory: hqRoot,
+      options: compiledOptions,
+      enableRpc: true,
+      serverID: "srv-hq",
+    })
+    cleanup = await start(ctx, {
+      pass,
+      kitchenHome,
+      now: () => 1_700_000_050_000,
+      disableEventLoop: true,
+    })
+
+    // 1. Fresh HQ with zero orders & zero bindings: ALL stations appear idle, agent=null (zero invented roles)
+    const emptySnap = await ctx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+    assert.deepEqual(
+      emptySnap.stations.map((s) => ({
+        id: s.id,
+        status: s.status,
+        agent: s.agent,
+        capacity: s.capacity,
+        activeCount: s.activeCount,
+        queuedCount: s.queuedCount,
+      })),
+      [
+        { id: "hq-ops", status: "idle", agent: null, capacity: 2, activeCount: 0, queuedCount: 0 },
+        { id: "store-api", status: "idle", agent: null, capacity: 3, activeCount: 0, queuedCount: 0 },
+      ],
+    )
+
+    // 2. Seed ready binding (approved public role) on store-api + active reservation + retired station order
+    await pass.apply({
+      type: "put",
+      id: "put:bind:store-api",
+      now: 1_700_000_001_000,
+      space: "binding",
+      key: "store-api",
+      version: 0,
+      data: {
+        key: "store-api",
+        status: "ready",
+        agent: "chef-de-partie",
+        root: extRepo,
+        sessionID: "ses-secret-store",
+      },
+    })
+    await pass.apply({
+      type: "submit",
+      id: "sub:ord-store",
+      now: 1_700_000_002_000,
+      order: {
+        id: "ORD-STORE-1",
+        nodes: [{ id: "n1", station: "store-api", source: "direct:store:n1", after: [], brief: "PRIVATE_STORE_BRIEF" }],
+      },
+    })
+    const resApply = await pass.apply({
+      type: "reserve",
+      id: "res:ord-store",
+      now: 1_700_000_003_000,
+      orderId: "ORD-STORE-1",
+      nodeId: "n1",
+      limit: 3,
+      occupied: [],
+    })
+    assert.equal(resApply.ok, true, `reserve failed: ${JSON.stringify(resApply)}`)
+    // Retired/unregistered station order must NOT appear in live stations inventory
+    await pass.apply({
+      type: "submit",
+      id: "sub:ord-old",
+      now: 1_700_000_004_000,
+      order: {
+        id: "ORD-RETIRED-1",
+        nodes: [{ id: "n1", station: "retired-station", source: "direct:old:n1", after: [], brief: "OLD_BRIEF" }],
+      },
+    })
+
+    const liveSnap = await ctx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+    assert.deepEqual(
+      liveSnap.stations.map((s) => ({
+        id: s.id,
+        status: s.status,
+        agent: s.agent,
+        capacity: s.capacity,
+        activeCount: s.activeCount,
+      })),
+      [
+        { id: "store-api", status: "cooking", agent: "chef-de-partie", capacity: 3, activeCount: 1 },
+        { id: "hq-ops", status: "idle", agent: null, capacity: 2, activeCount: 0 },
+      ],
+    )
+    assert.equal(liveSnap.stations.some((s) => s.id === "retired-station"), false)
+    const liveJson = JSON.stringify(liveSnap)
+    for (const secret of [hqRoot, extRepo, "ses-secret-store", "PRIVATE_STORE_BRIEF", "OLD_BRIEF"]) {
+      assert.equal(liveJson.includes(secret), false, `HQ snapshot leaked: ${secret}`)
+    }
+
+    // 3. Re-start with showAgent=false: suppresses binding identity in actual output (even idle & active)
+    await cleanup()
+    cleanup = null
+    const hiddenOptions = {
+      ...compiledOptions,
+      rail: { ...compiledOptions.rail, showAgent: false },
+    }
+    const hiddenCtx = createFakeCtx({
+      directory: hqRoot,
+      options: hiddenOptions,
+      enableRpc: true,
+      serverID: "srv-hq",
+    })
+    cleanup = await start(hiddenCtx, {
+      pass,
+      kitchenHome,
+      now: () => 1_700_000_050_000,
+      disableEventLoop: true,
+    })
+    const hiddenSnap = await hiddenCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+    assert.equal(hiddenSnap.settings.showAgent, false)
+    for (const card of hiddenSnap.cards) assert.equal(card.agent, null)
+    for (const st of hiddenSnap.stations) {
+      assert.equal(st.agent, null)
+      for (const a of st.active) assert.equal(a.agent, null)
+    }
+    assert.equal(JSON.stringify(hiddenSnap).includes("chef-de-partie"), false)
+
+    // 4. sanitizeSnapshotOutput rejects non-public role strings
+    const badRole = sanitizeSnapshotOutput({
+      ...liveSnap,
+      stations: [
+        {
+          ...liveSnap.stations[0],
+          agent: "private-user-role",
+        },
+      ],
+    })
+    assert.equal(badRole.ok, false)
+    assert.equal(badRole.reason, "invalid_output_station_agent")
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    fs.rmSync(base, { recursive: true, force: true })
   }
 })
 

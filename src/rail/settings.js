@@ -21,6 +21,13 @@ export const RAIL_ASSIGNMENT_STATUSES = Object.freeze([
   "failed",
 ])
 
+export const RAIL_PUBLIC_ROLES = Object.freeze([
+  "head-chef",
+  "sous-chef",
+  "chef-de-partie",
+  "aboyeur-jira",
+])
+
 export const RAIL_SETTINGS_BOUNDS = Object.freeze({
   servedRetentionHours: Object.freeze({ min: 1, max: 8760 }),
   autoRefreshSeconds: Object.freeze({ min: 5, max: 300 }),

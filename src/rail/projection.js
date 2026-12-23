@@ -1,4 +1,7 @@
+import { RAIL_PUBLIC_ROLES } from "./settings.js"
+
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const APPROVED_PUBLIC_ROLES = new Set(RAIL_PUBLIC_ROLES)
 const MS_PER_HOUR = 60 * 60 * 1000
 const COLUMN_RANK = { orders: 0, cooking: 1, served: 2 }
 const STATION_STATUS_RANK = { blocked: 0, cooking: 1, held: 2, queued: 3, idle: 4 }
@@ -31,6 +34,10 @@ function isPlainObject(value) {
 
 function isSafeSlug(value) {
   return typeof value === "string" && SLUG_RE.test(value)
+}
+
+function isApprovedPublicRole(value) {
+  return typeof value === "string" && APPROVED_PUBLIC_ROLES.has(value)
 }
 
 function isReliableTimestamp(value) {
@@ -116,7 +123,7 @@ function indexStationAgents(records) {
     if (!isPlainObject(record) || record.space !== "binding") continue
     if (!isSafeSlug(record.key) || !isPlainObject(record.data)) continue
     if (record.data.status !== "ready") continue
-    if (!isSafeSlug(record.data.agent)) continue
+    if (!isApprovedPublicRole(record.data.agent)) continue
     byStation.set(record.key, record.data.agent)
   }
   return byStation
@@ -161,7 +168,7 @@ function collectPendingDecisions(records, now) {
       const candidate = {
         key: typeof record.key === "string" ? record.key : safeOrder.id,
         order: safeOrder,
-        agent: isSafeSlug(proposal.actor) ? proposal.actor : null,
+        agent: isApprovedPublicRole(proposal.actor) ? proposal.actor : null,
         createdAt,
       }
       const existing = pendingOrderProposals.get(safeOrder.id)
@@ -302,7 +309,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   }
 }
 
-function projectPendingProposal(candidate) {
+function projectPendingProposal(candidate, showAgent) {
   const { order, agent, createdAt } = candidate
   const stations = [...new Set(order.nodes.map((n) => n.station))].sort(compareLex)
   return {
@@ -310,7 +317,7 @@ function projectPendingProposal(candidate) {
     column: "orders",
     stage: "awaiting-approval",
     stations,
-    agent,
+    agent: showAgent ? agent : null,
     createdAt,
     updatedAt: createdAt,
     needsApproval: true,
@@ -401,7 +408,7 @@ function validateRegisteredStations(input) {
   if (input === undefined || input === null) {
     return null
   }
-  if (!Array.isArray(input) || input.length > MAX_RAIL_STATIONS) {
+  if (!Array.isArray(input)) {
     throw new TypeError("stations must be an array of station descriptors")
   }
   const byId = new Map()
@@ -480,6 +487,9 @@ function projectStations({
     return entry
   }
 
+  const isAllowedStation = (stationId) =>
+    registeredStations === null || registeredStations.has(stationId)
+
   // Seed every registered station from validated policy/manifests (including idle)
   if (registeredStations !== null) {
     for (const reg of registeredStations.values()) {
@@ -502,6 +512,7 @@ function projectStations({
         : null
 
     for (const node of order.nodes) {
+      if (!isAllowedStation(node.station)) continue
       const task = stationTasks.get(`${order.id}:${node.id}`) ?? null
       const nodeState = projectNodeState(node, task)
       const occupiesSlot = node.state === "reserved" || node.held === true
@@ -536,6 +547,7 @@ function projectStations({
   for (const [orderId, candidate] of pendingOrderProposals) {
     if (submittedOrderIds.has(orderId)) continue
     for (const node of candidate.order.nodes) {
+      if (!isAllowedStation(node.station)) continue
       const entry = ensureStation(node.station, null)
       entry.queuedCount += 1
       entry.needsApproval = true
@@ -613,7 +625,7 @@ export async function projectRail({
   const records = Array.isArray(snap?.records) ? snap.records : []
 
   const stationTasks = indexStationTasks(tasks)
-  const stationAgents = indexStationAgents(records)
+  const stationAgents = validatedSettings.showAgent ? indexStationAgents(records) : new Map()
   const { pendingOrderProposals, pendingApprovalOrderIds } = collectPendingDecisions(records, asOf)
 
   const allCards = []
@@ -631,7 +643,7 @@ export async function projectRail({
 
   for (const [orderId, candidate] of pendingOrderProposals) {
     if (submittedOrderIds.has(orderId)) continue
-    allCards.push(projectPendingProposal(candidate))
+    allCards.push(projectPendingProposal(candidate, validatedSettings.showAgent))
   }
 
   const projectedStations = projectStations({

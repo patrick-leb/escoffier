@@ -4,9 +4,14 @@ import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_PAGE_SIZE,
   clampSelection,
+  clampStationIndex,
   countApprovalsAndBlocked,
   createInitialSelection,
+  filterStations,
+  formatCapacity,
+  formatCapacityPips,
   formatElapsed,
+  formatFreshness,
   formatRpcError,
   formatTimestamp,
   getPaginationInfo,
@@ -19,11 +24,14 @@ import {
   isPaginatedSnapshot,
   locationScopeKey,
   moveSelection,
+  moveStationIndex,
   normalizeSnapshot,
   parseRailCommandInput,
+  parseRailNavigationInput,
   resolveLocationRef,
   resolveRailTheme,
   selectCardById,
+  summarizeStations,
   truncateText,
 } from "../../src/tui/model.js"
 
@@ -325,4 +333,143 @@ test("formatting and theme helpers handle edge cases and redact verbose errors",
   assert.equal(theme.textBase, "#fff")
   assert.equal(theme.warning, "#fa0")
   assert.equal(theme.border, "#333")
+})
+
+test("stations model: normalizes unknown/empty/live stations, summarizes, filters, navigates, and formats Pass slots & freshness", () => {
+  // Missing stations field -> null (unknown inventory)
+  const unknownSnap = normalizeSnapshot({ asOf: 1000, cards: [] })
+  assert.equal(unknownSnap.stations, null)
+  assert.deepEqual(summarizeStations(null), {
+    total: 0,
+    cooking: 0,
+    active: 0,
+    idle: 0,
+    queued: 0,
+    held: 0,
+    blocked: 0,
+    needsApproval: 0,
+  })
+
+  // Invalid stations field -> throws
+  assert.throws(() => normalizeSnapshot({ asOf: 1000, cards: [], stations: "bad" }), /invalid stations/i)
+
+  // Empty registered stations -> []
+  const emptySnap = normalizeSnapshot({ asOf: 1000, cards: [], stations: [] })
+  assert.deepEqual(emptySnap.stations, [])
+
+  // Live stations with cooking, blocked, idle, unknown capacity & unassigned chef
+  const snap = normalizeSnapshot({
+    asOf: 1_700_000_000_000,
+    cards: [],
+    stations: [
+      {
+        id: "core",
+        status: "cooking",
+        agent: "chef-de-partie",
+        capacity: 3,
+        activeCount: 1,
+        queuedCount: 2,
+        needsApproval: true,
+        blocked: false,
+        active: [
+          {
+            orderId: "ORD-1",
+            nodeId: "n1",
+            status: "running",
+            agent: "chef-de-partie",
+            updatedAt: 1_699_999_900_000,
+            needsApproval: false,
+            blocked: false,
+          },
+          { orderId: "", nodeId: "bad", status: "running" }, // invalid dropped
+        ],
+      },
+      {
+        id: "blocked-st",
+        status: "blocked",
+        agent: null,
+        capacity: 1,
+        activeCount: 1,
+        queuedCount: 0,
+        needsApproval: false,
+        blocked: true,
+        active: [
+          {
+            orderId: "ORD-2",
+            nodeId: "n2",
+            status: "failed",
+            agent: null,
+            updatedAt: null,
+            needsApproval: false,
+            blocked: true,
+          },
+        ],
+      },
+      {
+        id: "idle-st",
+        status: "idle",
+        agent: null,
+        capacity: null,
+        activeCount: 0,
+        queuedCount: 0,
+        needsApproval: false,
+        blocked: false,
+        active: [],
+      },
+      { id: "bad-status", status: "unknown-status" }, // invalid dropped
+    ],
+  })
+
+  assert.equal(snap.stations.length, 3)
+  assert.equal(snap.stations[0].active.length, 1)
+  assert.deepEqual(summarizeStations(snap.stations), {
+    total: 3,
+    cooking: 1,
+    active: 2,
+    idle: 1,
+    queued: 0,
+    held: 0,
+    blocked: 1,
+    needsApproval: 1,
+  })
+
+  assert.equal(filterStations(snap.stations, "all").length, 3)
+  assert.deepEqual(
+    filterStations(snap.stations, "active").map((s) => s.id),
+    ["core", "blocked-st"],
+  )
+  assert.deepEqual(
+    filterStations(snap.stations, "idle").map((s) => s.id),
+    ["idle-st"],
+  )
+
+  // Station index navigation & clamping
+  assert.equal(clampStationIndex(snap.stations, "all", 99), 2)
+  assert.equal(moveStationIndex(snap.stations, "all", 0, "down"), 1)
+  assert.equal(moveStationIndex(snap.stations, "all", 1, "last"), 2)
+  assert.equal(moveStationIndex(snap.stations, "all", 2, "up"), 1)
+  assert.equal(moveStationIndex(snap.stations, "all", 1, "first"), 0)
+  assert.equal(clampStationIndex(snap.stations, "idle", 5), 0)
+
+  // Honest Pass slot capacity & pips formatting
+  assert.equal(formatCapacity(snap.stations[0]), "Pass slots 1/3")
+  assert.equal(formatCapacityPips(snap.stations[0]), "●○○")
+  assert.equal(formatCapacity(snap.stations[1]), "Pass slots 1/1 FULL")
+  assert.equal(formatCapacityPips(snap.stations[1]), "●")
+  assert.equal(formatCapacity(snap.stations[2]), "Pass cap unknown")
+  assert.equal(formatCapacityPips(snap.stations[2]), "")
+
+  // Freshness formatting
+  const now = 1_700_000_000_000
+  assert.equal(formatFreshness(null, now), "Updated unknown")
+  assert.equal(formatFreshness(now - 2_000, now), "Updated just now")
+  assert.equal(formatFreshness(now - 25_000, now), "Updated 25s ago")
+  assert.equal(formatFreshness(now - 180_000, now), "Updated 3m ago")
+  assert.equal(formatFreshness(now - 7_200_000, now), "Updated 2h ago")
+
+  // Navigation command parsing
+  assert.deepEqual(parseRailNavigationInput("stations"), { view: "stations", query: "", offset: 0 })
+  assert.deepEqual(parseRailNavigationInput("  STATIONS "), { view: "stations", query: "", offset: 0 })
+  assert.deepEqual(parseRailNavigationInput("history"), { view: "board", query: "*", offset: 0 })
+  assert.deepEqual(parseRailNavigationInput("ORD-1"), { view: "board", query: "ORD-1", offset: 0 })
 })

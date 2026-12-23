@@ -5,7 +5,7 @@ import { RailRpc } from "../rail/rpc.js"
 import { createRailController } from "./controller.js"
 import {
   locationScopeKey,
-  parseRailCommandInput,
+  parseRailNavigationInput,
   resolveLocationRef,
 } from "./model.js"
 import { RailBoard } from "./components/RailBoard.tsx"
@@ -81,13 +81,16 @@ export function createRailTuiPlugin(deps?: { readonly railRpc?: typeof RailRpc }
         if (currentRoute.type !== "plugin" || currentRoute.name !== RAIL_ROUTE_NAME) {
           returnRoute = currentRoute
         }
-        const parsed = parseRailCommandInput(input)
+        const parsed = parseRailNavigationInput(input)
+        boardController.setView(parsed.view)
         context.ui.router.navigate({
           type: "plugin",
           name: RAIL_ROUTE_NAME,
-          data: { query: parsed.query },
+          data: { query: parsed.query, view: parsed.view },
         })
-        if (input !== undefined && input.trim().length > 0) {
+        if (parsed.view === "stations") {
+          await boardController.refresh()
+        } else if (input !== undefined && input.trim().length > 0) {
           await boardController.setQuery(parsed.query)
         } else {
           await boardController.refresh()
@@ -108,6 +111,9 @@ export function createRailTuiPlugin(deps?: { readonly railRpc?: typeof RailRpc }
             onOpenRail={() => {
               void openRail()
             }}
+            onOpenStations={() => {
+              void openRail("stations")
+            }}
           />
         ),
       })
@@ -124,7 +130,7 @@ export function createRailTuiPlugin(deps?: { readonly railRpc?: typeof RailRpc }
           {
             id: "escoffier.rail.open",
             title: "Open Escoffier Rail",
-            description: "View Orders, Cooking, and Served Kanban board",
+            description: "View Orders, Cooking, Served Kanban board and live Stations floor",
             group: "Escoffier",
             palette: true,
             suggested: true,
@@ -135,6 +141,20 @@ export function createRailTuiPlugin(deps?: { readonly railRpc?: typeof RailRpc }
             },
             run: async (input) => {
               await openRail(input)
+            },
+          },
+          {
+            id: "escoffier.rail.stations",
+            title: "Open Escoffier Stations",
+            description: "View live station statuses, Pass slot reservations, and active assignments",
+            group: "Escoffier",
+            palette: true,
+            slash: {
+              name: "stations",
+              arguments: false,
+            },
+            run: async () => {
+              await openRail("stations")
             },
           },
           {

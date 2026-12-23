@@ -2,11 +2,39 @@ export const RAIL_PAGE_SIZE = 60
 export const RAIL_MAX_QUERY_LENGTH = 256
 
 export const RAIL_COLUMNS = Object.freeze(["orders", "cooking", "served"])
+export const RAIL_VIEWS = Object.freeze(["board", "stations"])
+export const RAIL_STATION_FILTERS = Object.freeze(["all", "active", "idle"])
+export const RAIL_STATION_STATUSES = Object.freeze(["idle", "queued", "cooking", "held", "blocked"])
+export const RAIL_ASSIGNMENT_STATUSES = Object.freeze([
+  "running",
+  "leased",
+  "reserved",
+  "held",
+  "uncertain",
+  "failed",
+])
 
 export const COLUMN_LABELS = Object.freeze({
   orders: "Orders",
   cooking: "Cooking",
   served: "Served",
+})
+
+export const STATION_STATUS_LABELS = Object.freeze({
+  idle: "Pass idle",
+  queued: "Queued",
+  cooking: "Cooking",
+  held: "Held",
+  blocked: "Blocked",
+})
+
+export const ASSIGNMENT_STATUS_LABELS = Object.freeze({
+  running: "Cooking",
+  leased: "Leased",
+  reserved: "Reserved",
+  held: "Held",
+  uncertain: "Uncertain",
+  failed: "Failed",
 })
 
 export const DEFAULT_RAIL_SETTINGS = Object.freeze({
@@ -122,6 +150,53 @@ export function normalizeCard(raw) {
   }
 }
 
+export function normalizeStationAssignment(raw) {
+  if (!isPlainObject(raw)) return null
+  const orderId = asString(raw.orderId).trim()
+  const nodeId = asString(raw.nodeId).trim()
+  const status = asString(raw.status)
+  if (!orderId || !nodeId || !RAIL_ASSIGNMENT_STATUSES.includes(status)) return null
+  const agent = typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null
+  return {
+    orderId,
+    nodeId,
+    status,
+    agent,
+    updatedAt: asFiniteNumberOrNull(raw.updatedAt),
+    needsApproval: Boolean(raw.needsApproval),
+    blocked:
+      typeof raw.blocked === "boolean"
+        ? raw.blocked
+        : status === "failed" || status === "uncertain",
+  }
+}
+
+export function normalizeStation(raw) {
+  if (!isPlainObject(raw)) return null
+  const id = asString(raw.id).trim()
+  const status = asString(raw.status)
+  if (!id || !RAIL_STATION_STATUSES.includes(status)) return null
+  const active = Array.isArray(raw.active)
+    ? raw.active.map(normalizeStationAssignment).filter((a) => a !== null)
+    : []
+  const capacity =
+    typeof raw.capacity === "number" && Number.isInteger(raw.capacity) && raw.capacity >= 1
+      ? raw.capacity
+      : null
+  const agent = typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null
+  return {
+    id,
+    status,
+    agent,
+    capacity,
+    activeCount: asNonNegativeInt(raw.activeCount, active.length),
+    queuedCount: asNonNegativeInt(raw.queuedCount, 0),
+    needsApproval: Boolean(raw.needsApproval),
+    blocked: typeof raw.blocked === "boolean" ? raw.blocked : status === "blocked",
+    active,
+  }
+}
+
 export function normalizeSnapshot(raw) {
   if (!isPlainObject(raw)) {
     throw new Error("Invalid rail snapshot payload")
@@ -129,7 +204,14 @@ export function normalizeSnapshot(raw) {
   if (!Array.isArray(raw.cards)) {
     throw new Error("Invalid rail snapshot: missing cards array")
   }
+  if (raw.stations !== undefined && !Array.isArray(raw.stations)) {
+    throw new Error("Invalid rail snapshot: invalid stations field")
+  }
   const cards = raw.cards.map(normalizeCard).filter((c) => c !== null)
+  const stations =
+    raw.stations === undefined
+      ? null
+      : raw.stations.map(normalizeStation).filter((s) => s !== null)
   const rawCounts = isPlainObject(raw.counts) ? raw.counts : {}
   const fallbackCounts = { orders: 0, cooking: 0, served: 0 }
   for (const card of cards) {
@@ -145,6 +227,7 @@ export function normalizeSnapshot(raw) {
     },
     total: asNonNegativeInt(raw.total, cards.length),
     cards,
+    stations,
   }
 }
 
@@ -157,6 +240,96 @@ export function parseRailCommandInput(input) {
     return { query: "*", offset: 0 }
   }
   return { query: trimmed, offset: 0 }
+}
+
+export function parseRailNavigationInput(input) {
+  const trimmed = typeof input === "string" ? input.trim().slice(0, RAIL_MAX_QUERY_LENGTH) : ""
+  if (trimmed.toLowerCase() === "stations") {
+    return { view: "stations", query: "", offset: 0 }
+  }
+  return { view: "board", ...parseRailCommandInput(input) }
+}
+
+export function summarizeStations(stations) {
+  const summary = {
+    total: 0,
+    cooking: 0,
+    active: 0,
+    idle: 0,
+    queued: 0,
+    held: 0,
+    blocked: 0,
+    needsApproval: 0,
+  }
+  if (!Array.isArray(stations)) return summary
+  summary.total = stations.length
+  for (const st of stations) {
+    if (!st) continue
+    if (st.status === "idle") {
+      summary.idle += 1
+    } else {
+      summary.active += 1
+      if (st.status === "cooking") summary.cooking += 1
+      else if (st.status === "queued") summary.queued += 1
+      else if (st.status === "held") summary.held += 1
+      else if (st.status === "blocked") summary.blocked += 1
+    }
+    if (st.needsApproval) summary.needsApproval += 1
+  }
+  return summary
+}
+
+export function filterStations(stations, filter = "all") {
+  if (!Array.isArray(stations)) return []
+  if (filter === "active") return stations.filter((s) => s && s.status !== "idle")
+  if (filter === "idle") return stations.filter((s) => s && s.status === "idle")
+  return stations
+}
+
+export function clampStationIndex(stations, filter, index) {
+  const visible = filterStations(stations, filter)
+  if (visible.length === 0) return 0
+  return Math.max(0, Math.min(visible.length - 1, asNonNegativeInt(index, 0)))
+}
+
+export function moveStationIndex(stations, filter, index, action) {
+  const visible = filterStations(stations, filter)
+  if (visible.length === 0) return 0
+  const current = clampStationIndex(stations, filter, index)
+  if (action === "down") return Math.min(visible.length - 1, current + 1)
+  if (action === "up") return Math.max(0, current - 1)
+  if (action === "first") return 0
+  if (action === "last") return visible.length - 1
+  return current
+}
+
+export function formatCapacity(station) {
+  if (!station) return "Pass cap unknown"
+  if (station.capacity === null || station.capacity === undefined) {
+    return station.activeCount > 0
+      ? `${station.activeCount} Pass slot${station.activeCount === 1 ? "" : "s"} · cap unknown`
+      : "Pass cap unknown"
+  }
+  const full = station.activeCount >= station.capacity ? " FULL" : ""
+  return `Pass slots ${station.activeCount}/${station.capacity}${full}`
+}
+
+export function formatCapacityPips(station) {
+  if (!station || station.capacity === null || station.capacity === undefined) return ""
+  if (station.capacity < 1 || station.capacity > 8) return ""
+  const filled = Math.max(0, Math.min(station.activeCount, station.capacity))
+  return "●".repeat(filled) + "○".repeat(station.capacity - filled)
+}
+
+export function formatFreshness(asOfMs, nowMs = Date.now()) {
+  if (typeof asOfMs !== "number" || !Number.isFinite(asOfMs)) return "Updated unknown"
+  const deltaSec = Math.max(0, Math.floor((nowMs - asOfMs) / 1000))
+  if (deltaSec < 5) return "Updated just now"
+  if (deltaSec < 60) return `Updated ${deltaSec}s ago`
+  const mins = Math.floor(deltaSec / 60)
+  if (mins < 60) return `Updated ${mins}m ago`
+  const hours = Math.floor(mins / 60)
+  return `Updated ${hours}h ago`
 }
 
 export function getQueryMode(query) {

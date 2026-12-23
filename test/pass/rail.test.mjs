@@ -601,20 +601,20 @@ test("stations projection includes ALL registered stations (idle + active), trut
   const { pass, run } = await fixture(t)
   const base = 1_700_000_000_000
 
-  // Ready binding on core (truthful agent); in-progress binding on web (must remain null); none on idle/blocked
+  // Ready binding on core (approved public role); in-progress binding on web (must remain null); none on idle/blocked
   await run("put", {
     now: base,
     space: "binding",
     key: "core",
     version: 0,
-    data: { key: "core", status: "ready", agent: "chef-core", root: "/private/home/core", sessionID: "ses-secret-1" },
+    data: { key: "core", status: "ready", agent: "chef-de-partie", root: "/private/home/core", sessionID: "ses-secret-1" },
   })
   await run("put", {
     now: base + 1,
     space: "binding",
     key: "web",
     version: 0,
-    data: { key: "web", status: "binding", agent: "chef-web", root: "/private/home/web", sessionID: "ses-secret-2" },
+    data: { key: "web", status: "binding", agent: "chef-de-partie", root: "/private/home/web", sessionID: "ses-secret-2" },
   })
 
   // 1. core: running assignment + 1 queued waiting node
@@ -701,7 +701,7 @@ test("stations projection includes ALL registered stations (idle + active), trut
 
   const byId = Object.fromEntries(snap.stations.map((s) => [s.id, s]))
 
-  assert.equal(byId.core.agent, "chef-core")
+  assert.equal(byId.core.agent, "chef-de-partie")
   assert.equal(byId.core.capacity, 3)
   assert.equal(byId.core.activeCount, 1)
   assert.equal(byId.core.queuedCount, 1)
@@ -710,7 +710,7 @@ test("stations projection includes ALL registered stations (idle + active), trut
       orderId: "ord-run",
       nodeId: "n1",
       status: "running",
-      agent: "chef-core",
+      agent: "chef-de-partie",
       updatedAt: base + 13,
       needsApproval: false,
       blocked: false,
@@ -753,4 +753,164 @@ test("stations projection includes ALL registered stations (idle + active), trut
   await assert.rejects(() => projectRail({ pass, now: base + 100, stations: [{ id: "../escape", capacity: 1 }] }))
   await assert.rejects(() => projectRail({ pass, now: base + 100, stations: [{ id: "ok", capacity: 0 }] }))
   await assert.rejects(() => projectRail({ pass, now: base + 100, stations: [{ id: "ok", capacity: 65 }] }))
+})
+
+test("regression: showAgent=false suppresses binding identity in actual output (even idle) and only approved public roles are emitted", async (t) => {
+  const { pass, run } = await fixture(t)
+  const base = 1_700_000_000_000
+
+  // Approved public role on active station and on idle station
+  await run("put", {
+    now: base,
+    space: "binding",
+    key: "core",
+    version: 0,
+    data: { key: "core", status: "ready", agent: "chef-de-partie", root: "/private/core", sessionID: "ses-1" },
+  })
+  await run("put", {
+    now: base + 1,
+    space: "binding",
+    key: "idle-bound",
+    version: 0,
+    data: { key: "idle-bound", status: "ready", agent: "chef-de-partie", root: "/private/idle", sessionID: "ses-2" },
+  })
+  // Non-public/private role string must NEVER be emitted even when showAgent=true
+  await run("put", {
+    now: base + 2,
+    space: "binding",
+    key: "custom-st",
+    version: 0,
+    data: { key: "custom-st", status: "ready", agent: "private-user-alice", root: "/private/custom", sessionID: "ses-3" },
+  })
+
+  await run("submit", { now: base + 10, ...order("ord-active", node("n1", [], "core", "direct:ord-active")) })
+  await run("reserve", { now: base + 11, ...slot("n1", "ord-active", 2) })
+  await run("submit", { now: base + 12, ...order("ord-custom", node("n1", [], "custom-st", "direct:ord-custom")) })
+  await run("reserve", { now: base + 13, ...slot("n1", "ord-custom", 2) })
+
+  await run("put", {
+    now: base + 14,
+    space: "decision",
+    key: "prop-head",
+    version: 0,
+    data: {
+      status: "pending",
+      digest: "d-head",
+      proposal: {
+        proposalId: "prop-head",
+        profile: "home",
+        actor: "head-chef",
+        action: "dispatch_order",
+        targets: ["core"],
+        payload: {
+          order: {
+            id: "ord-prop-head",
+            nodes: [{ id: "n1", station: "core", source: "direct:prop-head", after: [], brief: "secret" }],
+          },
+        },
+        createdAt: base + 14,
+        expiresAt: base + 60_000,
+      },
+    },
+  })
+
+  const registry = [
+    { id: "core", capacity: 2 },
+    { id: "idle-bound", capacity: 1 },
+    { id: "custom-st", capacity: 2 },
+  ]
+
+  // With showAgent=true: approved public roles appear; non-public role is suppressed to null
+  const shown = await projectRail({ pass, now: base + 100, settings: { showAgent: true }, stations: registry })
+  const shownById = Object.fromEntries(shown.stations.map((s) => [s.id, s]))
+  assert.equal(shownById.core.agent, "chef-de-partie")
+  assert.equal(shownById.core.active[0].agent, "chef-de-partie")
+  assert.equal(shownById["idle-bound"].agent, "chef-de-partie")
+  assert.equal(shownById["custom-st"].agent, null, "non-public role must be suppressed")
+  assert.equal(shownById["custom-st"].active[0].agent, null)
+  assert.equal(JSON.stringify(shown).includes("private-user-alice"), false)
+
+  // With showAgent=false: ALL binding-derived and proposal actor identities are suppressed in actual output
+  const hidden = await projectRail({ pass, now: base + 100, settings: { showAgent: false }, stations: registry })
+  for (const card of hidden.cards) {
+    assert.equal(card.agent, null, `card ${card.id} leaked agent when showAgent=false`)
+  }
+  for (const st of hidden.stations) {
+    assert.equal(st.agent, null, `station ${st.id} leaked agent when showAgent=false`)
+    for (const active of st.active) {
+      assert.equal(active.agent, null, `assignment ${active.orderId} leaked agent when showAgent=false`)
+    }
+  }
+  const hiddenJson = JSON.stringify(hidden)
+  for (const role of ["chef-de-partie", "head-chef", "private-user-alice"]) {
+    assert.equal(hiddenJson.includes(role), false, `showAgent=false leaked ${role}`)
+  }
+
+  // Search must not act as an oracle for suppressed agent identities when showAgent=false
+  const oracle = await projectRail({
+    pass,
+    now: base + 100,
+    query: "chef-de-partie",
+    settings: { showAgent: false },
+    stations: registry,
+  })
+  assert.equal(oracle.total, 0)
+  assert.deepEqual(oracle.cards, [])
+})
+
+test("regression: retired/unregistered stations are excluded when registry is provided, and >256 registered stations never break Board", async (t) => {
+  const { pass, run } = await fixture(t)
+  const base = 1_700_000_000_000
+
+  // Order + proposal targeting retired/unregistered station
+  await run("submit", { now: base + 1, ...order("ord-retired", node("n1", [], "retired-st", "direct:ord-retired")) })
+  await run("reserve", { now: base + 2, ...slot("n1", "ord-retired", 1) })
+  await run("put", {
+    now: base + 3,
+    space: "decision",
+    key: "prop-retired",
+    version: 0,
+    data: {
+      status: "pending",
+      digest: "d-ret",
+      proposal: {
+        proposalId: "prop-retired",
+        profile: "home",
+        actor: "head-chef",
+        action: "dispatch_order",
+        targets: ["retired-st"],
+        payload: {
+          order: {
+            id: "ord-prop-retired",
+            nodes: [{ id: "n1", station: "retired-st", source: "direct:prop-retired", after: [], brief: "test" }],
+          },
+        },
+        createdAt: base + 3,
+        expiresAt: base + 60_000,
+      },
+    },
+  })
+
+  // Active order on a registered station with late alphabetical ID (z-active)
+  await run("submit", { now: base + 4, ...order("ord-live", node("n1", [], "z-active", "direct:ord-live")) })
+  await run("reserve", { now: base + 5, ...slot("n1", "ord-live", 2) })
+
+  // 270 registered stations (> 256) including z-active
+  const manyStations = []
+  for (let i = 0; i < 269; i += 1) {
+    manyStations.push({ id: `idle-${String(i).padStart(3, "0")}`, capacity: 1 })
+  }
+  manyStations.push({ id: "z-active", capacity: 2 })
+
+  const snap = await projectRail({ pass, now: base + 100, stations: manyStations })
+
+  // Board cards still work and include orders normally
+  assert.equal(snap.total, 3)
+  assert.equal(snap.cards.length, 3)
+
+  // Stations bounded cleanly to 256 without throwing, active station prioritized first, retired station excluded
+  assert.equal(snap.stations.length, 256)
+  assert.equal(snap.stations[0].id, "z-active")
+  assert.equal(snap.stations[0].status, "cooking")
+  assert.equal(snap.stations.some((s) => s.id === "retired-st"), false, "retired station must be excluded")
 })

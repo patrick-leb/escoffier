@@ -60,6 +60,16 @@ test("TUI plugin contract checks (CI-safe): exports ./tui, isolates sidebar live
   assert.match(sidebarSrc, /page-local/)
   assert.match(sidebarSrc, /getStaleState/)
   assert.match(sidebarSrc, /lastSuccessAt/)
+  assert.match(sidebarSrc, /Pass stations:/)
+
+  assert.match(indexSrc, /name:\s*["']stations["']/)
+  assert.match(boardSrc, /<StationsView/)
+
+  const stationsSrc = fs.readFileSync(path.join(SRC_TUI_DIR, "components", "StationsView.tsx"), "utf8")
+  assert.match(stationsSrc, /Pass reservations only/)
+  assert.match(stationsSrc, /No Pass reservations/)
+  assert.match(stationsSrc, /order updated/)
+  assert.match(stationsSrc, /showAgent !== false/)
 })
 
 // Optional native smoke #1: HQ-shaped discovery using package root + external OPENCODE_CONFIG & OPENCODE_CONFIG_DIR
@@ -353,7 +363,40 @@ export default Plugin.define({
               nodes: [{ id: "n3", station: "docs", state: "done" }],
             },
           ],
-          stations: [],
+          stations: [
+            {
+              id: "tui",
+              status: "cooking",
+              agent: "chef-de-partie",
+              capacity: 2,
+              activeCount: 1,
+              queuedCount: 0,
+              needsApproval: false,
+              blocked: false,
+              active: [
+                {
+                  orderId: "ORDER-SMOKE-2",
+                  nodeId: "n2",
+                  status: "running",
+                  agent: "chef-de-partie",
+                  updatedAt: Date.now() - 15_000,
+                  needsApproval: false,
+                  blocked: false,
+                },
+              ],
+            },
+            {
+              id: "docs",
+              status: "idle",
+              agent: null,
+              capacity: 1,
+              activeCount: 0,
+              queuedCount: 0,
+              needsApproval: false,
+              blocked: false,
+              active: [],
+            },
+          ],
         }
       },
     })
@@ -383,7 +426,10 @@ export default Plugin.define({
       rpcErrors: [],
       setupError: null,
       routeNavigated: null,
+      stationsRouteView: null,
+      completed: false,
     }
+    let stage = "initial"
 
     const wrappedClient = new Proxy(context.client, {
       get(target, prop, receiver) {
@@ -400,11 +446,14 @@ export default Plugin.define({
                         input,
                         total: out?.total,
                         counts: out?.counts,
+                        stationsCount: Array.isArray(out?.stations) ? out.stations.length : null,
                         locationDirectory: options?.location?.directory ?? null,
                       })
-                      if (observed.rpcResults.length === 1) {
+                      if (stage === "initial") {
+                        stage = "scheduling_rail"
                         setTimeout(() => {
                           try {
+                            stage = "rail_dispatched"
                             context.keymap.dispatch("escoffier.rail.open")
                             const cur = context.ui.router.current()
                             observed.routeNavigated = cur?.type === "plugin" ? cur.name : cur?.type ?? null
@@ -413,7 +462,27 @@ export default Plugin.define({
                             observed.setupError = String(err?.stack ?? err)
                             fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify(observed, null, 2))
                           }
-                        }, 150)
+                        }, 50)
+                      } else if (stage === "rail_dispatched") {
+                        stage = "scheduling_stations"
+                        setTimeout(() => {
+                          try {
+                            stage = "stations_dispatched"
+                            context.keymap.dispatch("escoffier.rail.stations")
+                            const stCur = context.ui.router.current()
+                            observed.stationsRouteView =
+                              stCur?.type === "plugin" && stCur?.name === "rail"
+                                ? stCur?.data?.view ?? null
+                                : null
+                            fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify(observed, null, 2))
+                          } catch (err) {
+                            observed.setupError = String(err?.stack ?? err)
+                            fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify(observed, null, 2))
+                          }
+                        }, 50)
+                      } else if (stage === "stations_dispatched") {
+                        stage = "done"
+                        observed.completed = true
                       }
                       fs.writeFileSync(${JSON.stringify(reportFile)}, JSON.stringify(observed, null, 2))
                       return out
@@ -551,8 +620,8 @@ while time.time() < deadline:
     if os.path.exists(report_file) and os.path.exists(server_calls_file):
         try:
             text = open(report_file).read()
-            if '"routeNavigated": "rail"' in text and '"total": 3' in text:
-                time.sleep(0.3)
+            if '"completed": true' in text and '"routeNavigated": "rail"' in text and '"stationsRouteView": "stations"' in text and '"total": 3' in text:
+                time.sleep(0.1)
                 break
         except OSError:
             pass
@@ -598,6 +667,11 @@ os.close(master)
       assert.equal(report.setupError, null, `TUI setup threw: ${report.setupError}`)
       assert.equal(report.pluginId, "escoffier.tui")
       assert.equal(report.routeNavigated, "rail", "Dispatching escoffier.rail.open must navigate to rail route")
+      assert.equal(
+        report.stationsRouteView,
+        "stations",
+        "Dispatching escoffier.rail.stations must navigate to rail route with stations view",
+      )
       assert.ok(
         report.slots.some((s) => s.includes("append:sidebar.content")),
         `Expected append:sidebar.content slot, got ${JSON.stringify(report.slots)}`,
@@ -612,6 +686,12 @@ os.close(master)
         ),
         `Expected /rail slash command, got ${JSON.stringify(report.slashCommands)}`,
       )
+      assert.ok(
+        report.slashCommands.some(
+          (c) => c.id === "escoffier.rail.stations" && c.slash === "stations" && c.arguments === false,
+        ),
+        `Expected /stations slash command, got ${JSON.stringify(report.slashCommands)}`,
+      )
       assert.equal(report.rpcErrors.length, 0, `Unexpected RPC errors: ${JSON.stringify(report.rpcErrors)}`)
       assert.ok(
         report.rpcResults.length >= 1,
@@ -620,6 +700,7 @@ os.close(master)
       assert.deepEqual(report.rpcResults[0].input, { query: "", offset: 0 })
       assert.equal(report.rpcResults[0].total, 3)
       assert.deepEqual(report.rpcResults[0].counts, { orders: 1, cooking: 1, served: 1 })
+      assert.equal(report.rpcResults[0].stationsCount, 2)
       assert.equal(
         fs.realpathSync(report.rpcResults[0].locationDirectory),
         fs.realpathSync(proj),

@@ -6,6 +6,7 @@ import {
   RAIL_MAX_STATIONS,
   RAIL_MAX_STATION_ACTIVE,
   RAIL_PAGE_SIZE,
+  RAIL_PUBLIC_ROLES,
   RAIL_STATION_STATUSES,
   RailRpc,
 } from "../rail/rpc.js"
@@ -56,6 +57,7 @@ const ASSIGNMENT_KEYS = [
 const VALID_COLUMNS = new Set(["orders", "cooking", "served"])
 const VALID_STATION_STATUSES = new Set(RAIL_STATION_STATUSES)
 const VALID_ASSIGNMENT_STATUSES = new Set(RAIL_ASSIGNMENT_STATUSES)
+const VALID_PUBLIC_ROLES = new Set(RAIL_PUBLIC_ROLES)
 
 function isNonNegativeInt(value) {
   return Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER
@@ -115,6 +117,8 @@ export function sanitizeSnapshotOutput(raw) {
     return { ok: false, reason: "invalid_output_cards" }
   }
 
+  const showAgent = settingsCheck.settings.showAgent
+
   const cards = []
   for (const card of raw.cards) {
     if (!hasExactKeys(card, CARD_KEYS)) {
@@ -126,7 +130,7 @@ export function sanitizeSnapshotOutput(raw) {
     if (!Array.isArray(card.stations) || !card.stations.every((s) => typeof s === "string")) {
       return { ok: false, reason: "invalid_output_card_stations" }
     }
-    if (card.agent !== null && typeof card.agent !== "string") {
+    if (card.agent !== null && !VALID_PUBLIC_ROLES.has(card.agent)) {
       return { ok: false, reason: "invalid_output_card_agent" }
     }
     if (!isNullableFiniteNumber(card.createdAt) || !isNullableFiniteNumber(card.updatedAt)) {
@@ -161,7 +165,7 @@ export function sanitizeSnapshotOutput(raw) {
       column: card.column,
       stage: card.stage,
       stations: [...card.stations],
-      agent: card.agent,
+      agent: showAgent ? card.agent : null,
       createdAt: card.createdAt,
       updatedAt: card.updatedAt,
       needsApproval: card.needsApproval,
@@ -185,7 +189,7 @@ export function sanitizeSnapshotOutput(raw) {
     if (!VALID_STATION_STATUSES.has(station.status)) {
       return { ok: false, reason: "invalid_output_station_status" }
     }
-    if (station.agent !== null && (typeof station.agent !== "string" || station.agent.length === 0)) {
+    if (station.agent !== null && !VALID_PUBLIC_ROLES.has(station.agent)) {
       return { ok: false, reason: "invalid_output_station_agent" }
     }
     if (
@@ -220,7 +224,7 @@ export function sanitizeSnapshotOutput(raw) {
       if (!VALID_ASSIGNMENT_STATUSES.has(item.status)) {
         return { ok: false, reason: "invalid_output_assignment_status" }
       }
-      if (item.agent !== null && (typeof item.agent !== "string" || item.agent.length === 0)) {
+      if (item.agent !== null && !VALID_PUBLIC_ROLES.has(item.agent)) {
         return { ok: false, reason: "invalid_output_assignment_agent" }
       }
       if (!isNullableFiniteNumber(item.updatedAt)) {
@@ -233,7 +237,7 @@ export function sanitizeSnapshotOutput(raw) {
         orderId: item.orderId,
         nodeId: item.nodeId,
         status: item.status,
-        agent: item.agent,
+        agent: showAgent ? item.agent : null,
         updatedAt: item.updatedAt,
         needsApproval: item.needsApproval,
         blocked: item.blocked,
@@ -243,7 +247,7 @@ export function sanitizeSnapshotOutput(raw) {
     stations.push({
       id: station.id,
       status: station.status,
-      agent: station.agent,
+      agent: showAgent ? station.agent : null,
       capacity: station.capacity,
       activeCount: station.activeCount,
       queuedCount: station.queuedCount,

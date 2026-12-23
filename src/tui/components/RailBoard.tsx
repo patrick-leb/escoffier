@@ -6,6 +6,7 @@ import {
   countApprovalsAndBlocked,
   findCardById,
   formatElapsed,
+  formatFreshness,
   formatTimestamp,
   getPaginationInfo,
   getQueryMode,
@@ -14,9 +15,11 @@ import {
   groupCardsByColumn,
   isPaginatedSnapshot,
   resolveRailTheme,
+  summarizeStations,
   truncateText,
 } from "../model.js"
 import { OrderDetail } from "./OrderDetail.tsx"
+import { StationsView } from "./StationsView.tsx"
 
 export interface RailBoardProps {
   readonly controller: any
@@ -76,6 +79,9 @@ export function RailBoard(props: RailBoardProps) {
   const layout = createMemo(() => getResponsiveLayout(termWidth()))
   const snapshot = createMemo(() => railState().snapshot)
   const settings = createMemo(() => snapshot()?.settings)
+  const activeView = createMemo(() => railState().view ?? "board")
+  const stations = createMemo(() => snapshot()?.stations ?? null)
+  const stationSummary = createMemo(() => summarizeStations(stations()))
   const grouped = createMemo(() => groupCardsByColumn(snapshot()?.cards ?? []))
   const queryMode = createMemo(() => getQueryMode(railState().query))
   const badges = createMemo(() => countApprovalsAndBlocked(snapshot()?.cards ?? []))
@@ -96,7 +102,9 @@ export function RailBoard(props: RailBoardProps) {
     ),
   )
   const detailCard = createMemo(() =>
-    findCardById(snapshot()?.cards ?? [], railState().selection?.detailCardId),
+    activeView() === "board"
+      ? findCardById(snapshot()?.cards ?? [], railState().selection?.detailCardId)
+      : null,
   )
 
   async function openSearchPrompt() {
@@ -124,17 +132,47 @@ export function RailBoard(props: RailBoardProps) {
     priority: 50,
     commands: [
       {
+        id: "escoffier.rail.view.toggle",
+        title: "Switch Rail Board / Stations view",
+        bind: "tab",
+        run: () => {
+          if (railState().selection?.detailCardId) return
+          props.controller.toggleView()
+        },
+      },
+      {
+        bind: "s",
+        run: () => {
+          if (railState().selection?.detailCardId) return
+          props.controller.toggleView()
+        },
+      },
+      {
+        id: "escoffier.rail.stations.filter",
+        title: "Cycle Stations filter (All / Active / Idle)",
+        bind: "f",
+        run: () => {
+          if (activeView() === "stations") {
+            props.controller.cycleStationFilter()
+          }
+        },
+      },
+      {
         id: "escoffier.rail.nav.left",
         title: "Previous Rail column",
         bind: "left",
         run: () => {
-          props.controller.navigate("left")
+          if (activeView() === "board") {
+            props.controller.navigate("left")
+          }
         },
       },
       {
         bind: "h",
         run: () => {
-          props.controller.navigate("left")
+          if (activeView() === "board") {
+            props.controller.navigate("left")
+          }
         },
       },
       {
@@ -142,71 +180,111 @@ export function RailBoard(props: RailBoardProps) {
         title: "Next Rail column",
         bind: "right",
         run: () => {
-          props.controller.navigate("right")
+          if (activeView() === "board") {
+            props.controller.navigate("right")
+          }
         },
       },
       {
         bind: "l",
         run: () => {
-          props.controller.navigate("right")
+          if (activeView() === "board") {
+            props.controller.navigate("right")
+          }
         },
       },
       {
         bind: "1",
         run: () => {
-          props.controller.navigate("column:orders")
+          if (activeView() === "stations") {
+            props.controller.setStationFilter("all")
+          } else {
+            props.controller.navigate("column:orders")
+          }
         },
       },
       {
         bind: "2",
         run: () => {
-          props.controller.navigate("column:cooking")
+          if (activeView() === "stations") {
+            props.controller.setStationFilter("active")
+          } else {
+            props.controller.navigate("column:cooking")
+          }
         },
       },
       {
         bind: "3",
         run: () => {
-          props.controller.navigate("column:served")
+          if (activeView() === "stations") {
+            props.controller.setStationFilter("idle")
+          } else {
+            props.controller.navigate("column:served")
+          }
         },
       },
       {
         id: "escoffier.rail.nav.down",
-        title: "Next Rail order",
+        title: "Next Rail item",
         bind: "down",
         run: () => {
-          props.controller.navigate("down")
+          if (activeView() === "stations") {
+            props.controller.navigateStation("down")
+          } else {
+            props.controller.navigate("down")
+          }
         },
       },
       {
         bind: "j",
         run: () => {
-          props.controller.navigate("down")
+          if (activeView() === "stations") {
+            props.controller.navigateStation("down")
+          } else {
+            props.controller.navigate("down")
+          }
         },
       },
       {
         id: "escoffier.rail.nav.up",
-        title: "Previous Rail order",
+        title: "Previous Rail item",
         bind: "up",
         run: () => {
-          props.controller.navigate("up")
+          if (activeView() === "stations") {
+            props.controller.navigateStation("up")
+          } else {
+            props.controller.navigate("up")
+          }
         },
       },
       {
         bind: "k",
         run: () => {
-          props.controller.navigate("up")
+          if (activeView() === "stations") {
+            props.controller.navigateStation("up")
+          } else {
+            props.controller.navigate("up")
+          }
         },
       },
       {
         bind: "g",
         run: () => {
-          props.controller.navigate("first")
+          if (activeView() === "stations") {
+            props.controller.navigateStation("first")
+          } else {
+            props.controller.navigate("first")
+          }
         },
       },
       {
         bind: "shift+g",
         run: () => {
-          props.controller.navigate("last")
+          if (activeView() === "stations") {
+            props.controller.navigateStation("last")
+          } else {
+            props.controller.navigate("last")
+          }
         },
       },
       {
@@ -214,6 +292,7 @@ export function RailBoard(props: RailBoardProps) {
         title: "Inspect Rail order",
         bind: "return",
         run: () => {
+          if (activeView() !== "board") return
           if (railState().selection?.detailCardId) {
             props.controller.navigate("closeDetail")
           } else {
@@ -224,6 +303,7 @@ export function RailBoard(props: RailBoardProps) {
       {
         bind: "space",
         run: () => {
+          if (activeView() !== "board") return
           if (railState().selection?.detailCardId) {
             props.controller.navigate("closeDetail")
           } else {
@@ -235,13 +315,21 @@ export function RailBoard(props: RailBoardProps) {
         id: "escoffier.rail.search",
         title: "Search Rail orders",
         bind: "/",
-        run: () => openSearchPrompt(),
+        run: () => {
+          if (activeView() === "stations") {
+            props.controller.setView("board")
+          }
+          return openSearchPrompt()
+        },
       },
       {
         id: "escoffier.rail.history",
         title: "Toggle Rail history",
         bind: "shift+h",
         run: () => {
+          if (activeView() === "stations") {
+            props.controller.setView("board")
+          }
           void props.controller.toggleHistory()
         },
       },
@@ -250,6 +338,10 @@ export function RailBoard(props: RailBoardProps) {
         title: "Return to live Rail",
         bind: "c",
         run: () => {
+          if (activeView() === "stations") {
+            props.controller.setStationFilter("all")
+            return
+          }
           void props.controller.clearQuery()
         },
       },
@@ -258,13 +350,17 @@ export function RailBoard(props: RailBoardProps) {
         title: "Previous Rail page",
         bind: "[",
         run: () => {
-          void props.controller.prevPage()
+          if (activeView() === "board") {
+            void props.controller.prevPage()
+          }
         },
       },
       {
         bind: "pageup",
         run: () => {
-          void props.controller.prevPage()
+          if (activeView() === "board") {
+            void props.controller.prevPage()
+          }
         },
       },
       {
@@ -272,13 +368,17 @@ export function RailBoard(props: RailBoardProps) {
         title: "Next Rail page",
         bind: "]",
         run: () => {
-          void props.controller.nextPage()
+          if (activeView() === "board") {
+            void props.controller.nextPage()
+          }
         },
       },
       {
         bind: "pagedown",
         run: () => {
-          void props.controller.nextPage()
+          if (activeView() === "board") {
+            void props.controller.nextPage()
+          }
         },
       },
       {
@@ -465,36 +565,66 @@ export function RailBoard(props: RailBoardProps) {
         border={["bottom"]}
         borderColor={colors().border}
       >
-        <box flexDirection="row" gap={2}>
+        <box flexDirection="row" gap={1}>
           <text fg={colors().accent}>Escoffier Rail</text>
-          <text fg={colors().textMuted}>{`[${modeBadge()}]`}</text>
-          <Show
-            when={
-              Boolean(settings()?.highlightApprovals ?? true) && badges().approvals > 0
-            }
+          <box
+            paddingLeft={1}
+            paddingRight={1}
+            backgroundColor={activeView() === "board" ? colors().bgSelection : colors().bgRaised}
+            onMouseUp={() => props.controller.setView("board")}
           >
-            <text fg={colors().warning} bg={colors().warningBg}>
-              {` ▲ ${badges().approvals} approval${badges().approvals === 1 ? "" : "s"}${isPaginated() ? " (page)" : ""} `}
+            <text fg={activeView() === "board" ? colors().textSelection : colors().textMuted}>
+              Board
             </text>
+          </box>
+          <box
+            paddingLeft={1}
+            paddingRight={1}
+            backgroundColor={activeView() === "stations" ? colors().bgSelection : colors().bgRaised}
+            onMouseUp={() => props.controller.setView("stations")}
+          >
+            <text fg={activeView() === "stations" ? colors().textSelection : colors().textMuted}>
+              {stations() !== null ? `Stations (${stationSummary().total})` : "Stations"}
+            </text>
+          </box>
+          <Show when={activeView() === "board"}>
+            <text fg={colors().textMuted}>{`[${modeBadge()}]`}</text>
+            <Show
+              when={
+                Boolean(settings()?.highlightApprovals ?? true) && badges().approvals > 0
+              }
+            >
+              <text fg={colors().warning} bg={colors().warningBg}>
+                {` ▲ ${badges().approvals} approval${badges().approvals === 1 ? "" : "s"}${isPaginated() ? " (page)" : ""} `}
+              </text>
+            </Show>
+            <Show when={badges().blocked > 0}>
+              <text fg={colors().error}>
+                {`! ${badges().blocked} blocked${isPaginated() ? " (page)" : ""}`}
+              </text>
+            </Show>
+            <Show when={isPaginated() && badges().approvals === 0 && badges().blocked === 0}>
+              <text fg={colors().textFaint}>
+                {`(page-local badges · ${snapshot().cards.length}/${snapshot().total})`}
+              </text>
+            </Show>
           </Show>
-          <Show when={badges().blocked > 0}>
-            <text fg={colors().error}>
-              {`! ${badges().blocked} blocked${isPaginated() ? " (page)" : ""}`}
-            </text>
-          </Show>
-          <Show when={isPaginated() && badges().approvals === 0 && badges().blocked === 0}>
-            <text fg={colors().textFaint}>
-              {`(page-local badges · ${snapshot().cards.length}/${snapshot().total})`}
-            </text>
+          <Show when={activeView() === "stations"}>
+            <text fg={colors().textMuted}>[LIVE FLOOR]</text>
           </Show>
         </box>
 
         <box flexDirection="row" gap={2}>
-          <Show when={snapshot() !== null}>
+          <Show when={snapshot() !== null && activeView() === "board"}>
             <text fg={colors().textMuted}>
               {paging().start > 0
                 ? `${paging().start}–${paging().end} of ${snapshot().total} (p${paging().page}/${paging().totalPages})`
                 : `0 of ${snapshot().total}`}
+            </text>
+          </Show>
+          <Show when={snapshot() !== null}>
+            <text fg={stale().stale ? colors().warning : colors().textFaint}>
+              {formatFreshness(snapshot().asOf, nowMs())}
             </text>
           </Show>
           <text fg={stale().stale ? colors().warning : colors().textFaint}>
@@ -563,66 +693,89 @@ export function RailBoard(props: RailBoardProps) {
           }
         >
           <Show
-            when={snapshot().cards.length > 0}
+            when={activeView() === "board"}
             fallback={
-              <box
-                flexDirection="column"
-                flexGrow={1}
-                justifyContent="center"
-                alignItems="center"
-                gap={1}
-                border={true}
-                borderColor={colors().border}
-              >
-                <text fg={colors().textBase}>
-                  {queryMode() === "search"
-                    ? `No orders match "${railState().query}".`
-                    : queryMode() === "history"
-                      ? "No historical orders recorded yet."
-                      : "No active orders on the rail."}
-                </text>
-                <text fg={colors().textMuted}>
-                  {queryMode() === "live"
-                    ? "Press Shift+H for history, / to search, or r to refresh."
-                    : "Press c to return to live view, or / to search again."}
-                </text>
-              </box>
+              <StationsView
+                stations={stations()}
+                settings={settings()}
+                asOf={snapshot()?.asOf ?? nowMs()}
+                filter={railState().stationFilter ?? "all"}
+                selectedIndex={railState().stationIndex ?? 0}
+                width={termWidth()}
+                onSelectFilter={(nextFilter) => props.controller.setStationFilter(nextFilter)}
+                onSelectIndex={(idx) => {
+                  const cur = railState().stationIndex ?? 0
+                  if (idx === cur) return
+                  const action = idx > cur ? "down" : "up"
+                  for (let step = 0; step < Math.abs(idx - cur); step += 1) {
+                    props.controller.navigateStation(action)
+                  }
+                }}
+              />
             }
           >
-            {/* Narrow tab bar */}
-            <Show when={layout().columnCount === 1}>
-              <box flexDirection="row" gap={1}>
-                <For each={RAIL_COLUMNS}>
-                  {(col) => {
-                    const active = () => railState().selection?.column === col
-                    const count = () => snapshot()?.counts?.[col] ?? grouped()[col].length
-                    return (
-                      <box
-                        paddingLeft={1}
-                        paddingRight={1}
-                        backgroundColor={active() ? colors().bgSelection : colors().bgRaised}
-                        onMouseUp={() => props.controller.navigate(`column:${col}`)}
-                      >
-                        <text fg={active() ? colors().textSelection : colors().textMuted}>
-                          {`${COLUMN_LABELS[col]} (${count()})`}
-                        </text>
-                      </box>
-                    )
-                  }}
-                </For>
-              </box>
-            </Show>
-
-            {/* Kanban Columns */}
             <Show
-              when={layout().columnCount === 3}
-              fallback={renderColumn(railState().selection?.column ?? "orders", layout().columnWidth)}
+              when={snapshot().cards.length > 0}
+              fallback={
+                <box
+                  flexDirection="column"
+                  flexGrow={1}
+                  justifyContent="center"
+                  alignItems="center"
+                  gap={1}
+                  border={true}
+                  borderColor={colors().border}
+                >
+                  <text fg={colors().textBase}>
+                    {queryMode() === "search"
+                      ? `No orders match "${railState().query}".`
+                      : queryMode() === "history"
+                        ? "No historical orders recorded yet."
+                        : "No active orders on the rail."}
+                  </text>
+                  <text fg={colors().textMuted}>
+                    {queryMode() === "live"
+                      ? "Press s/Tab for Stations, Shift+H for history, / to search, or r to refresh."
+                      : "Press c to return to live view, s/Tab for Stations, or / to search again."}
+                  </text>
+                </box>
+              }
             >
-              <box flexDirection="row" flexGrow={1} gap={1}>
-                <For each={RAIL_COLUMNS}>
-                  {(col) => renderColumn(col, layout().columnWidth)}
-                </For>
-              </box>
+              {/* Narrow tab bar */}
+              <Show when={layout().columnCount === 1}>
+                <box flexDirection="row" gap={1}>
+                  <For each={RAIL_COLUMNS}>
+                    {(col) => {
+                      const active = () => railState().selection?.column === col
+                      const count = () => snapshot()?.counts?.[col] ?? grouped()[col].length
+                      return (
+                        <box
+                          paddingLeft={1}
+                          paddingRight={1}
+                          backgroundColor={active() ? colors().bgSelection : colors().bgRaised}
+                          onMouseUp={() => props.controller.navigate(`column:${col}`)}
+                        >
+                          <text fg={active() ? colors().textSelection : colors().textMuted}>
+                            {`${COLUMN_LABELS[col]} (${count()})`}
+                          </text>
+                        </box>
+                      )
+                    }}
+                  </For>
+                </box>
+              </Show>
+
+              {/* Kanban Columns */}
+              <Show
+                when={layout().columnCount === 3}
+                fallback={renderColumn(railState().selection?.column ?? "orders", layout().columnWidth)}
+              >
+                <box flexDirection="row" flexGrow={1} gap={1}>
+                  <For each={RAIL_COLUMNS}>
+                    {(col) => renderColumn(col, layout().columnWidth)}
+                  </For>
+                </box>
+              </Show>
             </Show>
           </Show>
         </Show>
@@ -637,9 +790,13 @@ export function RailBoard(props: RailBoardProps) {
         borderColor={colors().border}
       >
         <text fg={colors().textFaint}>
-          {layout().mode === "narrow"
-            ? "←/→ col  ↑/↓ card  Enter detail  / search  H hist  Esc back"
-            : "h/l or ←/→ col  •  j/k or ↑/↓ card  •  Enter detail  •  / search  •  Shift+H history  •  c live  •  [/] page  •  r refresh  •  Esc back"}
+          {activeView() === "stations"
+            ? layout().mode === "narrow"
+              ? "↑/↓ station  f filter  s board  r refresh  Esc back"
+              : "j/k or ↑/↓ station  •  f or 1/2/3 filter (All/Active/Idle)  •  s/Tab board  •  r refresh  •  Esc back"
+            : layout().mode === "narrow"
+              ? "←/→ col  ↑/↓ card  Enter detail  s stations  / search  Esc back"
+              : "h/l or ←/→ col  •  j/k or ↑/↓ card  •  Enter detail  •  s/Tab stations  •  / search  •  Shift+H history  •  c live  •  [/] page  •  r refresh  •  Esc back"}
         </text>
         <text fg={colors().textFaint}>Read-only</text>
       </box>

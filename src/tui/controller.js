@@ -1,12 +1,16 @@
 import {
   RAIL_MAX_QUERY_LENGTH,
   RAIL_PAGE_SIZE,
+  RAIL_STATION_FILTERS,
+  RAIL_VIEWS,
   clampSelection,
+  clampStationIndex,
   createInitialSelection,
   formatRpcError,
   getPaginationInfo,
   groupCardsByColumn,
   moveSelection,
+  moveStationIndex,
   normalizeSnapshot,
   selectCardById,
 } from "./model.js"
@@ -39,6 +43,9 @@ export function createRailController({
     lastSuccessAt: null,
     query: "",
     offset: 0,
+    view: "board",
+    stationFilter: "all",
+    stationIndex: 0,
     selection: createInitialSelection(),
     disposed: false,
   }
@@ -141,6 +148,11 @@ export function createRailController({
       const snapshot = normalizeSnapshot(raw)
       const grouped = groupCardsByColumn(snapshot.cards)
       const nextSelection = clampSelection(grouped, state.selection)
+      const nextStationIndex = clampStationIndex(
+        snapshot.stations ?? [],
+        state.stationFilter,
+        state.stationIndex,
+      )
       updateState({
         loading: false,
         refreshing: false,
@@ -148,6 +160,7 @@ export function createRailController({
         snapshot,
         lastSuccessAt: now(),
         selection: nextSelection,
+        stationIndex: nextStationIndex,
       })
       scheduleAutoRefresh()
       return snapshot
@@ -266,6 +279,62 @@ export function createRailController({
         updateState({ selection: nextSelection })
       }
       return nextSelection
+    },
+
+    setView(nextView) {
+      if (state.disposed) return state.view
+      const target = RAIL_VIEWS.includes(nextView) ? nextView : "board"
+      if (target === state.view) return state.view
+      const nextSelection =
+        target === "stations" && state.selection.detailCardId
+          ? { ...state.selection, detailCardId: null }
+          : state.selection
+      const nextStationIndex = clampStationIndex(
+        state.snapshot?.stations ?? [],
+        state.stationFilter,
+        state.stationIndex,
+      )
+      updateState({
+        view: target,
+        selection: nextSelection,
+        stationIndex: nextStationIndex,
+      })
+      return target
+    },
+
+    toggleView() {
+      return this.setView(state.view === "stations" ? "board" : "stations")
+    },
+
+    setStationFilter(nextFilter) {
+      if (state.disposed) return state.stationFilter
+      const target = RAIL_STATION_FILTERS.includes(nextFilter) ? nextFilter : "all"
+      if (target === state.stationFilter) return state.stationFilter
+      updateState({
+        stationFilter: target,
+        stationIndex: 0,
+      })
+      return target
+    },
+
+    cycleStationFilter() {
+      const idx = RAIL_STATION_FILTERS.indexOf(state.stationFilter)
+      const next = RAIL_STATION_FILTERS[(idx + 1) % RAIL_STATION_FILTERS.length]
+      return this.setStationFilter(next)
+    },
+
+    navigateStation(action) {
+      if (state.disposed) return state.stationIndex
+      const nextIndex = moveStationIndex(
+        state.snapshot?.stations ?? [],
+        state.stationFilter,
+        state.stationIndex,
+        action,
+      )
+      if (nextIndex !== state.stationIndex) {
+        updateState({ stationIndex: nextIndex })
+      }
+      return nextIndex
     },
 
     dispose() {

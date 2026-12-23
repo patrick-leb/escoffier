@@ -6,6 +6,7 @@ import {
   getStaleState,
   isPaginatedSnapshot,
   resolveRailTheme,
+  summarizeStations,
   truncateText,
 } from "../model.js"
 
@@ -14,6 +15,7 @@ export interface SidebarSectionProps {
   readonly collapsed: () => boolean
   readonly onToggleCollapse: () => void
   readonly onOpenRail: () => void
+  readonly onOpenStations?: () => void
 }
 
 export function SidebarSection(props: SidebarSectionProps) {
@@ -39,6 +41,16 @@ export function SidebarSection(props: SidebarSectionProps) {
   const snapshot = createMemo(() => railState().snapshot)
   const counts = createMemo(() => snapshot()?.counts ?? { orders: 0, cooking: 0, served: 0 })
   const settings = createMemo(() => snapshot()?.settings)
+  const stations = createMemo(() => snapshot()?.stations ?? null)
+  const stationSummary = createMemo(() => summarizeStations(stations()))
+  const stationLine = createMemo(() => {
+    const s = stationSummary()
+    if (s.total === 0) return "Pass stations: none registered"
+    if (s.active === 0) return `Pass stations: ${s.total} Pass idle`
+    const activePart = s.cooking > 0 ? `${s.cooking} cooking` : `${s.active} reserved`
+    const blockedPart = s.blocked > 0 ? ` · ${s.blocked} blocked` : ""
+    return `Pass stations: ${activePart} · ${s.idle} Pass idle${blockedPart}`
+  })
   const badges = createMemo(() => countApprovalsAndBlocked(snapshot()?.cards ?? []))
   const isPaginated = createMemo(() => isPaginatedSnapshot(snapshot(), railState().offset))
   const stale = createMemo(() =>
@@ -132,6 +144,20 @@ export function SidebarSection(props: SidebarSectionProps) {
               <text fg={colors().success}>{String(counts().served)}</text>
             </box>
 
+            <Show when={stations() !== null}>
+              <text
+                fg={
+                  stationSummary().blocked > 0
+                    ? colors().error
+                    : stationSummary().cooking > 0
+                      ? colors().info
+                      : colors().textFaint
+                }
+              >
+                {truncateText(stationLine(), 34)}
+              </text>
+            </Show>
+
             <Show when={showApprovalAccent()}>
               <box
                 marginTop={1}
@@ -171,9 +197,16 @@ export function SidebarSection(props: SidebarSectionProps) {
                   ? "Syncing…"
                   : `ok ${formatElapsed(stale().lastSuccessAt, nowMs())} ago`}
               </text>
-              <text fg={colors().accent} onMouseUp={() => props.onOpenRail()}>
-                Open board
-              </text>
+              <box flexDirection="row" gap={1}>
+                <Show when={stations() !== null && Boolean(props.onOpenStations)}>
+                  <text fg={colors().accent} onMouseUp={() => props.onOpenStations?.()}>
+                    Stations
+                  </text>
+                </Show>
+                <text fg={colors().accent} onMouseUp={() => props.onOpenRail()}>
+                  Board
+                </text>
+              </box>
             </box>
           </Show>
         </box>
