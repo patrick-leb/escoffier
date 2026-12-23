@@ -1,0 +1,492 @@
+import {
+  RAIL_PAGE_SIZE,
+  RAIL_RPC_ID,
+  RAIL_RPC_METHOD,
+  DEFAULT_RAIL_SETTINGS,
+  buildSnapshotInput,
+  clampPollIntervalSeconds,
+  isSnapshotStale,
+  locationKey,
+  normalizeSnapshot,
+} from "./contract.ts"
+import type { RailColumn, RailSnapshot } from "./contract.ts"
+
+export type RailViewMode = "live" | "history" | "search"
+export type RailPanelTab = "board" | "stations"
+export type StationFilter = "all" | "active" | "idle"
+export type CompactColumnFilter = "all" | RailColumn
+
+export interface LocationTarget {
+  server: string | null
+  directory: string | null
+}
+
+export interface LocationState {
+  key: string
+  server: string | null
+  directory: string | null
+  query: string
+  offset: number
+  fetchedQuery: string | null
+  fetchedOffset: number | null
+  attempt: number
+  loading: boolean
+  snapshot: RailSnapshot | null
+  error: string | null
+  lastErrorAt: number | null
+  expandedCards: Set<string>
+  compactColumn: CompactColumnFilter
+  activeTab: RailPanelTab
+  stationFilter: StationFilter
+  hasFetched: boolean
+}
+
+export interface RpcResponseLike {
+  ok: boolean
+  status: number
+  json?: unknown
+  text?: string
+  error?: string
+}
+
+export interface RailStoreDeps {
+  rpc: (
+    rpcId: string,
+    method: string,
+    input: { query: string; offset: number },
+    options: { server?: string; directory?: string },
+  ) => Promise<RpcResponseLike>
+  isLive: () => boolean
+  scheduleDelay: (seconds: number, cb: () => void) => unknown
+  cancelTask: (handle: unknown) => void
+  onChanged: () => void
+  now?: () => number
+  maxLocations?: number
+}
+
+const MAX_LOCATIONS_DEFAULT = 16
+const SEARCH_DEBOUNCE_SECONDS = 0.25
+
+function createLocationState(server: string | null, directory: string | null): LocationState {
+  return {
+    key: locationKey(server, directory),
+    server,
+    directory,
+    query: "",
+    offset: 0,
+    fetchedQuery: null,
+    fetchedOffset: null,
+    attempt: 0,
+    loading: false,
+    snapshot: null,
+    error: null,
+    lastErrorAt: null,
+    expandedCards: new Set<string>(),
+    compactColumn: "all",
+    activeTab: "board",
+    stationFilter: "all",
+    hasFetched: false,
+  }
+}
+
+export function hasPendingQuery(state: LocationState | null): boolean {
+  if (!state) return false
+  return state.fetchedQuery !== state.query || state.fetchedOffset !== state.offset
+}
+
+export function deriveMode(query: string): RailViewMode {
+  const trimmed = query.trim()
+  if (trimmed === "") return "live"
+  if (trimmed === "*") return "history"
+  return "search"
+}
+
+export function createRailStore(deps: RailStoreDeps) {
+  const now = deps.now ?? (() => Date.now())
+  const maxLocations = deps.maxLocations ?? MAX_LOCATIONS_DEFAULT
+
+  const locations = new Map<string, LocationState>()
+  let activeKey: string | null = null
+  let pollHandle: unknown = null
+  let debounceHandle: unknown = null
+  let focused = true
+  let disposed = false
+
+  function cancelPoll() {
+    if (pollHandle !== null) {
+      deps.cancelTask(pollHandle)
+      pollHandle = null
+    }
+  }
+
+  function cancelDebounce() {
+    if (debounceHandle !== null) {
+      deps.cancelTask(debounceHandle)
+      debounceHandle = null
+    }
+  }
+
+  function touchLocation(state: LocationState) {
+    locations.delete(state.key)
+    locations.set(state.key, state)
+    while (locations.size > maxLocations) {
+      const oldestKey = locations.keys().next().value
+      if (oldestKey === undefined || oldestKey === activeKey) break
+      locations.delete(oldestKey)
+    }
+  }
+
+  function getOrCreate(server: string | null, directory: string | null): LocationState {
+    const key = locationKey(server, directory)
+    const existing = locations.get(key)
+    if (existing) {
+      touchLocation(existing)
+      return existing
+    }
+    const created = createLocationState(server, directory)
+    touchLocation(created)
+    return created
+  }
+
+  function getActiveState(): LocationState | null {
+    if (!activeKey) return null
+    return locations.get(activeKey) ?? null
+  }
+
+  function scheduleNextPoll(state: LocationState) {
+    if (disposed || !focused || activeKey !== state.key || !state.directory) return
+    cancelPoll()
+
+    const seconds = clampPollIntervalSeconds(
+      state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds,
+    )
+    if (seconds === null) return
+
+    const targetKey = state.key
+    pollHandle = deps.scheduleDelay(seconds, () => {
+      pollHandle = null
+      if (disposed || !focused || activeKey !== targetKey) return
+      const current = locations.get(targetKey)
+      if (!current || !current.directory) return
+      void fetchLocation(current)
+    })
+  }
+
+  async function fetchLocation(state: LocationState): Promise<void> {
+    if (disposed || !state.directory) return
+
+    const targetKey = state.key
+    const attempt = state.attempt + 1
+    state.attempt = attempt
+
+    if (!deps.isLive()) {
+      state.loading = false
+      state.error = "Server offline"
+      state.lastErrorAt = now()
+      state.hasFetched = true
+      deps.onChanged()
+      scheduleNextPoll(state)
+      return
+    }
+
+    state.loading = true
+    deps.onChanged()
+
+    const input = buildSnapshotInput(state.query, state.offset)
+    const reqQuery = input.query
+    const reqOffset = input.offset
+    const options: { server?: string; directory?: string } = {
+      directory: state.directory,
+    }
+    if (state.server) {
+      options.server = state.server
+    }
+
+    let res: RpcResponseLike
+    try {
+      res = await deps.rpc(RAIL_RPC_ID, RAIL_RPC_METHOD, input, options)
+    } catch (err) {
+      if (
+        disposed ||
+        state.attempt !== attempt ||
+        locations.get(targetKey) !== state ||
+        state.query !== reqQuery ||
+        state.offset !== reqOffset
+      ) {
+        return
+      }
+      state.loading = false
+      state.error = err instanceof Error ? err.message : "Failed to load rail snapshot"
+      state.lastErrorAt = now()
+      state.hasFetched = true
+      deps.onChanged()
+      scheduleNextPoll(state)
+      return
+    }
+
+    if (
+      disposed ||
+      state.attempt !== attempt ||
+      locations.get(targetKey) !== state ||
+      state.query !== reqQuery ||
+      state.offset !== reqOffset
+    ) {
+      return
+    }
+
+    state.loading = false
+    state.hasFetched = true
+
+    if (!res.ok) {
+      state.error = res.error || `Request failed (${res.status || "network"})`
+      state.lastErrorAt = now()
+      deps.onChanged()
+      scheduleNextPoll(state)
+      return
+    }
+
+    const normalized = normalizeSnapshot(res.json)
+    if (!normalized.ok) {
+      state.error = normalized.error
+      state.lastErrorAt = now()
+      deps.onChanged()
+      scheduleNextPoll(state)
+      return
+    }
+
+    const snap = normalized.snapshot
+    // If current offset is past total, clamp cleanly to last valid page.
+    if (state.offset > 0 && snap.cards.length === 0 && snap.total > 0) {
+      const lastPageOffset = Math.max(0, Math.floor((snap.total - 1) / RAIL_PAGE_SIZE) * RAIL_PAGE_SIZE)
+      if (lastPageOffset !== state.offset) {
+        state.offset = lastPageOffset
+        void fetchLocation(state)
+        return
+      }
+    }
+
+    state.snapshot = snap
+    state.fetchedQuery = reqQuery
+    state.fetchedOffset = reqOffset
+    state.error = null
+    state.lastErrorAt = null
+    deps.onChanged()
+    scheduleNextPoll(state)
+  }
+
+  function selectLocation(target: LocationTarget): LocationState | null {
+    if (disposed) return null
+    const server = target.server && target.server.length > 0 ? target.server : null
+    const directory = target.directory && target.directory.length > 0 ? target.directory : null
+
+    if (!directory) {
+      if (activeKey !== null) {
+        activeKey = null
+        cancelPoll()
+        cancelDebounce()
+        deps.onChanged()
+      }
+      return null
+    }
+
+    const nextKey = locationKey(server, directory)
+    const changedLocation = activeKey !== nextKey
+    const state = getOrCreate(server, directory)
+    activeKey = nextKey
+
+    if (changedLocation) {
+      cancelPoll()
+      cancelDebounce()
+      deps.onChanged()
+    }
+
+    if (!state.hasFetched && !state.loading) {
+      void fetchLocation(state)
+    } else if (changedLocation) {
+      const autoRefresh =
+        state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds
+      if (
+        hasPendingQuery(state) ||
+        (state.snapshot && isSnapshotStale(state.snapshot.asOf, autoRefresh, now()))
+      ) {
+        void fetchLocation(state)
+      } else {
+        scheduleNextPoll(state)
+      }
+    }
+
+    return state
+  }
+
+  function refreshActive(): Promise<void> {
+    if (disposed) return Promise.resolve()
+    const state = getActiveState()
+    if (!state || !state.directory) return Promise.resolve()
+    cancelDebounce()
+    return fetchLocation(state)
+  }
+
+  function setQuery(query: string, opts?: { immediate?: boolean }) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || !state.directory) return
+
+    const nextQuery = typeof query === "string" ? query : ""
+    if (state.query === nextQuery && !opts?.immediate) return
+
+    state.query = nextQuery
+    state.offset = 0
+    state.attempt += 1
+    state.loading = false
+    state.error = null
+    cancelDebounce()
+    deps.onChanged()
+
+    if (opts?.immediate) {
+      void fetchLocation(state)
+      return
+    }
+
+    const targetKey = state.key
+    debounceHandle = deps.scheduleDelay(SEARCH_DEBOUNCE_SECONDS, () => {
+      debounceHandle = null
+      if (disposed || activeKey !== targetKey) return
+      const current = locations.get(targetKey)
+      if (!current || !current.directory) return
+      void fetchLocation(current)
+    })
+  }
+
+  function setMode(mode: "live" | "history") {
+    const query = mode === "history" ? "*" : ""
+    setQuery(query, { immediate: true })
+  }
+
+  function goToOffset(nextOffset: number) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || !state.directory) return
+    const safeOffset = Math.max(0, Math.floor(nextOffset))
+    if (safeOffset === state.offset) return
+    state.offset = safeOffset
+    cancelDebounce()
+    deps.onChanged()
+    void fetchLocation(state)
+  }
+
+  function nextPage() {
+    const state = getActiveState()
+    if (!state || !state.snapshot) return
+    const next = state.offset + RAIL_PAGE_SIZE
+    if (next >= state.snapshot.total) return
+    goToOffset(next)
+  }
+
+  function prevPage() {
+    const state = getActiveState()
+    if (!state) return
+    if (state.offset <= 0) return
+    goToOffset(Math.max(0, state.offset - RAIL_PAGE_SIZE))
+  }
+
+  function toggleCard(cardId: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    if (state.expandedCards.has(cardId)) {
+      state.expandedCards.delete(cardId)
+    } else {
+      state.expandedCards.add(cardId)
+    }
+    deps.onChanged()
+  }
+
+  function setCompactColumn(col: CompactColumnFilter) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || state.compactColumn === col) return
+    state.compactColumn = col
+    deps.onChanged()
+  }
+
+  function setActiveTab(tab: RailPanelTab) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || state.activeTab === tab) return
+    state.activeTab = tab
+    deps.onChanged()
+  }
+
+  function setStationFilter(filter: StationFilter) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || state.stationFilter === filter) return
+    state.stationFilter = filter
+    deps.onChanged()
+  }
+
+  function setFocused(isFocused: boolean) {
+    if (disposed) return
+    focused = isFocused
+    if (!focused) {
+      cancelPoll()
+      return
+    }
+    const state = getActiveState()
+    if (!state || !state.directory) return
+    const autoRefresh =
+      state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds
+    if (
+      !state.hasFetched ||
+      hasPendingQuery(state) ||
+      state.error !== null ||
+      (state.snapshot && isSnapshotStale(state.snapshot.asOf, autoRefresh, now()))
+    ) {
+      void fetchLocation(state)
+    } else {
+      scheduleNextPoll(state)
+    }
+  }
+
+  function getStateFor(server: string | null, directory: string | null): LocationState | null {
+    if (!directory) return null
+    return locations.get(locationKey(server, directory)) ?? null
+  }
+
+  function isStale(state: LocationState | null): boolean {
+    if (!state || !state.snapshot) return false
+    if (!deps.isLive() || state.error !== null) return true
+    if (state.activeTab === "board" && hasPendingQuery(state)) return true
+    return isSnapshotStale(state.snapshot.asOf, state.snapshot.settings.autoRefreshSeconds, now())
+  }
+
+  function dispose() {
+    if (disposed) return
+    disposed = true
+    cancelPoll()
+    cancelDebounce()
+    locations.clear()
+    activeKey = null
+  }
+
+  return {
+    selectLocation,
+    getActiveState,
+    getStateFor,
+    refreshActive,
+    setQuery,
+    setMode,
+    goToOffset,
+    nextPage,
+    prevPage,
+    toggleCard,
+    setCompactColumn,
+    setActiveTab,
+    setStationFilter,
+    setFocused,
+    isStale,
+    dispose,
+  }
+}
+
+export type RailStore = ReturnType<typeof createRailStore>

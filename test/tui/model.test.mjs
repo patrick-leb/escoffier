@@ -1,0 +1,328 @@
+import assert from "node:assert/strict"
+import test from "node:test"
+import {
+  DEFAULT_RAIL_SETTINGS,
+  RAIL_PAGE_SIZE,
+  clampSelection,
+  countApprovalsAndBlocked,
+  createInitialSelection,
+  formatElapsed,
+  formatRpcError,
+  formatTimestamp,
+  getPaginationInfo,
+  getQueryMode,
+  getResponsiveLayout,
+  getSelectedCard,
+  getStaleState,
+  getStaleThresholdMs,
+  groupCardsByColumn,
+  isPaginatedSnapshot,
+  locationScopeKey,
+  moveSelection,
+  normalizeSnapshot,
+  parseRailCommandInput,
+  resolveLocationRef,
+  resolveRailTheme,
+  selectCardById,
+  truncateText,
+} from "../../src/tui/model.js"
+
+test("location scoping: resolves explicit location or default and produces distinct keys per location", () => {
+  const locA = { directory: "/repo/alpha", project: { canonical: "/repo/alpha" } }
+  const locB = { directory: "/repo/beta", project: { canonical: "/repo/beta" } }
+
+  assert.equal(resolveLocationRef({ location: locA }), locA)
+  assert.equal(
+    resolveLocationRef({ location: undefined, data: { location: { default: () => locB } } }),
+    locB,
+  )
+  assert.notEqual(locationScopeKey(locA), locationScopeKey(locB))
+  assert.equal(locationScopeKey(undefined), "default")
+})
+
+test("normalizeSnapshot: validates payload, applies defaults, and preserves full card/node schema", () => {
+  assert.throws(() => normalizeSnapshot(null), /Invalid rail snapshot/)
+  assert.throws(() => normalizeSnapshot({}), /missing cards array/)
+
+  const snap = normalizeSnapshot({
+    asOf: 1_700_000_000_000,
+    settings: {
+      servedRetentionHours: 48,
+      autoRefreshSeconds: 15,
+      showAgent: false,
+      showElapsedTime: true,
+      highlightApprovals: true,
+    },
+    counts: { orders: 1, cooking: 2, served: 3 },
+    total: 6,
+    cards: [
+      {
+        id: "ORDER-1",
+        column: "cooking",
+        stage: "implementing",
+        stations: ["api", "web"],
+        agent: "chef-api",
+        createdAt: 1_699_999_000_000,
+        updatedAt: 1_699_999_900_000,
+        needsApproval: true,
+        blocked: false,
+        nodes: [{ id: "n1", station: "api", state: "running" }],
+      },
+      { id: "", column: "orders" }, // invalid id dropped
+    ],
+  })
+
+  assert.equal(snap.asOf, 1_700_000_000_000)
+  assert.deepEqual(snap.settings, {
+    servedRetentionHours: 48,
+    autoRefreshSeconds: 15,
+    showAgent: false,
+    showElapsedTime: true,
+    highlightApprovals: true,
+  })
+  assert.deepEqual(snap.counts, { orders: 1, cooking: 2, served: 3 })
+  assert.equal(snap.total, 6)
+  assert.equal(snap.cards.length, 1)
+  assert.deepEqual(snap.cards[0], {
+    id: "ORDER-1",
+    column: "cooking",
+    stage: "implementing",
+    stations: ["api", "web"],
+    agent: "chef-api",
+    createdAt: 1_699_999_000_000,
+    updatedAt: 1_699_999_900_000,
+    needsApproval: true,
+    blocked: false,
+    nodes: [{ id: "n1", station: "api", state: "running" }],
+  })
+
+  const defaults = normalizeSnapshot({ cards: [] })
+  assert.deepEqual(defaults.settings, DEFAULT_RAIL_SETTINGS)
+  assert.deepEqual(defaults.counts, { orders: 0, cooking: 0, served: 0 })
+})
+
+test("parseRailCommandInput and getQueryMode handle live, history, and text search", () => {
+  assert.deepEqual(parseRailCommandInput(undefined), { query: "", offset: 0 })
+  assert.deepEqual(parseRailCommandInput("   "), { query: "", offset: 0 })
+  assert.deepEqual(parseRailCommandInput("*"), { query: "*", offset: 0 })
+  assert.deepEqual(parseRailCommandInput("history"), { query: "*", offset: 0 })
+  assert.deepEqual(parseRailCommandInput("HISTORY"), { query: "*", offset: 0 })
+  assert.deepEqual(parseRailCommandInput("  ORDER-42 "), { query: "ORDER-42", offset: 0 })
+
+  assert.equal(getQueryMode(""), "live")
+  assert.equal(getQueryMode("*"), "history")
+  assert.equal(getQueryMode("ORDER-42"), "search")
+})
+
+test("getPaginationInfo computes 60/page boundaries accurately", () => {
+  assert.equal(RAIL_PAGE_SIZE, 60)
+
+  assert.deepEqual(getPaginationInfo(0, 0, 0), {
+    page: 1,
+    totalPages: 1,
+    start: 0,
+    end: 0,
+    hasPrev: false,
+    hasNext: false,
+    prevOffset: 0,
+    nextOffset: 0,
+  })
+
+  assert.deepEqual(getPaginationInfo(0, 60, 60), {
+    page: 1,
+    totalPages: 1,
+    start: 1,
+    end: 60,
+    hasPrev: false,
+    hasNext: false,
+    prevOffset: 0,
+    nextOffset: 0,
+  })
+
+  assert.deepEqual(getPaginationInfo(0, 125, 60), {
+    page: 1,
+    totalPages: 3,
+    start: 1,
+    end: 60,
+    hasPrev: false,
+    hasNext: true,
+    prevOffset: 0,
+    nextOffset: 60,
+  })
+
+  assert.deepEqual(getPaginationInfo(60, 125, 60), {
+    page: 2,
+    totalPages: 3,
+    start: 61,
+    end: 120,
+    hasPrev: true,
+    hasNext: true,
+    prevOffset: 0,
+    nextOffset: 120,
+  })
+
+  assert.deepEqual(getPaginationInfo(120, 125, 5), {
+    page: 3,
+    totalPages: 3,
+    start: 121,
+    end: 125,
+    hasPrev: true,
+    hasNext: false,
+    prevOffset: 60,
+    nextOffset: 120,
+  })
+})
+
+test("responsive layout adapts across wide, medium, and narrow widths", () => {
+  const wide = getResponsiveLayout(120)
+  assert.equal(wide.mode, "wide")
+  assert.equal(wide.columnCount, 3)
+  assert.equal(wide.showCompactMeta, false)
+
+  const medium = getResponsiveLayout(84)
+  assert.equal(medium.mode, "medium")
+  assert.equal(medium.columnCount, 3)
+  assert.equal(medium.showCompactMeta, true)
+
+  const narrow = getResponsiveLayout(54)
+  assert.equal(narrow.mode, "narrow")
+  assert.equal(narrow.columnCount, 1)
+})
+
+test("keyboard navigation moves across columns, cards, and order detail safely", () => {
+  const cards = [
+    { id: "o1", column: "orders", needsApproval: true, blocked: false },
+    { id: "o2", column: "orders", needsApproval: false, blocked: true },
+    { id: "c1", column: "cooking", needsApproval: false, blocked: false },
+  ]
+  const grouped = groupCardsByColumn(cards)
+  assert.deepEqual(countApprovalsAndBlocked(cards), { approvals: 1, blocked: 1 })
+
+  let sel = createInitialSelection()
+  assert.equal(getSelectedCard(grouped, sel)?.id, "o1")
+
+  sel = moveSelection(grouped, sel, "down")
+  assert.equal(getSelectedCard(grouped, sel)?.id, "o2")
+
+  sel = moveSelection(grouped, sel, "down")
+  assert.equal(getSelectedCard(grouped, sel)?.id, "o2") // clamped
+
+  sel = moveSelection(grouped, sel, "right")
+  assert.equal(sel.column, "cooking")
+  assert.equal(sel.index, 0) // clamped to cooking length
+
+  sel = moveSelection(grouped, sel, "right")
+  assert.equal(sel.column, "served")
+  assert.equal(getSelectedCard(grouped, sel), null)
+
+  sel = moveSelection(grouped, sel, "column:orders")
+  sel = moveSelection(grouped, sel, "last")
+  assert.equal(getSelectedCard(grouped, sel)?.id, "o2")
+
+  sel = moveSelection(grouped, sel, "openDetail")
+  assert.equal(sel.detailCardId, "o2")
+
+  // Navigation ignored while detail is open
+  const locked = moveSelection(grouped, sel, "right")
+  assert.equal(locked.column, "orders")
+  assert.equal(locked.detailCardId, "o2")
+
+  // Clamping clears detail if card disappears on refresh
+  const afterRefresh = clampSelection(groupCardsByColumn([cards[0]]), sel)
+  assert.equal(afterRefresh.detailCardId, null)
+  assert.equal(afterRefresh.index, 0)
+
+  sel = moveSelection(grouped, sel, "closeDetail")
+  assert.equal(sel.detailCardId, null)
+
+  // Selecting clicked card by ID updates column/index and opens exact clicked card
+  const clicked = selectCardById(grouped, sel, "c1", { openDetail: true })
+  assert.deepEqual(clicked, { column: "cooking", index: 0, detailCardId: "c1" })
+
+  const clickedSecond = selectCardById(grouped, clicked, "o2", { openDetail: true })
+  assert.deepEqual(clickedSecond, { column: "orders", index: 1, detailCardId: "o2" })
+
+  const missingClick = selectCardById(grouped, sel, "does-not-exist", { openDetail: true })
+  assert.equal(missingClick.detailCardId, null)
+})
+
+test("pagination detection and stale state detect paginated page-local views, failed refreshes, and delayed refreshes", () => {
+  const fullSnap = normalizeSnapshot({
+    asOf: 100_000,
+    settings: { autoRefreshSeconds: 10 },
+    counts: { orders: 1, cooking: 0, served: 0 },
+    total: 1,
+    cards: [{ id: "o1", column: "orders", stage: "queued" }],
+  })
+  assert.equal(isPaginatedSnapshot(fullSnap, 0), false)
+  assert.equal(isPaginatedSnapshot(fullSnap, 60), true)
+
+  const pagedSnap = normalizeSnapshot({
+    asOf: 100_000,
+    settings: { autoRefreshSeconds: 10 },
+    counts: { orders: 75, cooking: 0, served: 0 },
+    total: 75,
+    cards: [{ id: "o1", column: "orders", stage: "queued" }],
+  })
+  assert.equal(isPaginatedSnapshot(pagedSnap, 0), true)
+
+  // Stale threshold for autoRefreshSeconds = 10 is max(20, 25) * 1000 = 25000ms
+  assert.equal(getStaleThresholdMs({ autoRefreshSeconds: 10 }), 25_000)
+  assert.equal(getStaleThresholdMs({ autoRefreshSeconds: 0 }), null)
+
+  // Fresh
+  assert.deepEqual(
+    getStaleState({ snapshot: fullSnap, lastSuccessAt: 100_000, error: null, nowMs: 110_000 }),
+    { stale: false, reason: null, lastSuccessAt: 100_000 },
+  )
+  // Delayed refresh
+  assert.deepEqual(
+    getStaleState({ snapshot: fullSnap, lastSuccessAt: 100_000, error: null, nowMs: 130_000 }),
+    { stale: true, reason: "delayed", lastSuccessAt: 100_000 },
+  )
+  // Failed refresh
+  assert.deepEqual(
+    getStaleState({ snapshot: fullSnap, lastSuccessAt: 100_000, error: "unavailable", nowMs: 101_000 }),
+    { stale: true, reason: "error", lastSuccessAt: 100_000 },
+  )
+  // Manual refresh (autoRefreshSeconds === 0) is never delayed-stale
+  const manualSnap = normalizeSnapshot({
+    asOf: 100_000,
+    settings: { autoRefreshSeconds: 0 },
+    counts: { orders: 0, cooking: 0, served: 0 },
+    total: 0,
+    cards: [],
+  })
+  assert.deepEqual(
+    getStaleState({ snapshot: manualSnap, lastSuccessAt: 100_000, error: null, nowMs: 999_999 }),
+    { stale: false, reason: null, lastSuccessAt: 100_000 },
+  )
+})
+
+test("formatting and theme helpers handle edge cases and redact verbose errors", () => {
+  const now = 1_700_000_000_000
+  assert.equal(formatElapsed(null, now), "—")
+  assert.equal(formatElapsed(now - 20_000, now), "<1m")
+  assert.equal(formatElapsed(now - 5 * 60_000, now), "5m")
+  assert.equal(formatElapsed(now - (2 * 3600 + 15 * 60) * 1000, now), "2h 15m")
+  assert.equal(formatElapsed(now - (26 * 3600) * 1000, now), "1d 2h")
+  assert.equal(formatTimestamp(null), "—")
+  assert.match(formatTimestamp(now), /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}Z$/)
+  assert.equal(truncateText("abcdefgh", 5), "abcd…")
+
+  assert.match(formatRpcError({ type: "policy_denied" }), /policy/i)
+  assert.match(formatRpcError({ type: "unavailable" }), /unavailable/i)
+  assert.match(formatRpcError({ type: "rpc.unavailable" }), /unavailable/i)
+  assert.match(formatRpcError({ type: "invalid_input" }), /invalid/i)
+  assert.match(formatRpcError({ type: "rpc.invalid_output" }), /incompatible/i)
+  assert.equal(formatRpcError(new Error("boom\nstack trace line")), "boom")
+  assert.equal(parseRailCommandInput("x".repeat(400)).query.length, 256)
+
+  const theme = resolveRailTheme({
+    text: { base: "#fff", muted: "#aaa", feedback: { warning: { base: "#fa0" } } },
+    border: { base: "#333" },
+  })
+  assert.equal(theme.textBase, "#fff")
+  assert.equal(theme.warning, "#fa0")
+  assert.equal(theme.border, "#333")
+})

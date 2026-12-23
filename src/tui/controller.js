@@ -1,0 +1,279 @@
+import {
+  RAIL_MAX_QUERY_LENGTH,
+  RAIL_PAGE_SIZE,
+  clampSelection,
+  createInitialSelection,
+  formatRpcError,
+  getPaginationInfo,
+  groupCardsByColumn,
+  moveSelection,
+  normalizeSnapshot,
+  selectCardById,
+} from "./model.js"
+
+function isAbortError(error) {
+  if (!error) return false
+  if (error.name === "AbortError") return true
+  if (typeof error.code === "string" && error.code === "ABORT_ERR") return true
+  return false
+}
+
+export function createRailController({
+  rpcClient,
+  location,
+  pageSize = RAIL_PAGE_SIZE,
+  now = () => Date.now(),
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+} = {}) {
+  const listeners = new Set()
+  let timer = null
+  let activeAbort = null
+  let requestSeq = 0
+
+  let state = {
+    loading: false,
+    refreshing: false,
+    error: null,
+    snapshot: null,
+    lastSuccessAt: null,
+    query: "",
+    offset: 0,
+    selection: createInitialSelection(),
+    disposed: false,
+  }
+
+  function emit() {
+    for (const listener of listeners) {
+      try {
+        listener(state)
+      } catch {
+        // Isolate subscriber errors so controller stays healthy
+      }
+    }
+  }
+
+  function updateState(patch) {
+    state = { ...state, ...patch }
+    emit()
+  }
+
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeoutFn(timer)
+      timer = null
+    }
+  }
+
+  function abortInFlight() {
+    if (activeAbort) {
+      try {
+        activeAbort.abort()
+      } catch {
+        // Ignore abort errors
+      }
+      activeAbort = null
+    }
+  }
+
+  function scheduleAutoRefresh() {
+    clearTimer()
+    if (state.disposed) return
+    const seconds = state.snapshot?.settings?.autoRefreshSeconds
+    if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds <= 0) {
+      return
+    }
+    const delayMs = Math.max(1000, Math.round(seconds * 1000))
+    timer = setTimeoutFn(() => {
+      timer = null
+      if (state.disposed) return
+      if (activeAbort) {
+        // Skip overlapping auto-refresh; the active fetch will reschedule when it settles
+        return
+      }
+      void fetchSnapshot({ background: true })
+    }, delayMs)
+    if (timer && typeof timer.unref === "function") {
+      timer.unref()
+    }
+  }
+
+  async function fetchSnapshot({ background = false } = {}) {
+    if (state.disposed) return null
+    if (!rpcClient || typeof rpcClient.snapshot !== "function") {
+      updateState({
+        loading: false,
+        refreshing: false,
+        error: "Escoffier Rail RPC client is unavailable",
+      })
+      return null
+    }
+
+    clearTimer()
+    abortInFlight()
+
+    const seq = ++requestSeq
+    const controller = new AbortController()
+    activeAbort = controller
+
+    const hasSnapshot = state.snapshot !== null
+    updateState({
+      loading: !hasSnapshot || !background,
+      refreshing: hasSnapshot,
+      error: background ? state.error : null,
+    })
+
+    const requestInput = {
+      query: state.query,
+      offset: state.offset,
+    }
+    const callOptions = {
+      signal: controller.signal,
+      ...(location !== undefined ? { location } : {}),
+    }
+
+    try {
+      const raw = await rpcClient.snapshot(requestInput, callOptions)
+      if (state.disposed || seq !== requestSeq || controller.signal.aborted) {
+        return null
+      }
+      activeAbort = null
+      const snapshot = normalizeSnapshot(raw)
+      const grouped = groupCardsByColumn(snapshot.cards)
+      const nextSelection = clampSelection(grouped, state.selection)
+      updateState({
+        loading: false,
+        refreshing: false,
+        error: null,
+        snapshot,
+        lastSuccessAt: now(),
+        selection: nextSelection,
+      })
+      scheduleAutoRefresh()
+      return snapshot
+    } catch (error) {
+      if (state.disposed || seq !== requestSeq || controller.signal.aborted || isAbortError(error)) {
+        return null
+      }
+      activeAbort = null
+      updateState({
+        loading: false,
+        refreshing: false,
+        error: formatRpcError(error),
+      })
+      scheduleAutoRefresh()
+      return null
+    }
+  }
+
+  return {
+    getState() {
+      return state
+    },
+
+    subscribe(listener) {
+      if (typeof listener !== "function") return () => {}
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
+
+    refresh() {
+      return fetchSnapshot({ background: state.snapshot !== null })
+    },
+
+    setQuery(nextQuery) {
+      if (state.disposed) return Promise.resolve(null)
+      const normalized =
+        typeof nextQuery === "string" ? nextQuery.trim().slice(0, RAIL_MAX_QUERY_LENGTH) : ""
+      const selection = { ...state.selection, index: 0, detailCardId: null }
+      updateState({ query: normalized, offset: 0, selection })
+      return fetchSnapshot({ background: false })
+    },
+
+    toggleHistory() {
+      const nextQuery = state.query === "*" ? "" : "*"
+      return this.setQuery(nextQuery)
+    },
+
+    clearQuery() {
+      if (state.query === "" && state.offset === 0) {
+        return this.refresh()
+      }
+      return this.setQuery("")
+    },
+
+    setOffset(nextOffset) {
+      if (state.disposed) return Promise.resolve(null)
+      const safe =
+        typeof nextOffset === "number" && Number.isFinite(nextOffset)
+          ? Math.max(0, Math.trunc(nextOffset))
+          : 0
+      if (safe === state.offset) return Promise.resolve(state.snapshot)
+      const selection = { ...state.selection, index: 0, detailCardId: null }
+      updateState({ offset: safe, selection })
+      return fetchSnapshot({ background: false })
+    },
+
+    nextPage() {
+      if (state.disposed || !state.snapshot) return Promise.resolve(null)
+      const paging = getPaginationInfo(
+        state.offset,
+        state.snapshot.total,
+        state.snapshot.cards.length,
+        pageSize,
+      )
+      if (!paging.hasNext) return Promise.resolve(state.snapshot)
+      return this.setOffset(paging.nextOffset)
+    },
+
+    prevPage() {
+      if (state.disposed) return Promise.resolve(null)
+      const paging = getPaginationInfo(
+        state.offset,
+        state.snapshot?.total ?? 0,
+        state.snapshot?.cards?.length ?? 0,
+        pageSize,
+      )
+      if (!paging.hasPrev) return Promise.resolve(state.snapshot)
+      return this.setOffset(paging.prevOffset)
+    },
+
+    navigate(action) {
+      if (state.disposed) return state.selection
+      const grouped = groupCardsByColumn(state.snapshot?.cards ?? [])
+      const nextSelection = moveSelection(grouped, state.selection, action)
+      if (
+        nextSelection.column !== state.selection.column ||
+        nextSelection.index !== state.selection.index ||
+        nextSelection.detailCardId !== state.selection.detailCardId
+      ) {
+        updateState({ selection: nextSelection })
+      }
+      return nextSelection
+    },
+
+    selectCard(cardId, options = {}) {
+      if (state.disposed) return state.selection
+      const grouped = groupCardsByColumn(state.snapshot?.cards ?? [])
+      const nextSelection = selectCardById(grouped, state.selection, cardId, options)
+      if (
+        nextSelection.column !== state.selection.column ||
+        nextSelection.index !== state.selection.index ||
+        nextSelection.detailCardId !== state.selection.detailCardId
+      ) {
+        updateState({ selection: nextSelection })
+      }
+      return nextSelection
+    },
+
+    dispose() {
+      if (state.disposed) return
+      clearTimer()
+      abortInFlight()
+      state = { ...state, disposed: true, loading: false, refreshing: false }
+      listeners.clear()
+    },
+  }
+}

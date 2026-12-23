@@ -1,0 +1,456 @@
+export const RAIL_PAGE_SIZE = 60
+export const RAIL_MAX_QUERY_LENGTH = 256
+
+export const RAIL_COLUMNS = Object.freeze(["orders", "cooking", "served"])
+
+export const COLUMN_LABELS = Object.freeze({
+  orders: "Orders",
+  cooking: "Cooking",
+  served: "Served",
+})
+
+export const DEFAULT_RAIL_SETTINGS = Object.freeze({
+  servedRetentionHours: 24,
+  autoRefreshSeconds: 10,
+  showAgent: true,
+  showElapsedTime: true,
+  highlightApprovals: true,
+})
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+}
+
+function asNonNegativeInt(value, fallback = 0) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return fallback
+  return Math.max(0, Math.trunc(value))
+}
+
+function asFiniteNumberOrNull(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null
+}
+
+function asString(value, fallback = "") {
+  return typeof value === "string" ? value : fallback
+}
+
+export function resolveLocationRef(context) {
+  if (context?.location !== undefined && context?.location !== null) {
+    return context.location
+  }
+  try {
+    return context?.data?.location?.default?.()
+  } catch {
+    return undefined
+  }
+}
+
+export function locationScopeKey(location) {
+  if (!location) return "default"
+  if (typeof location === "string") return location || "default"
+  if (typeof location.directory === "string" && location.directory.length > 0) {
+    return location.directory
+  }
+  if (typeof location.project?.canonical === "string" && location.project.canonical.length > 0) {
+    return location.project.canonical
+  }
+  if (typeof location.project?.directory === "string" && location.project.directory.length > 0) {
+    return location.project.directory
+  }
+  if (typeof location.project?.id === "string" && location.project.id.length > 0) {
+    return location.project.id
+  }
+  return "default"
+}
+
+export function normalizeSettings(raw) {
+  const src = isPlainObject(raw) ? raw : {}
+  const autoRefreshSeconds =
+    typeof src.autoRefreshSeconds === "number" && Number.isFinite(src.autoRefreshSeconds)
+      ? Math.max(0, src.autoRefreshSeconds)
+      : DEFAULT_RAIL_SETTINGS.autoRefreshSeconds
+  const servedRetentionHours =
+    typeof src.servedRetentionHours === "number" && Number.isFinite(src.servedRetentionHours)
+      ? Math.max(0, src.servedRetentionHours)
+      : DEFAULT_RAIL_SETTINGS.servedRetentionHours
+  return {
+    servedRetentionHours,
+    autoRefreshSeconds,
+    showAgent: typeof src.showAgent === "boolean" ? src.showAgent : DEFAULT_RAIL_SETTINGS.showAgent,
+    showElapsedTime:
+      typeof src.showElapsedTime === "boolean"
+        ? src.showElapsedTime
+        : DEFAULT_RAIL_SETTINGS.showElapsedTime,
+    highlightApprovals:
+      typeof src.highlightApprovals === "boolean"
+        ? src.highlightApprovals
+        : DEFAULT_RAIL_SETTINGS.highlightApprovals,
+  }
+}
+
+export function normalizeNode(raw) {
+  if (!isPlainObject(raw)) return null
+  return {
+    id: asString(raw.id, "unknown"),
+    station: asString(raw.station, "unknown"),
+    state: asString(raw.state, "unknown"),
+  }
+}
+
+export function normalizeCard(raw) {
+  if (!isPlainObject(raw)) return null
+  const id = asString(raw.id).trim()
+  if (!id) return null
+  const column = RAIL_COLUMNS.includes(raw.column) ? raw.column : "orders"
+  const stations = Array.isArray(raw.stations)
+    ? raw.stations.filter((s) => typeof s === "string" && s.length > 0)
+    : []
+  const nodes = Array.isArray(raw.nodes)
+    ? raw.nodes.map(normalizeNode).filter((n) => n !== null)
+    : []
+  return {
+    id,
+    column,
+    stage: asString(raw.stage, "queued"),
+    stations,
+    agent: typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null,
+    createdAt: asFiniteNumberOrNull(raw.createdAt),
+    updatedAt: asFiniteNumberOrNull(raw.updatedAt),
+    needsApproval: Boolean(raw.needsApproval),
+    blocked: Boolean(raw.blocked),
+    nodes,
+  }
+}
+
+export function normalizeSnapshot(raw) {
+  if (!isPlainObject(raw)) {
+    throw new Error("Invalid rail snapshot payload")
+  }
+  if (!Array.isArray(raw.cards)) {
+    throw new Error("Invalid rail snapshot: missing cards array")
+  }
+  const cards = raw.cards.map(normalizeCard).filter((c) => c !== null)
+  const rawCounts = isPlainObject(raw.counts) ? raw.counts : {}
+  const fallbackCounts = { orders: 0, cooking: 0, served: 0 }
+  for (const card of cards) {
+    fallbackCounts[card.column] += 1
+  }
+  return {
+    asOf: asFiniteNumberOrNull(raw.asOf) ?? Date.now(),
+    settings: normalizeSettings(raw.settings),
+    counts: {
+      orders: asNonNegativeInt(rawCounts.orders, fallbackCounts.orders),
+      cooking: asNonNegativeInt(rawCounts.cooking, fallbackCounts.cooking),
+      served: asNonNegativeInt(rawCounts.served, fallbackCounts.served),
+    },
+    total: asNonNegativeInt(raw.total, cards.length),
+    cards,
+  }
+}
+
+export function parseRailCommandInput(input) {
+  const trimmed = typeof input === "string" ? input.trim().slice(0, RAIL_MAX_QUERY_LENGTH) : ""
+  if (!trimmed) {
+    return { query: "", offset: 0 }
+  }
+  if (trimmed === "*" || trimmed.toLowerCase() === "history") {
+    return { query: "*", offset: 0 }
+  }
+  return { query: trimmed, offset: 0 }
+}
+
+export function getQueryMode(query) {
+  if (!query) return "live"
+  if (query === "*") return "history"
+  return "search"
+}
+
+export function getPaginationInfo(offset, total, cardCount, pageSize = RAIL_PAGE_SIZE) {
+  const safePageSize = Math.max(1, asNonNegativeInt(pageSize, RAIL_PAGE_SIZE))
+  const safeTotal = asNonNegativeInt(total, 0)
+  const safeOffset = asNonNegativeInt(offset, 0)
+  const safeCardCount = asNonNegativeInt(cardCount, 0)
+  const page = Math.floor(safeOffset / safePageSize) + 1
+  const totalPages = Math.max(1, Math.ceil(safeTotal / safePageSize))
+  const start = safeTotal === 0 || safeCardCount === 0 ? 0 : safeOffset + 1
+  const end =
+    safeTotal === 0 || safeCardCount === 0
+      ? 0
+      : Math.min(safeTotal, safeOffset + safeCardCount)
+  const hasPrev = safeOffset > 0
+  const hasNext = safeOffset + safePageSize < safeTotal
+  return {
+    page,
+    totalPages,
+    start,
+    end,
+    hasPrev,
+    hasNext,
+    prevOffset: Math.max(0, safeOffset - safePageSize),
+    nextOffset: hasNext ? safeOffset + safePageSize : safeOffset,
+  }
+}
+
+export function groupCardsByColumn(cards) {
+  const grouped = { orders: [], cooking: [], served: [] }
+  if (!Array.isArray(cards)) return grouped
+  for (const card of cards) {
+    if (card && grouped[card.column]) {
+      grouped[card.column].push(card)
+    }
+  }
+  return grouped
+}
+
+export function countApprovalsAndBlocked(cards) {
+  let approvals = 0
+  let blocked = 0
+  if (!Array.isArray(cards)) return { approvals, blocked }
+  for (const card of cards) {
+    if (card?.needsApproval) approvals += 1
+    if (card?.blocked) blocked += 1
+  }
+  return { approvals, blocked }
+}
+
+export function isPaginatedSnapshot(snapshot, offset = 0) {
+  if (!snapshot || !Array.isArray(snapshot.cards)) return false
+  const safeOffset = asNonNegativeInt(offset, 0)
+  return safeOffset > 0 || snapshot.total > snapshot.cards.length
+}
+
+export function getStaleThresholdMs(settings) {
+  const sec = settings?.autoRefreshSeconds
+  if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) {
+    return null
+  }
+  return Math.max(sec * 2, sec + 15) * 1000
+}
+
+export function getStaleState({ snapshot, lastSuccessAt = null, error = null, nowMs = Date.now() } = {}) {
+  if (!snapshot) {
+    return { stale: false, reason: null, lastSuccessAt: asFiniteNumberOrNull(lastSuccessAt) }
+  }
+  const refTime = asFiniteNumberOrNull(lastSuccessAt) ?? asFiniteNumberOrNull(snapshot.asOf)
+  if (error) {
+    return { stale: true, reason: "error", lastSuccessAt: refTime }
+  }
+  const thresholdMs = getStaleThresholdMs(snapshot.settings)
+  if (thresholdMs !== null && refTime !== null && nowMs - refTime > thresholdMs) {
+    return { stale: true, reason: "delayed", lastSuccessAt: refTime }
+  }
+  return { stale: false, reason: null, lastSuccessAt: refTime }
+}
+
+export function getResponsiveLayout(width) {
+  const safeWidth = typeof width === "number" && Number.isFinite(width) && width > 0 ? Math.floor(width) : 80
+  if (safeWidth >= 100) {
+    return {
+      mode: "wide",
+      columnCount: 3,
+      columnWidth: Math.max(28, Math.floor((safeWidth - 8) / 3)),
+      showCompactMeta: false,
+    }
+  }
+  if (safeWidth >= 68) {
+    return {
+      mode: "medium",
+      columnCount: 3,
+      columnWidth: Math.max(20, Math.floor((safeWidth - 6) / 3)),
+      showCompactMeta: true,
+    }
+  }
+  return {
+    mode: "narrow",
+    columnCount: 1,
+    columnWidth: Math.max(20, safeWidth - 4),
+    showCompactMeta: safeWidth < 46,
+  }
+}
+
+export function createInitialSelection() {
+  return {
+    column: "orders",
+    index: 0,
+    detailCardId: null,
+  }
+}
+
+export function findCardById(cards, cardId) {
+  if (!cardId || !Array.isArray(cards)) return null
+  return cards.find((c) => c?.id === cardId) ?? null
+}
+
+export function getSelectedCard(columnsMap, selection) {
+  const col = RAIL_COLUMNS.includes(selection?.column) ? selection.column : "orders"
+  const list = columnsMap?.[col] ?? []
+  if (list.length === 0) return null
+  const idx = Math.max(0, Math.min(list.length - 1, asNonNegativeInt(selection?.index, 0)))
+  return list[idx] ?? null
+}
+
+export function clampSelection(columnsMap, selection) {
+  const col = RAIL_COLUMNS.includes(selection?.column) ? selection.column : "orders"
+  const list = columnsMap?.[col] ?? []
+  const maxIndex = Math.max(0, list.length - 1)
+  const index = list.length === 0 ? 0 : Math.max(0, Math.min(maxIndex, asNonNegativeInt(selection?.index, 0)))
+  let detailCardId = selection?.detailCardId ?? null
+  if (detailCardId) {
+    const allCards = [
+      ...(columnsMap?.orders ?? []),
+      ...(columnsMap?.cooking ?? []),
+      ...(columnsMap?.served ?? []),
+    ]
+    if (!allCards.some((c) => c.id === detailCardId)) {
+      detailCardId = null
+    }
+  }
+  return { column: col, index, detailCardId }
+}
+
+export function selectCardById(columnsMap, selection, cardId, { openDetail = false } = {}) {
+  if (!cardId || typeof cardId !== "string") {
+    return clampSelection(columnsMap, selection)
+  }
+  for (const col of RAIL_COLUMNS) {
+    const list = columnsMap?.[col] ?? []
+    const idx = list.findIndex((c) => c?.id === cardId)
+    if (idx >= 0) {
+      return {
+        column: col,
+        index: idx,
+        detailCardId: openDetail ? cardId : null,
+      }
+    }
+  }
+  return clampSelection(columnsMap, selection)
+}
+
+export function moveSelection(columnsMap, selection, action) {
+  const current = clampSelection(columnsMap, selection)
+  const colIdx = RAIL_COLUMNS.indexOf(current.column)
+
+  if (action === "closeDetail") {
+    return { ...current, detailCardId: null }
+  }
+  if (action === "openDetail") {
+    const card = getSelectedCard(columnsMap, current)
+    if (!card) return current
+    return { ...current, detailCardId: card.id }
+  }
+
+  // While detail view is open, ignore board navigation actions
+  if (current.detailCardId) {
+    return current
+  }
+
+  if (action === "left") {
+    const nextCol = RAIL_COLUMNS[(colIdx + RAIL_COLUMNS.length - 1) % RAIL_COLUMNS.length]
+    return clampSelection(columnsMap, { ...current, column: nextCol })
+  }
+  if (action === "right") {
+    const nextCol = RAIL_COLUMNS[(colIdx + 1) % RAIL_COLUMNS.length]
+    return clampSelection(columnsMap, { ...current, column: nextCol })
+  }
+  if (action === "column:orders" || action === "column:cooking" || action === "column:served") {
+    const targetCol = action.slice("column:".length)
+    return clampSelection(columnsMap, { ...current, column: targetCol })
+  }
+
+  const list = columnsMap?.[current.column] ?? []
+  if (list.length === 0) {
+    return { ...current, index: 0 }
+  }
+
+  if (action === "down") {
+    return { ...current, index: Math.min(list.length - 1, current.index + 1) }
+  }
+  if (action === "up") {
+    return { ...current, index: Math.max(0, current.index - 1) }
+  }
+  if (action === "first") {
+    return { ...current, index: 0 }
+  }
+  if (action === "last") {
+    return { ...current, index: list.length - 1 }
+  }
+  return current
+}
+
+export function formatElapsed(timestampMs, nowMs = Date.now()) {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "—"
+  const diffSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000))
+  if (diffSec < 60) return "<1m"
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `${diffMin}m`
+  const hours = Math.floor(diffMin / 60)
+  const mins = diffMin % 60
+  if (hours < 24) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`
+  }
+  const days = Math.floor(hours / 24)
+  const remHours = hours % 24
+  return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`
+}
+
+export function formatTimestamp(timestampMs) {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) return "—"
+  try {
+    return new Date(timestampMs).toISOString().replace("T", " ").slice(0, 19) + "Z"
+  } catch {
+    return "—"
+  }
+}
+
+export function truncateText(text, maxLen) {
+  const str = String(text ?? "")
+  const limit = Math.max(1, asNonNegativeInt(maxLen, 20))
+  if (str.length <= limit) return str
+  if (limit === 1) return "…"
+  return str.slice(0, limit - 1) + "…"
+}
+
+export function formatRpcError(error) {
+  if (!error) return "Unable to load Rail snapshot"
+  if (typeof error === "string") return truncateText(error.split("\n")[0], 120)
+  const type = typeof error.type === "string" ? error.type : ""
+  if (type === "policy_denied") {
+    return "Escoffier Rail is disabled by policy for this location"
+  }
+  if (type === "unavailable" || type === "rpc.unavailable" || type === "rpc.method_not_found") {
+    return "Escoffier Rail service is unavailable for this location"
+  }
+  if (type === "invalid_input" || type === "rpc.invalid_input") {
+    return "Invalid Rail query or page offset"
+  }
+  if (type === "rpc.invalid_output") {
+    return "Escoffier Rail returned an incompatible response"
+  }
+  const msg = typeof error.message === "string" ? error.message.trim() : ""
+  if (msg) {
+    return truncateText(msg.split("\n")[0], 120)
+  }
+  return "Unable to load Rail snapshot"
+}
+
+export function resolveRailTheme(theme) {
+  const t = theme ?? {}
+  return {
+    textBase: t.text?.base,
+    textMuted: t.text?.muted ?? t.text?.base,
+    textFaint: t.text?.faint ?? t.text?.muted ?? t.text?.base,
+    textSelection: t.text?.selection ?? t.text?.action?.primary?.focused ?? t.text?.base,
+    accent: t.text?.action?.primary?.base ?? t.hue?.accent?.[400] ?? t.text?.base,
+    warning: t.text?.feedback?.warning?.base ?? t.hue?.orange?.[400] ?? t.text?.base,
+    warningBg: t.background?.feedback?.warning?.base ?? t.background?.raised?.high,
+    error: t.text?.feedback?.error?.base ?? t.hue?.red?.[400] ?? t.text?.base,
+    errorBg: t.background?.feedback?.error?.base ?? t.background?.raised?.high,
+    success: t.text?.feedback?.success?.base ?? t.hue?.green?.[400] ?? t.text?.base,
+    info: t.text?.feedback?.info?.base ?? t.hue?.blue?.[400] ?? t.text?.base,
+    bgBase: t.background?.base,
+    bgRaised: t.background?.raised?.base ?? t.background?.base,
+    bgRaisedHigh: t.background?.raised?.high ?? t.background?.raised?.base ?? t.background?.base,
+    bgSelection: t.background?.selection ?? t.background?.raised?.high,
+    border: t.border?.base ?? t.text?.faint,
+  }
+}

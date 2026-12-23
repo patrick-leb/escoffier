@@ -1,0 +1,698 @@
+const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const MS_PER_HOUR = 60 * 60 * 1000
+const COLUMN_RANK = { orders: 0, cooking: 1, served: 2 }
+const STATION_STATUS_RANK = { blocked: 0, cooking: 1, held: 2, queued: 3, idle: 4 }
+const ASSIGNMENT_STATUS_RANK = {
+  failed: 0,
+  uncertain: 1,
+  running: 2,
+  leased: 3,
+  reserved: 4,
+  held: 5,
+}
+
+export const MAX_RAIL_PAGE_SIZE = 60
+export const MAX_RAIL_STATIONS = 256
+export const MAX_RAIL_STATION_ACTIVE = 256
+
+export const DEFAULT_RAIL_SETTINGS = Object.freeze({
+  servedRetentionHours: 24,
+  autoRefreshSeconds: 10,
+  showAgent: true,
+  showElapsedTime: true,
+  highlightApprovals: true,
+})
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
+function isSafeSlug(value) {
+  return typeof value === "string" && SLUG_RE.test(value)
+}
+
+function isReliableTimestamp(value) {
+  return Number.isSafeInteger(value) && value >= 0
+}
+
+function compareLex(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0
+}
+
+function cardTimestamp(card) {
+  if (card.updatedAt !== null) return card.updatedAt
+  if (card.createdAt !== null) return card.createdAt
+  return -1
+}
+
+export function validateRailSettings(input) {
+  if (input === undefined || input === null) {
+    return { ...DEFAULT_RAIL_SETTINGS }
+  }
+  if (!isPlainObject(input)) {
+    throw new TypeError("Invalid rail settings")
+  }
+
+  const servedRetentionHours =
+    input.servedRetentionHours === undefined
+      ? DEFAULT_RAIL_SETTINGS.servedRetentionHours
+      : input.servedRetentionHours
+  if (!Number.isInteger(servedRetentionHours) || servedRetentionHours < 1 || servedRetentionHours > 8760) {
+    throw new RangeError("servedRetentionHours must be an integer between 1 and 8760")
+  }
+
+  const autoRefreshSeconds =
+    input.autoRefreshSeconds === undefined
+      ? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds
+      : input.autoRefreshSeconds
+  if (!Number.isInteger(autoRefreshSeconds) || autoRefreshSeconds < 5 || autoRefreshSeconds > 300) {
+    throw new RangeError("autoRefreshSeconds must be an integer between 5 and 300")
+  }
+
+  const showAgent = input.showAgent === undefined ? DEFAULT_RAIL_SETTINGS.showAgent : input.showAgent
+  if (typeof showAgent !== "boolean") {
+    throw new TypeError("showAgent must be a boolean")
+  }
+
+  const showElapsedTime =
+    input.showElapsedTime === undefined ? DEFAULT_RAIL_SETTINGS.showElapsedTime : input.showElapsedTime
+  if (typeof showElapsedTime !== "boolean") {
+    throw new TypeError("showElapsedTime must be a boolean")
+  }
+
+  const highlightApprovals =
+    input.highlightApprovals === undefined ? DEFAULT_RAIL_SETTINGS.highlightApprovals : input.highlightApprovals
+  if (typeof highlightApprovals !== "boolean") {
+    throw new TypeError("highlightApprovals must be a boolean")
+  }
+
+  return {
+    servedRetentionHours,
+    autoRefreshSeconds,
+    showAgent,
+    showElapsedTime,
+    highlightApprovals,
+  }
+}
+
+function indexStationTasks(tasks) {
+  const byKey = new Map()
+  for (const task of tasks) {
+    if (!isPlainObject(task) || task.kind !== "station") continue
+    const orderId = task.payload?.orderId
+    const nodeId = task.payload?.nodeId
+    if (!isSafeSlug(orderId) || !isSafeSlug(nodeId)) continue
+    if (task.id !== `dispatch:${orderId}:${nodeId}`) continue
+    byKey.set(`${orderId}:${nodeId}`, task)
+  }
+  return byKey
+}
+
+function indexStationAgents(records) {
+  const byStation = new Map()
+  for (const record of records) {
+    if (!isPlainObject(record) || record.space !== "binding") continue
+    if (!isSafeSlug(record.key) || !isPlainObject(record.data)) continue
+    if (record.data.status !== "ready") continue
+    if (!isSafeSlug(record.data.agent)) continue
+    byStation.set(record.key, record.data.agent)
+  }
+  return byStation
+}
+
+function validateProposalOrder(order) {
+  if (!isPlainObject(order) || !isSafeSlug(order.id)) return null
+  if (!Array.isArray(order.nodes) || order.nodes.length === 0) return null
+  const seenNodeIds = new Set()
+  const safeNodes = []
+  for (const node of order.nodes) {
+    if (!isPlainObject(node) || !isSafeSlug(node.id) || !isSafeSlug(node.station)) return null
+    if (seenNodeIds.has(node.id)) return null
+    seenNodeIds.add(node.id)
+    safeNodes.push({ id: node.id, station: node.station, state: "waiting" })
+  }
+  return { id: order.id, nodes: safeNodes }
+}
+
+function collectPendingDecisions(records, now) {
+  const pendingOrderProposals = new Map()
+  const pendingApprovalOrderIds = new Set()
+
+  for (const record of records) {
+    if (!isPlainObject(record) || record.space !== "decision" || !isPlainObject(record.data)) continue
+    if (record.data.status !== "pending") continue
+    const proposal = record.data.proposal
+    if (!isPlainObject(proposal)) continue
+
+    // Require a reliable future expiration timestamp on pending proposals.
+    if (!isReliableTimestamp(proposal.expiresAt) || now >= proposal.expiresAt) continue
+
+    const payload = proposal.payload
+    if (!isPlainObject(payload)) continue
+
+    if (proposal.action === "dispatch_order" && payload.order !== undefined) {
+      const safeOrder = validateProposalOrder(payload.order)
+      if (!safeOrder) continue
+      pendingApprovalOrderIds.add(safeOrder.id)
+
+      const createdAt = isReliableTimestamp(proposal.createdAt) ? proposal.createdAt : null
+      const candidate = {
+        key: typeof record.key === "string" ? record.key : safeOrder.id,
+        order: safeOrder,
+        agent: isSafeSlug(proposal.actor) ? proposal.actor : null,
+        createdAt,
+      }
+      const existing = pendingOrderProposals.get(safeOrder.id)
+      if (!existing) {
+        pendingOrderProposals.set(safeOrder.id, candidate)
+      } else {
+        const existingTs = existing.createdAt ?? -1
+        const candidateTs = candidate.createdAt ?? -1
+        if (candidateTs > existingTs || (candidateTs === existingTs && compareLex(candidate.key, existing.key) < 0)) {
+          pendingOrderProposals.set(safeOrder.id, candidate)
+        }
+      }
+      continue
+    }
+
+    if (isSafeSlug(payload.orderId)) {
+      pendingApprovalOrderIds.add(payload.orderId)
+    }
+  }
+
+  return { pendingOrderProposals, pendingApprovalOrderIds }
+}
+
+function resolveOrderAgent(projectedNodes, stationAgents) {
+  const activeStations = new Set()
+  const allStations = new Set()
+  for (const node of projectedNodes) {
+    allStations.add(node.station)
+    if (node.state !== "done" && node.state !== "waiting") {
+      activeStations.add(node.station)
+    }
+  }
+
+  const pickSingleAgent = (stationSet) => {
+    const agents = new Set()
+    for (const station of stationSet) {
+      const agent = stationAgents.get(station)
+      if (agent) agents.add(agent)
+    }
+    return agents.size === 1 ? [...agents][0] : null
+  }
+
+  if (activeStations.size > 0) {
+    const activeAgent = pickSingleAgent(activeStations)
+    if (activeAgent) return activeAgent
+  }
+
+  if (allStations.size > 0) {
+    const boundAgents = new Set()
+    for (const station of allStations) {
+      const agent = stationAgents.get(station)
+      if (!agent) return null
+      boundAgents.add(agent)
+    }
+    if (boundAgents.size === 1) return [...boundAgents][0]
+  }
+
+  return null
+}
+
+function projectNodeState(node, task) {
+  if (node.state === "failed" || task?.state === "failed") return "failed"
+  if (node.state === "done") return node.held === true ? "held" : "done"
+  if (node.state === "reserved") {
+    if (task?.state === "uncertain") return "uncertain"
+    if (task?.state === "sent") return "sent"
+    if (task?.state === "leased") return "leased"
+    return "reserved"
+  }
+  return "waiting"
+}
+
+function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds) {
+  if (!isPlainObject(order) || !isSafeSlug(order.id)) return null
+  if (!Array.isArray(order.nodes) || order.nodes.length === 0) return null
+
+  const seenNodeIds = new Set()
+  const projectedNodes = []
+  let hasHeld = false
+  let allRawDone = true
+  let allRawWaiting = true
+
+  for (const node of order.nodes) {
+    if (!isPlainObject(node) || !isSafeSlug(node.id) || !isSafeSlug(node.station)) return null
+    if (seenNodeIds.has(node.id)) return null
+    seenNodeIds.add(node.id)
+
+    const task = stationTasks.get(`${order.id}:${node.id}`) ?? null
+    const state = projectNodeState(node, task)
+    projectedNodes.push({ id: node.id, station: node.station, state })
+
+    if (node.held === true) hasHeld = true
+    if (node.state !== "done") allRawDone = false
+    if (node.state !== "waiting" || node.held === true) allRawWaiting = false
+  }
+
+  const needsApproval = pendingApprovalOrderIds.has(order.id)
+  const hasFailed = projectedNodes.some((n) => n.state === "failed")
+  const hasUncertain = projectedNodes.some((n) => n.state === "uncertain")
+  const allDone = projectedNodes.every((n) => n.state === "done")
+  const blocked = hasFailed || hasUncertain
+
+  let column
+  let stage
+  if (allDone && !hasHeld && !needsApproval && !blocked) {
+    column = "served"
+    stage = "served"
+  } else if (allRawWaiting && !hasFailed && !hasUncertain) {
+    column = "orders"
+    stage = needsApproval ? "awaiting-approval" : "queued"
+  } else {
+    column = "cooking"
+    if (hasFailed) stage = "failed"
+    else if (hasUncertain) stage = "uncertain"
+    else if (needsApproval) stage = "awaiting-approval"
+    else if (allRawDone && hasHeld) stage = "held"
+    else if (projectedNodes.some((n) => n.state === "sent")) stage = "running"
+    else if (projectedNodes.some((n) => n.state === "leased")) stage = "leased"
+    else if (projectedNodes.some((n) => n.state === "reserved")) stage = "reserved"
+    else stage = "waiting"
+  }
+
+  const stations = [...new Set(projectedNodes.map((n) => n.station))].sort(compareLex)
+  const createdAt = isReliableTimestamp(order.createdAt) ? order.createdAt : null
+  const updatedAt = isReliableTimestamp(order.updatedAt) ? order.updatedAt : null
+
+  return {
+    id: order.id,
+    column,
+    stage,
+    stations,
+    agent: resolveOrderAgent(projectedNodes, stationAgents),
+    createdAt,
+    updatedAt,
+    needsApproval,
+    blocked,
+    nodes: projectedNodes,
+  }
+}
+
+function projectPendingProposal(candidate) {
+  const { order, agent, createdAt } = candidate
+  const stations = [...new Set(order.nodes.map((n) => n.station))].sort(compareLex)
+  return {
+    id: order.id,
+    column: "orders",
+    stage: "awaiting-approval",
+    stations,
+    agent,
+    createdAt,
+    updatedAt: createdAt,
+    needsApproval: true,
+    blocked: false,
+    nodes: order.nodes.map((n) => ({ id: n.id, station: n.station, state: n.state })),
+  }
+}
+
+function compareOrdersColumn(a, b) {
+  if (a.needsApproval !== b.needsApproval) return a.needsApproval ? -1 : 1
+  const tsDiff = cardTimestamp(b) - cardTimestamp(a)
+  if (tsDiff !== 0) return tsDiff
+  return compareLex(a.id, b.id)
+}
+
+function compareCookingColumn(a, b) {
+  if (a.blocked !== b.blocked) return a.blocked ? -1 : 1
+  if (a.needsApproval !== b.needsApproval) return a.needsApproval ? -1 : 1
+  const tsDiff = cardTimestamp(b) - cardTimestamp(a)
+  if (tsDiff !== 0) return tsDiff
+  return compareLex(a.id, b.id)
+}
+
+function compareServedColumn(a, b) {
+  const tsDiff = cardTimestamp(b) - cardTimestamp(a)
+  if (tsDiff !== 0) return tsDiff
+  return compareLex(a.id, b.id)
+}
+
+function compareHistoryCards(a, b) {
+  const tsDiff = cardTimestamp(b) - cardTimestamp(a)
+  if (tsDiff !== 0) return tsDiff
+  const colDiff = COLUMN_RANK[a.column] - COLUMN_RANK[b.column]
+  if (colDiff !== 0) return colDiff
+  return compareLex(a.id, b.id)
+}
+
+function selectBalancedLiveOrder(buckets, pageSize) {
+  const taken = [0, 0, 0]
+  let remaining = pageSize
+
+  while (remaining > 0) {
+    const active = [0, 1, 2].filter((i) => taken[i] < buckets[i].length)
+    if (active.length === 0) break
+    const share = Math.floor(remaining / active.length)
+    if (share === 0) {
+      for (const i of active) {
+        if (remaining === 0) break
+        taken[i] += 1
+        remaining -= 1
+      }
+      break
+    }
+    for (const i of active) {
+      const add = Math.min(share, buckets[i].length - taken[i])
+      taken[i] += add
+      remaining -= add
+    }
+  }
+
+  return [
+    ...buckets[0].slice(0, taken[0]),
+    ...buckets[1].slice(0, taken[1]),
+    ...buckets[2].slice(0, taken[2]),
+    ...buckets[0].slice(taken[0]),
+    ...buckets[1].slice(taken[1]),
+    ...buckets[2].slice(taken[2]),
+  ]
+}
+
+function matchesQuery(card, needle) {
+  if (card.id.toLowerCase().includes(needle)) return true
+  if (card.column.toLowerCase().includes(needle)) return true
+  if (card.stage.toLowerCase().includes(needle)) return true
+  if (card.agent !== null && card.agent.toLowerCase().includes(needle)) return true
+  for (const station of card.stations) {
+    if (station.toLowerCase().includes(needle)) return true
+  }
+  for (const node of card.nodes) {
+    if (node.id.toLowerCase().includes(needle)) return true
+    if (node.station.toLowerCase().includes(needle)) return true
+    if (node.state.toLowerCase().includes(needle)) return true
+  }
+  return false
+}
+
+function validateRegisteredStations(input) {
+  if (input === undefined || input === null) {
+    return null
+  }
+  if (!Array.isArray(input) || input.length > MAX_RAIL_STATIONS) {
+    throw new TypeError("stations must be an array of station descriptors")
+  }
+  const byId = new Map()
+  for (const item of input) {
+    if (!isPlainObject(item) || !isSafeSlug(item.id)) {
+      throw new TypeError("Invalid registered station descriptor")
+    }
+    let capacity = null
+    if (item.capacity !== undefined && item.capacity !== null) {
+      if (!Number.isInteger(item.capacity) || item.capacity < 1 || item.capacity > 64) {
+        throw new RangeError("Station capacity must be an integer between 1 and 64 or null")
+      }
+      capacity = item.capacity
+    }
+    if (!byId.has(item.id)) {
+      byId.set(item.id, { id: item.id, capacity })
+    }
+  }
+  return byId
+}
+
+function toAssignmentStatus(nodeState) {
+  if (nodeState === "sent") return "running"
+  if (
+    nodeState === "leased" ||
+    nodeState === "reserved" ||
+    nodeState === "held" ||
+    nodeState === "uncertain" ||
+    nodeState === "failed"
+  ) {
+    return nodeState
+  }
+  return "reserved"
+}
+
+function compareAssignments(a, b) {
+  const rankDiff = (ASSIGNMENT_STATUS_RANK[a.status] ?? 99) - (ASSIGNMENT_STATUS_RANK[b.status] ?? 99)
+  if (rankDiff !== 0) return rankDiff
+  const tsDiff = (b.updatedAt ?? -1) - (a.updatedAt ?? -1)
+  if (tsDiff !== 0) return tsDiff
+  const ordDiff = compareLex(a.orderId, b.orderId)
+  if (ordDiff !== 0) return ordDiff
+  return compareLex(a.nodeId, b.nodeId)
+}
+
+function compareStations(a, b) {
+  const rankDiff = (STATION_STATUS_RANK[a.status] ?? 99) - (STATION_STATUS_RANK[b.status] ?? 99)
+  if (rankDiff !== 0) return rankDiff
+  return compareLex(a.id, b.id)
+}
+
+function projectStations({
+  registeredStations,
+  validOrders,
+  pendingOrderProposals,
+  submittedOrderIds,
+  stationTasks,
+  stationAgents,
+  pendingApprovalOrderIds,
+}) {
+  const stationMap = new Map()
+
+  const ensureStation = (stationId, capacity = null) => {
+    let entry = stationMap.get(stationId)
+    if (!entry) {
+      entry = {
+        id: stationId,
+        capacity,
+        agent: stationAgents.get(stationId) ?? null,
+        active: [],
+        queuedCount: 0,
+        needsApproval: false,
+      }
+      stationMap.set(stationId, entry)
+    }
+    return entry
+  }
+
+  // Seed every registered station from validated policy/manifests (including idle)
+  if (registeredStations !== null) {
+    for (const reg of registeredStations.values()) {
+      ensureStation(reg.id, reg.capacity)
+    }
+  } else {
+    // When no explicit station inventory is provided, include bound stations with unknown capacity
+    for (const stationId of stationAgents.keys()) {
+      ensureStation(stationId, null)
+    }
+  }
+
+  // Project live active/held/queued work from submitted orders
+  for (const order of validOrders) {
+    const orderNeedsApproval = pendingApprovalOrderIds.has(order.id)
+    const orderUpdatedAt = isReliableTimestamp(order.updatedAt)
+      ? order.updatedAt
+      : isReliableTimestamp(order.createdAt)
+        ? order.createdAt
+        : null
+
+    for (const node of order.nodes) {
+      const task = stationTasks.get(`${order.id}:${node.id}`) ?? null
+      const nodeState = projectNodeState(node, task)
+      const occupiesSlot = node.state === "reserved" || node.held === true
+
+      if (occupiesSlot) {
+        const entry = ensureStation(node.station, null)
+        const status = toAssignmentStatus(nodeState)
+        const blocked = status === "failed" || status === "uncertain"
+        entry.active.push({
+          orderId: order.id,
+          nodeId: node.id,
+          status,
+          agent: stationAgents.get(node.station) ?? null,
+          updatedAt: orderUpdatedAt,
+          needsApproval: orderNeedsApproval,
+          blocked,
+        })
+        if (orderNeedsApproval) {
+          entry.needsApproval = true
+        }
+      } else if (nodeState === "waiting") {
+        const entry = ensureStation(node.station, null)
+        entry.queuedCount += 1
+        if (orderNeedsApproval) {
+          entry.needsApproval = true
+        }
+      }
+    }
+  }
+
+  // Include valid unexpired unsubmitted proposals as queued & needing approval
+  for (const [orderId, candidate] of pendingOrderProposals) {
+    if (submittedOrderIds.has(orderId)) continue
+    for (const node of candidate.order.nodes) {
+      const entry = ensureStation(node.station, null)
+      entry.queuedCount += 1
+      entry.needsApproval = true
+    }
+  }
+
+  const projected = []
+  for (const entry of stationMap.values()) {
+    entry.active.sort(compareAssignments)
+    const active = entry.active.slice(0, MAX_RAIL_STATION_ACTIVE)
+    const activeCount = entry.active.length
+    const blocked = entry.active.some((item) => item.blocked)
+    const hasCooking = entry.active.some(
+      (item) => item.status === "running" || item.status === "leased" || item.status === "reserved",
+    )
+
+    let status
+    if (blocked) status = "blocked"
+    else if (hasCooking) status = "cooking"
+    else if (activeCount > 0) status = "held"
+    else if (entry.queuedCount > 0) status = "queued"
+    else status = "idle"
+
+    projected.push({
+      id: entry.id,
+      status,
+      agent: entry.agent,
+      capacity: entry.capacity,
+      activeCount,
+      queuedCount: entry.queuedCount,
+      needsApproval: entry.needsApproval,
+      blocked,
+      active,
+    })
+  }
+
+  projected.sort(compareStations)
+  return projected.slice(0, MAX_RAIL_STATIONS)
+}
+
+export async function projectRail({
+  pass,
+  now,
+  settings,
+  query = "",
+  offset = 0,
+  stations,
+} = {}) {
+  if (!pass || typeof pass.read !== "function") {
+    throw new TypeError("Invalid pass ledger")
+  }
+
+  const asOf = now === undefined ? Date.now() : now
+  if (!isReliableTimestamp(asOf)) {
+    throw new RangeError("now must be a non-negative safe integer epoch ms")
+  }
+
+  const validatedSettings = validateRailSettings(settings)
+  const registeredStations = validateRegisteredStations(stations)
+
+  const rawQuery = query === undefined || query === null ? "" : query
+  if (typeof rawQuery !== "string") {
+    throw new TypeError("query must be a string")
+  }
+  const trimmedQuery = rawQuery.trim()
+
+  const pageOffset = offset === undefined || offset === null ? 0 : offset
+  if (!Number.isSafeInteger(pageOffset) || pageOffset < 0) {
+    throw new RangeError("offset must be a non-negative safe integer")
+  }
+
+  const snap = await pass.read()
+  const orders = Array.isArray(snap?.orders) ? snap.orders : []
+  const tasks = Array.isArray(snap?.tasks) ? snap.tasks : []
+  const records = Array.isArray(snap?.records) ? snap.records : []
+
+  const stationTasks = indexStationTasks(tasks)
+  const stationAgents = indexStationAgents(records)
+  const { pendingOrderProposals, pendingApprovalOrderIds } = collectPendingDecisions(records, asOf)
+
+  const allCards = []
+  const validOrders = []
+  const submittedOrderIds = new Set()
+
+  for (const order of orders) {
+    if (!isPlainObject(order) || !isSafeSlug(order.id) || submittedOrderIds.has(order.id)) continue
+    const card = projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds)
+    if (!card) continue
+    submittedOrderIds.add(card.id)
+    validOrders.push(order)
+    allCards.push(card)
+  }
+
+  for (const [orderId, candidate] of pendingOrderProposals) {
+    if (submittedOrderIds.has(orderId)) continue
+    allCards.push(projectPendingProposal(candidate))
+  }
+
+  const projectedStations = projectStations({
+    registeredStations,
+    validOrders,
+    pendingOrderProposals,
+    submittedOrderIds,
+    stationTasks,
+    stationAgents,
+    pendingApprovalOrderIds,
+  })
+
+  const isHistory = trimmedQuery !== ""
+  const retentionMs = validatedSettings.servedRetentionHours * MS_PER_HOUR
+
+  let filtered
+  if (!isHistory) {
+    filtered = allCards.filter((card) => {
+      if (card.column !== "served") return true
+      if (card.updatedAt === null) return true
+      return asOf - card.updatedAt <= retentionMs
+    })
+  } else if (trimmedQuery === "*") {
+    filtered = allCards
+  } else {
+    const needle = trimmedQuery.toLowerCase()
+    filtered = allCards.filter((card) => matchesQuery(card, needle))
+  }
+
+  const ordersCards = []
+  const cookingCards = []
+  const servedCards = []
+  for (const card of filtered) {
+    if (card.column === "orders") ordersCards.push(card)
+    else if (card.column === "cooking") cookingCards.push(card)
+    else servedCards.push(card)
+  }
+
+  const counts = {
+    orders: ordersCards.length,
+    cooking: cookingCards.length,
+    served: servedCards.length,
+  }
+  const total = filtered.length
+
+  let ordered
+  if (!isHistory) {
+    ordersCards.sort(compareOrdersColumn)
+    cookingCards.sort(compareCookingColumn)
+    servedCards.sort(compareServedColumn)
+    ordered = selectBalancedLiveOrder([ordersCards, cookingCards, servedCards], MAX_RAIL_PAGE_SIZE)
+  } else {
+    ordered = filtered.slice().sort(compareHistoryCards)
+  }
+
+  return {
+    asOf,
+    settings: validatedSettings,
+    counts,
+    total,
+    cards: ordered.slice(pageOffset, pageOffset + MAX_RAIL_PAGE_SIZE),
+    stations: projectedStations,
+  }
+}

@@ -1,0 +1,1023 @@
+import assert from "node:assert/strict"
+import { spawn, spawnSync } from "node:child_process"
+import fs from "node:fs"
+import net from "node:net"
+import os from "node:os"
+import path from "node:path"
+import test from "node:test"
+import { fileURLToPath } from "node:url"
+import { OpenCode } from "@opencode/client"
+import { openPass } from "../../src/pass/index.js"
+import { start } from "../../src/host/index.js"
+import { loadAndIntersectPolicy, validateRailOptions } from "../../src/host/policy.js"
+import {
+  DEFAULT_RAIL_SETTINGS,
+  RAIL_PAGE_SIZE,
+  RAIL_RPC_ID,
+  RAIL_SETTINGS_BOUNDS,
+  RailRpc,
+} from "../../src/rail/rpc.js"
+import {
+  createDemoManifest,
+  createFakeCtx,
+  makeTempSandbox,
+  writePrivatePolicy,
+  writeStationManifest,
+} from "./helpers.mjs"
+
+const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
+
+function buildHomePolicy(rootDir, stations) {
+  return {
+    version: 1,
+    profile: "home",
+    headRoot: rootDir,
+    mode: "observe",
+    memory: false,
+    locations: [{ root: rootDir, stations }],
+    jobs: [],
+    catalog: [],
+    jiraReadTools: [],
+    slack: { enabled: false, team: null, channels: [] },
+  }
+}
+
+function makeSampleCard(id, overrides = {}) {
+  return {
+    id,
+    column: "cooking",
+    stage: "in-progress",
+    stations: ["demo"],
+    agent: "chef-de-partie",
+    createdAt: 1_700_000_000_000,
+    updatedAt: 1_700_000_005_000,
+    needsApproval: false,
+    blocked: false,
+    nodes: [{ id: "n1", station: "demo", state: "reserved" }],
+    ...overrides,
+  }
+}
+
+function makeSampleSnapshot(asOf, settings, cards = [makeSampleCard("ord-1")], overrides = {}) {
+  return {
+    asOf,
+    settings,
+    counts: {
+      orders: cards.filter((c) => c.column === "orders").length,
+      cooking: cards.filter((c) => c.column === "cooking").length,
+      served: cards.filter((c) => c.column === "served").length,
+    },
+    total: cards.length,
+    cards,
+    stations: overrides.stations ?? [
+      {
+        id: "demo",
+        status: "idle",
+        agent: null,
+        capacity: 2,
+        activeCount: 0,
+        queuedCount: 0,
+        needsApproval: false,
+        blocked: false,
+        active: [],
+      },
+    ],
+    ...overrides,
+  }
+}
+
+test("RailRpc definition is ESM, UI-safe, and matches exact schema contract", () => {
+  const rpcSource = fs.readFileSync(path.join(PKG_ROOT, "src/rail/rpc.js"), "utf8")
+  assert.equal(rpcSource.includes("node:"), false, "src/rail/rpc.js must not import Node builtins")
+  assert.equal(rpcSource.includes("from \"../host"), false, "src/rail/rpc.js must not import host code")
+  assert.equal(RailRpc.id, "escoffier.rail")
+  assert.equal(RAIL_RPC_ID, "escoffier.rail")
+  assert.equal(RAIL_PAGE_SIZE, 60)
+  assert.deepEqual(RailRpc.events, {})
+  assert.equal(RailRpc.methods.snapshot.input.additionalProperties, false)
+  assert.deepEqual(RailRpc.methods.snapshot.input.required, ["query", "offset"])
+  assert.equal(RailRpc.methods.snapshot.output.properties.cards.maxItems, 60)
+  assert.deepEqual(RailRpc.methods.snapshot.output.required, [
+    "asOf",
+    "settings",
+    "counts",
+    "total",
+    "cards",
+    "stations",
+  ])
+  assert.equal(RailRpc.methods.snapshot.output.properties.stations.items.additionalProperties, false)
+  assert.equal(
+    RailRpc.methods.snapshot.output.properties.stations.items.properties.active.items.additionalProperties,
+    false,
+  )
+  assert.deepEqual(DEFAULT_RAIL_SETTINGS, {
+    servedRetentionHours: 24,
+    autoRefreshSeconds: 10,
+    showAgent: true,
+    showElapsedTime: true,
+    highlightApprovals: true,
+  })
+  assert.deepEqual(RAIL_SETTINGS_BOUNDS, {
+    servedRetentionHours: { min: 1, max: 8760 },
+    autoRefreshSeconds: { min: 5, max: 300 },
+  })
+})
+
+test("options.rail validation enforces defaults, integer bounds (1..8760h, 5..300s), and closed schema", () => {
+  // Defaults when omitted
+  const defaults = validateRailOptions(undefined)
+  assert.equal(defaults.ok, true)
+  assert.deepEqual(defaults.settings, DEFAULT_RAIL_SETTINGS)
+
+  // Boundary values
+  const minBounds = validateRailOptions({
+    servedRetentionHours: 1,
+    autoRefreshSeconds: 5,
+    showAgent: false,
+    showElapsedTime: false,
+    highlightApprovals: false,
+  })
+  assert.equal(minBounds.ok, true)
+  assert.deepEqual(minBounds.settings, {
+    servedRetentionHours: 1,
+    autoRefreshSeconds: 5,
+    showAgent: false,
+    showElapsedTime: false,
+    highlightApprovals: false,
+  })
+
+  const maxBounds = validateRailOptions({
+    servedRetentionHours: 8760,
+    autoRefreshSeconds: 300,
+  })
+  assert.equal(maxBounds.ok, true)
+  assert.equal(maxBounds.settings.servedRetentionHours, 8760)
+  assert.equal(maxBounds.settings.autoRefreshSeconds, 300)
+  assert.equal(maxBounds.settings.showAgent, true)
+
+  // Reject out-of-bounds, floats, strings, unknown keys, non-objects
+  const invalidCases = [
+    null,
+    [],
+    "24",
+    { unknownFlag: true },
+    { servedRetentionHours: 0 },
+    { servedRetentionHours: -1 },
+    { servedRetentionHours: 8761 },
+    { servedRetentionHours: 24.5 },
+    { servedRetentionHours: "24" },
+    { autoRefreshSeconds: 4 },
+    { autoRefreshSeconds: 301 },
+    { autoRefreshSeconds: 10.5 },
+    { autoRefreshSeconds: "10" },
+    { showAgent: "true" },
+    { showElapsedTime: 1 },
+    { highlightApprovals: null },
+  ]
+  for (const bad of invalidCases) {
+    const res = validateRailOptions(bad)
+    assert.equal(res.ok, false, `Expected invalid options.rail to fail closed: ${JSON.stringify(bad)}`)
+  }
+})
+
+test("read-only rail RPC: zero tool grants, read-only pass facade, validated settings, and cleanup", async () => {
+  const sb = makeTempSandbox()
+  let pass
+  let cleanup
+  try {
+    const repo = path.join(sb.base, "demo")
+    fs.mkdirSync(repo, { recursive: true })
+    const realRepo = fs.realpathSync(repo)
+    writeStationManifest(realRepo, ".opencode/stations/demo.json", createDemoManifest("demo", realRepo))
+    writePrivatePolicy(
+      sb.kitchenHome,
+      "home",
+      buildHomePolicy(realRepo, [
+        { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+      ]),
+    )
+
+    const options = {
+      profile: "home",
+      stations: [".opencode/stations/demo.json"],
+      rail: { servedRetentionHours: 48, autoRefreshSeconds: 15, showAgent: false },
+    }
+    const policy = loadAndIntersectPolicy({
+      options,
+      locationDirectory: realRepo,
+      kitchenHome: sb.kitchenHome,
+    })
+    assert.equal(policy.ok, true)
+    assert.deepEqual(policy.rail, {
+      servedRetentionHours: 48,
+      autoRefreshSeconds: 15,
+      showAgent: false,
+      showElapsedTime: true,
+      highlightApprovals: true,
+    })
+
+    pass = await openPass({ file: policy.dbPath, profile: "home" })
+    const calls = []
+    const ctx = createFakeCtx({ directory: realRepo, options, enableRpc: true, serverID: "srv-1" })
+    const fixedNow = 1_700_000_123_456
+
+    cleanup = await start(ctx, {
+      pass,
+      kitchenHome: sb.kitchenHome,
+      now: () => fixedNow,
+      disableEventLoop: true,
+      projectRail: async (arg) => {
+        calls.push(arg)
+        // Verify read-only pass facade: only read() exists, no apply/close
+        assert.equal(typeof arg.pass.read, "function")
+        assert.equal("apply" in arg.pass, false)
+        assert.equal("close" in arg.pass, false)
+        assert.equal(Object.isFrozen(arg.pass), true)
+        assert.equal(Object.isFrozen(arg.settings), true)
+        const snap = await arg.pass.read()
+        assert.equal(Array.isArray(snap.orders), true)
+        return makeSampleSnapshot(arg.now, arg.settings, [
+          makeSampleCard(`ord-${arg.query || "live"}-${arg.offset}`),
+        ])
+      },
+    })
+
+    // Zero new tool grants: only existing pass_* tools exist, no rail tools
+    for (const toolName of ctx.__test.tools.keys()) {
+      assert.equal(toolName.includes("rail"), false, `Unexpected rail tool registered: ${toolName}`)
+    }
+    const headAgent = ctx.__test.agents.get("head-chef")
+    assert.equal(
+      headAgent.permissions.some((p) => p.action.includes("rail")),
+      false,
+      "Head Chef must not receive rail tool grants",
+    )
+
+    // Registered under escoffier.rail
+    assert.equal(ctx.__test.rpcRegistrations.has("escoffier.rail"), true)
+
+    // Live (''), history ('*'), and text search queries
+    const rpc = ctx.rpc(RailRpc)
+    const live = await rpc.snapshot({ query: "", offset: 0 })
+    assert.equal(live.asOf, fixedNow)
+    assert.deepEqual(live.settings, {
+      servedRetentionHours: 48,
+      autoRefreshSeconds: 15,
+      showAgent: false,
+      showElapsedTime: true,
+      highlightApprovals: true,
+    })
+    assert.equal(live.cards[0].id, "ord-live-0")
+
+    const history = await rpc.snapshot({ query: "*", offset: 60 })
+    assert.equal(history.cards[0].id, "ord-*-60")
+
+    const search = await rpc.snapshot({ query: "billing", offset: 0 })
+    assert.equal(search.cards[0].id, "ord-billing-0")
+    assert.equal(calls.length, 3)
+
+    // Cleanup disposes registration cleanly
+    await cleanup()
+    assert.equal(ctx.__test.rpcRegistrations.has("escoffier.rail"), false)
+    await assert.rejects(() => rpc.snapshot({ query: "", offset: 0 }), (err) => err?.type === "rpc.unavailable")
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})
+
+test("fail closed on invalid policy, profile mismatch, policy tamper, location/server mismatch, and old hosts", async () => {
+  const sb = makeTempSandbox()
+  let pass
+  let cleanup
+  try {
+    const repo = path.join(sb.base, "demo")
+    const other = path.join(sb.base, "other")
+    fs.mkdirSync(repo, { recursive: true })
+    fs.mkdirSync(other, { recursive: true })
+    const realRepo = fs.realpathSync(repo)
+    const realOther = fs.realpathSync(other)
+    writeStationManifest(realRepo, ".opencode/stations/demo.json", createDemoManifest("demo", realRepo))
+
+    // 1. Missing policy -> RPC must NOT register
+    const missingPolicyCtx = createFakeCtx({
+      directory: realRepo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      enableRpc: true,
+    })
+    const c1 = await start(missingPolicyCtx, { kitchenHome: sb.kitchenHome, disableEventLoop: true })
+    assert.equal(missingPolicyCtx.__test.rpcRegistrations.size, 0)
+    await c1()
+
+    // Write valid policy
+    writePrivatePolicy(
+      sb.kitchenHome,
+      "home",
+      buildHomePolicy(realRepo, [
+        { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+      ]),
+    )
+    const policy = loadAndIntersectPolicy({
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      locationDirectory: realRepo,
+      kitchenHome: sb.kitchenHome,
+    })
+    assert.equal(policy.ok, true)
+    pass = await openPass({ file: policy.dbPath, profile: "home" })
+
+    // 2. Old host without ctx.rpc -> starts and cleans up without error
+    const oldHostCtx = createFakeCtx({
+      directory: realRepo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      enableRpc: false,
+    })
+    assert.equal(oldHostCtx.rpc, undefined)
+    const cOld = await start(oldHostCtx, { pass, kitchenHome: sb.kitchenHome, disableEventLoop: true })
+    await cOld()
+
+    // 3. Profile mismatch -> RPC must NOT register
+    const mismatchCtx = createFakeCtx({
+      directory: realRepo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      enableRpc: true,
+    })
+    const cMismatch = await start(mismatchCtx, {
+      pass,
+      kitchenHome: sb.kitchenHome,
+      installedProfile: "work",
+      disableEventLoop: true,
+    })
+    assert.equal(mismatchCtx.__test.rpcRegistrations.size, 0)
+    await cMismatch()
+
+    // 4. Valid start, then runtime server mismatch / location mismatch / policy tamper -> fail closed
+    const ctx = createFakeCtx({
+      directory: realRepo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      enableRpc: true,
+      serverID: "srv-a",
+    })
+    cleanup = await start(ctx, {
+      pass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_000_000,
+      disableEventLoop: true,
+      projectRail: async ({ now, settings }) => makeSampleSnapshot(now, settings),
+    })
+
+    const rpc = ctx.rpc(RailRpc)
+    const okSnap = await rpc.snapshot({ query: "", offset: 0 })
+    assert.equal(okSnap.total, 1)
+
+    // Mutate serverID -> server_mismatch
+    ctx.app.serverID = "srv-b"
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) => err?.type === "policy_denied" && err?.data?.reason === "server_mismatch",
+    )
+    ctx.app.serverID = "srv-a"
+
+    // Mutate location.directory -> location_mismatch
+    ctx.location.directory = realOther
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) => err?.type === "policy_denied" && err?.data?.reason === "location_mismatch",
+    )
+    ctx.location.directory = realRepo
+
+    // Tamper policy file permissions (0644) -> policy_mismatch (redacted, no path leaked)
+    fs.chmodSync(policy.policyPath, 0o644)
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) =>
+        err?.type === "policy_denied" &&
+        err?.data?.reason === "policy_mismatch" &&
+        !JSON.stringify(err).includes(policy.policyPath),
+    )
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})
+
+test("malformed inputs, oversized pages (>60), secret fields, and raw exceptions fail closed without leaks", async () => {
+  const sb = makeTempSandbox()
+  let pass
+  let cleanup
+  try {
+    const repo = path.join(sb.base, "demo")
+    fs.mkdirSync(repo, { recursive: true })
+    const realRepo = fs.realpathSync(repo)
+    writeStationManifest(realRepo, ".opencode/stations/demo.json", createDemoManifest("demo", realRepo))
+    writePrivatePolicy(
+      sb.kitchenHome,
+      "home",
+      buildHomePolicy(realRepo, [
+        { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+      ]),
+    )
+    const options = { profile: "home", stations: [".opencode/stations/demo.json"] }
+    const policy = loadAndIntersectPolicy({
+      options,
+      locationDirectory: realRepo,
+      kitchenHome: sb.kitchenHome,
+    })
+    pass = await openPass({ file: policy.dbPath, profile: "home" })
+
+    let mode = "ok"
+    const ctx = createFakeCtx({ directory: realRepo, options, enableRpc: true })
+    cleanup = await start(ctx, {
+      pass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_000_000,
+      disableEventLoop: true,
+      projectRail: async ({ now, settings }) => {
+        if (mode === "throw") {
+          throw new Error("SECRET_TOKEN=ghp_supersecret /private/path/pass.sqlite")
+        }
+        if (mode === "too-many-cards") {
+          const cards = Array.from({ length: 61 }, (_, i) => makeSampleCard(`ord-${i}`))
+          return makeSampleSnapshot(now, settings, cards)
+        }
+        if (mode === "extra-secret-field") {
+          return makeSampleSnapshot(now, settings, [
+            { ...makeSampleCard("ord-1"), secretToken: "sk-live-secret" },
+          ])
+        }
+        if (mode === "extra-station-secret") {
+          return makeSampleSnapshot(now, settings, [makeSampleCard("ord-1")], {
+            stations: [
+              {
+                id: "demo",
+                status: "idle",
+                agent: null,
+                capacity: 2,
+                activeCount: 0,
+                queuedCount: 0,
+                needsApproval: false,
+                blocked: false,
+                active: [],
+                repoRoot: "/srv/private/secret-station-path",
+              },
+            ],
+          })
+        }
+        if (mode === "empty-station-agent") {
+          return makeSampleSnapshot(now, settings, [makeSampleCard("ord-1")], {
+            stations: [
+              {
+                id: "demo",
+                status: "idle",
+                agent: "",
+                capacity: 2,
+                activeCount: 0,
+                queuedCount: 0,
+                needsApproval: false,
+                blocked: false,
+                active: [],
+              },
+            ],
+          })
+        }
+        return makeSampleSnapshot(now, settings)
+      },
+    })
+
+    const rpc = ctx.rpc(RailRpc)
+
+    // Malformed inputs
+    const badInputs = [
+      null,
+      {},
+      { query: "" },
+      { offset: 0 },
+      { query: "", offset: 0, extra: true },
+      { query: 123, offset: 0 },
+      { query: "a".repeat(257), offset: 0 },
+      { query: "bad\0query", offset: 0 },
+      { query: "", offset: -1 },
+      { query: "", offset: 1.5 },
+      { query: "", offset: "0" },
+      { query: "", offset: Number.NaN },
+    ]
+    for (const bad of badInputs) {
+      await assert.rejects(
+        () => rpc.snapshot(bad),
+        (err) => err?.type === "invalid_input",
+        `Expected invalid_input for ${JSON.stringify(bad)}`,
+      )
+    }
+
+    // Raw exception must NOT leak token or file path
+    mode = "throw"
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) =>
+        err?.type === "unavailable" &&
+        err?.data?.reason === "projection_failed" &&
+        !JSON.stringify(err).includes("ghp_supersecret") &&
+        !JSON.stringify(err).includes("pass.sqlite"),
+    )
+
+    // > 60 cards must fail closed
+    mode = "too-many-cards"
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) => err?.type === "unavailable" && err?.data?.reason === "invalid_projection_output",
+    )
+
+    // Extra secret field on card must fail closed
+    mode = "extra-secret-field"
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) =>
+        err?.type === "unavailable" &&
+        err?.data?.reason === "invalid_projection_output" &&
+        !JSON.stringify(err).includes("sk-live-secret"),
+    )
+
+    // Extra path field on station must fail closed without leaking path
+    mode = "extra-station-secret"
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) =>
+        err?.type === "unavailable" &&
+        err?.data?.reason === "invalid_projection_output" &&
+        !JSON.stringify(err).includes("secret-station-path"),
+    )
+
+    // Empty agent string on station must fail closed
+    mode = "empty-station-agent"
+    await assert.rejects(
+      () => rpc.snapshot({ query: "", offset: 0 }),
+      (err) => err?.type === "unavailable" && err?.data?.reason === "invalid_projection_output",
+    )
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})
+
+test("rail RPC returns ALL registered stations (incl. idle & capacity) and isolates Home vs Work profiles", async () => {
+  const sb = makeTempSandbox()
+  let homePass
+  let workPass
+  let homeCleanup
+  let workCleanup
+  try {
+    const homeRepo = path.join(sb.base, "home-hq")
+    const workRepo = path.join(sb.base, "work-hq")
+    fs.mkdirSync(homeRepo, { recursive: true })
+    fs.mkdirSync(workRepo, { recursive: true })
+    const realHome = fs.realpathSync(homeRepo)
+    const realWork = fs.realpathSync(workRepo)
+
+    // Home has 2 registered stations: home-core (cap 3) and home-idle (cap 1)
+    writeStationManifest(realHome, ".opencode/stations/home-core.json", {
+      ...createDemoManifest("home-core", realHome),
+      profile: "home",
+      maxConcurrentWorktrees: 3,
+    })
+    writeStationManifest(realHome, ".opencode/stations/home-idle.json", {
+      ...createDemoManifest("home-idle", realHome),
+      profile: "home",
+      maxConcurrentWorktrees: 1,
+    })
+    writePrivatePolicy(
+      sb.kitchenHome,
+      "home",
+      buildHomePolicy(realHome, [
+        { id: "home-core", manifest: ".opencode/stations/home-core.json", forgeRepo: "home/core", jiraSite: null, legacy: {} },
+        { id: "home-idle", manifest: ".opencode/stations/home-idle.json", forgeRepo: "home/idle", jiraSite: null, legacy: {} },
+      ]),
+    )
+
+    // Work has 1 registered station: work-corp (cap 4)
+    writeStationManifest(realWork, ".opencode/stations/work-corp.json", {
+      ...createDemoManifest("work-corp", realWork),
+      profile: "work",
+      intake: { provider: "jira-mcp", query: "project = CORP" },
+      forge: { type: "gitlab", repo: "corp/secret-app" },
+      maxConcurrentWorktrees: 4,
+    })
+    writePrivatePolicy(sb.kitchenHome, "work", {
+      version: 1,
+      profile: "work",
+      headRoot: realWork,
+      mode: "observe",
+      memory: false,
+      locations: [
+        {
+          root: realWork,
+          stations: [
+            { id: "work-corp", manifest: ".opencode/stations/work-corp.json", forgeRepo: "corp/secret-app", jiraSite: "jira.example.invalid", legacy: {} },
+          ],
+        },
+      ],
+      jobs: [],
+      catalog: [],
+      jiraReadTools: [],
+      slack: { enabled: false, team: null, channels: [] },
+    })
+
+    const homeOptions = {
+      profile: "home",
+      stations: [".opencode/stations/home-core.json", ".opencode/stations/home-idle.json"],
+    }
+    const workOptions = {
+      profile: "work",
+      stations: [".opencode/stations/work-corp.json"],
+    }
+
+    const homePol = loadAndIntersectPolicy({ options: homeOptions, locationDirectory: realHome, kitchenHome: sb.kitchenHome })
+    const workPol = loadAndIntersectPolicy({ options: workOptions, locationDirectory: realWork, kitchenHome: sb.kitchenHome })
+    assert.equal(homePol.ok, true)
+    assert.equal(workPol.ok, true)
+
+    homePass = await openPass({ file: homePol.dbPath, profile: "home" })
+    workPass = await openPass({ file: workPol.dbPath, profile: "work" })
+
+    // Seed an active order in Work and a ready binding + order in Home
+    await homePass.apply({
+      type: "put",
+      id: "bind-home-core",
+      now: 1_700_000_000_000,
+      space: "binding",
+      key: "home-core",
+      version: 0,
+      data: { key: "home-core", status: "ready", agent: "chef-de-partie", root: realHome, sessionID: "ses-home-1" },
+    })
+    await homePass.apply({
+      type: "submit",
+      id: "sub-home-1",
+      now: 1_700_000_000_001,
+      order: {
+        id: "ORD-HOME-1",
+        nodes: [{ id: "n1", station: "home-core", source: "direct:home-1", after: [], brief: "Home brief secret" }],
+      },
+    })
+    await homePass.apply({
+      type: "reserve",
+      id: "res-home-1",
+      now: 1_700_000_000_002,
+      orderId: "ORD-HOME-1",
+      nodeId: "n1",
+      limit: 3,
+      occupied: [],
+    })
+
+    await workPass.apply({
+      type: "submit",
+      id: "sub-work-1",
+      now: 1_700_000_000_001,
+      order: {
+        id: "ORD-WORK-SECRET",
+        nodes: [{ id: "n1", station: "work-corp", source: "direct:work-1", after: [], brief: "Work confidential" }],
+      },
+    })
+
+    const homeCtx = createFakeCtx({ directory: realHome, options: homeOptions, enableRpc: true, serverID: "srv-home" })
+    const workCtx = createFakeCtx({ directory: realWork, options: workOptions, enableRpc: true, serverID: "srv-work" })
+
+    homeCleanup = await start(homeCtx, {
+      pass: homePass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_010_000,
+      disableEventLoop: true,
+    })
+    workCleanup = await start(workCtx, {
+      pass: workPass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_010_000,
+      disableEventLoop: true,
+    })
+
+    const homeSnap = await homeCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+    const workSnap = await workCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+
+    // Home sees both registered Home stations (cooking + idle) with manifest capacities, ZERO Work data
+    assert.deepEqual(
+      homeSnap.stations.map((s) => ({ id: s.id, status: s.status, capacity: s.capacity, agent: s.agent })),
+      [
+        { id: "home-core", status: "cooking", capacity: 3, agent: "chef-de-partie" },
+        { id: "home-idle", status: "idle", capacity: 1, agent: null },
+      ],
+    )
+    assert.equal(homeSnap.stations[0].active.length, 1)
+    assert.equal(homeSnap.stations[0].active[0].orderId, "ORD-HOME-1")
+    const homeJson = JSON.stringify(homeSnap)
+    assert.equal(homeJson.includes("work-corp"), false)
+    assert.equal(homeJson.includes("ORD-WORK-SECRET"), false)
+    assert.equal(homeJson.includes(realHome), false)
+    assert.equal(homeJson.includes("ses-home-1"), false)
+
+    // Work sees only Work station (queued, cap 4), ZERO Home data
+    assert.deepEqual(
+      workSnap.stations.map((s) => ({ id: s.id, status: s.status, capacity: s.capacity, queuedCount: s.queuedCount })),
+      [{ id: "work-corp", status: "queued", capacity: 4, queuedCount: 1 }],
+    )
+    const workJson = JSON.stringify(workSnap)
+    assert.equal(workJson.includes("home-core"), false)
+    assert.equal(workJson.includes("home-idle"), false)
+    assert.equal(workJson.includes("ORD-HOME-1"), false)
+    assert.equal(workJson.includes(realWork), false)
+  } finally {
+    await homeCleanup?.()
+    await workCleanup?.()
+    await homePass?.close()
+    await workPass?.close()
+    sb.cleanup()
+  }
+})
+
+function hasOpenCode26() {
+  const res = spawnSync("opencode", ["--version"], { encoding: "utf8" })
+  return res.status === 0 && typeof res.stdout === "string" && /\bv?2\.(?:[5-9]|[1-9]\d)\./.test(res.stdout)
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer()
+    srv.unref()
+    srv.on("error", reject)
+    srv.listen(0, "127.0.0.1", () => {
+      const addr = srv.address()
+      const port = typeof addr === "object" && addr ? addr.port : 0
+      srv.close(() => resolve(port))
+    })
+  })
+}
+
+async function waitForPassword(proc, logChunks, timeoutMs = 15_000) {
+  const startMs = Date.now()
+  while (Date.now() - startMs < timeoutMs) {
+    const combined = logChunks.join("")
+    const match = /^server password (\S+)/m.exec(combined)
+    if (match) return match[1]
+    if (proc.exitCode !== null) {
+      throw new Error(`opencode serve exited early (${proc.exitCode}): ${combined.slice(0, 800)}`)
+    }
+    await new Promise((r) => setTimeout(r, 100))
+  }
+  throw new Error(`Timed out waiting for opencode serve password: ${logChunks.join("").slice(0, 800)}`)
+}
+
+test(
+  "Native loopback CLI RPC smoke (isolated temp HOME/XDG, zero user service/links/credentials): SDK & HTTP location-scoped snapshot",
+  { skip: !hasOpenCode26(), timeout: 30_000 },
+  async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-rail-rpc-smoke-"))
+    const isoHome = path.join(base, "home")
+    const isoConfig = path.join(base, "config")
+    const isoData = path.join(base, "data")
+    const isoCache = path.join(base, "cache")
+    const isoState = path.join(base, "state")
+    const isoTmp = path.join(base, "tmp")
+    const kitchenHome = path.join(base, "kitchen-home")
+    const projectDir = path.join(base, "project")
+    const foreignDir = path.join(base, "foreign")
+    for (const d of [
+      isoHome,
+      isoConfig,
+      isoData,
+      isoCache,
+      isoState,
+      isoTmp,
+      kitchenHome,
+      projectDir,
+      foreignDir,
+    ]) {
+      fs.mkdirSync(d, { recursive: true })
+    }
+
+    const realProjectDir = fs.realpathSync(projectDir)
+    const realForeignDir = fs.realpathSync(foreignDir)
+    writeStationManifest(
+      realProjectDir,
+      ".opencode/stations/demo.json",
+      createDemoManifest("demo", realProjectDir),
+    )
+    writePrivatePolicy(
+      kitchenHome,
+      "home",
+      buildHomePolicy(realProjectDir, [
+        {
+          id: "demo",
+          manifest: ".opencode/stations/demo.json",
+          forgeRepo: "example/demo",
+          jiraSite: null,
+          legacy: {},
+        },
+      ]),
+    )
+
+    // Seed real Pass SQLite with one order so the loopback RPC reads real Pass data
+    const seededPass = await openPass({
+      file: path.join(kitchenHome, "escoffier", "home", "pass.sqlite"),
+      profile: "home",
+    })
+    const submitRes = await seededPass.apply({
+      type: "submit",
+      id: "submit:ord-smoke-1",
+      now: 1_700_000_000_000,
+      order: {
+        id: "ord-smoke-1",
+        nodes: [
+          {
+            id: "n1",
+            station: "demo",
+            source: "direct:ord-smoke-1:n1",
+            after: [],
+            brief: "Smoke test order (must not leak brief)",
+          },
+        ],
+      },
+    })
+    assert.equal(submitRes.ok, true)
+    await seededPass.close()
+
+    // Configure project opencode.json pointing directly at packaged plugin root (PKG_ROOT)
+    fs.writeFileSync(
+      path.join(realProjectDir, "opencode.json"),
+      JSON.stringify(
+        {
+          $schema: "https://opencode.ai/config.json",
+          plugins: [
+            {
+              package: PKG_ROOT,
+              options: {
+                profile: "home",
+                stations: [".opencode/stations/demo.json"],
+                mode: "observe",
+                rail: {
+                  servedRetentionHours: 72,
+                  autoRefreshSeconds: 20,
+                  showAgent: true,
+                  showElapsedTime: false,
+                  highlightApprovals: true,
+                },
+              },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+    )
+
+    const port = await getFreePort()
+    const logChunks = []
+    const proc = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
+      cwd: realProjectDir,
+      env: {
+        PATH: process.env.PATH,
+        HOME: isoHome,
+        USER: process.env.USER ?? "smoke",
+        XDG_CONFIG_HOME: isoConfig,
+        XDG_DATA_HOME: isoData,
+        XDG_CACHE_HOME: isoCache,
+        XDG_STATE_HOME: isoState,
+        TMPDIR: isoTmp,
+        OPENCODE_KITCHEN_HOME: kitchenHome,
+        ESCOFFIER_PROFILE: "home",
+        OPENCODE_DISABLE_AUTOUPDATE: "true",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    })
+    proc.stdout.on("data", (d) => logChunks.push(d.toString("utf8")))
+    proc.stderr.on("data", (d) => logChunks.push(d.toString("utf8")))
+
+    try {
+      const password = await waitForPassword(proc, logChunks)
+      const baseUrl = `http://127.0.0.1:${port}`
+      const auth = Buffer.from(`opencode:${password}`).toString("base64")
+      const headers = { Authorization: `Basic ${auth}` }
+
+      // 1. Wait for escoffier plugin to reach active state at realProjectDir
+      const client = OpenCode.make({ baseUrl, headers })
+      let activePlugin = null
+      let lastPlugins = null
+      const deadline = Date.now() + 12_000
+      while (Date.now() < deadline) {
+        const listed = await client.plugin.list({ location: { directory: realProjectDir } })
+        lastPlugins = listed?.data ?? listed
+        const items = Array.isArray(lastPlugins) ? lastPlugins : []
+        activePlugin = items.find((p) => p.id === "escoffier" && p.state?.status === "active")
+        if (activePlugin) break
+        await new Promise((r) => setTimeout(r, 200))
+      }
+      assert.ok(
+        activePlugin,
+        `escoffier plugin did not activate. plugins=${JSON.stringify(lastPlugins)} logs=${logChunks.join("").slice(-1200)}`,
+      )
+
+      // 2. Assert server delivers escoffier-rail GUI files via GET /api/plugin/gui?include=files (as Desktop 2.6.7 does)
+      const guiUrl = `${baseUrl}/api/plugin/gui?id=${encodeURIComponent(activePlugin.id)}&include=files&location%5Bdirectory%5D=${encodeURIComponent(realProjectDir)}`
+      const guiRes = await fetch(guiUrl, { headers })
+      assert.equal(
+        guiRes.status,
+        200,
+        `GET /api/plugin/gui?id=${activePlugin.id}&include=files failed: HTTP ${guiRes.status} ${await guiRes.clone().text()} activePlugin=${JSON.stringify(activePlugin)}`,
+      )
+      const guiJson = await guiRes.json()
+      const bundle = guiJson?.data ?? guiJson
+      const guiFiles = bundle?.files ?? null
+      assert.ok(
+        guiFiles && (Array.isArray(guiFiles) ? guiFiles.length > 0 : Object.keys(guiFiles).length > 0),
+        `GET /api/plugin/gui?include=files missing files for escoffier-rail: ${JSON.stringify(guiJson).slice(0, 1500)}`,
+      )
+      const fileKeys = Array.isArray(guiFiles)
+        ? guiFiles.map((f) => f?.path ?? f?.name ?? String(f))
+        : Object.keys(guiFiles)
+      for (const expectedFile of ["plugin.toml", "init.ts", "rail-window.ts", "contract.ts", "store.ts", "views.ts"]) {
+        assert.ok(
+          fileKeys.some((k) => k === expectedFile || k.endsWith(`/${expectedFile}`)),
+          `escoffier-rail GUI files missing ${expectedFile}: ${JSON.stringify(fileKeys)}`,
+        )
+      }
+      const manifestEntry = Array.isArray(guiFiles)
+        ? guiFiles.find((f) => (f?.path ?? f?.name ?? "").endsWith("plugin.toml"))
+        : guiFiles[fileKeys.find((k) => k.endsWith("plugin.toml"))]
+      const manifestText = typeof manifestEntry === "string"
+        ? manifestEntry
+        : manifestEntry?.content ?? manifestEntry?.text ?? ""
+      assert.ok(
+        manifestText.includes('id = "escoffier-rail"') && manifestText.includes('capabilities = ["server-rpc"]'),
+        `Delivered plugin.toml missing expected escoffier-rail manifest content: ${manifestText.slice(0, 300)}`,
+      )
+
+      // 3. Official @opencode/client SDK contract (real production projectRail + Pass SQLite)
+      const railClient = client.rpc(RailRpc)
+      const sdkRes = await railClient.snapshot(
+        { query: "", offset: 0 },
+        { location: { directory: realProjectDir } },
+      )
+      assert.equal(sdkRes.total, 1)
+      assert.equal(sdkRes.cards.length, 1)
+      assert.equal(sdkRes.cards[0].id, "ord-smoke-1")
+      assert.ok(Array.isArray(sdkRes.stations) && sdkRes.stations.length === 1)
+      assert.equal(sdkRes.stations[0].id, "demo")
+      assert.equal(sdkRes.stations[0].status, "queued")
+      assert.equal(sdkRes.stations[0].queuedCount, 1)
+      assert.equal(sdkRes.stations[0].capacity, 1)
+      assert.deepEqual(sdkRes.settings, {
+        servedRetentionHours: 72,
+        autoRefreshSeconds: 20,
+        showAgent: true,
+        showElapsedTime: false,
+        highlightApprovals: true,
+      })
+      assert.equal(JSON.stringify(sdkRes).includes("must not leak brief"), false)
+
+      // 4. Direct HTTP call with location[directory] query param (GUI direct HTTP contract)
+      const directUrl = `${baseUrl}/api/rpc/escoffier.rail/snapshot?location%5Bdirectory%5D=${encodeURIComponent(realProjectDir)}`
+      const httpRes = await fetch(directUrl, {
+        method: "POST",
+        headers: {
+          ...headers,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ input: { query: "*", offset: 0 } }),
+      })
+      assert.equal(httpRes.status, 200, `Direct HTTP RPC failed: ${httpRes.status}`)
+      const httpJson = await httpRes.json()
+      assert.equal(httpJson.output.cards[0].id, "ord-smoke-1")
+
+      // 5. Malformed input rejected by live OpenCode server
+      await assert.rejects(
+        () =>
+          railClient.snapshot(
+            { query: "", offset: -5 },
+            { location: { directory: realProjectDir } },
+          ),
+        (err) => err?.type === "rpc.invalid_input" || err?.type === "invalid_input",
+      )
+
+      // 6. Unvalidated foreign location fails closed (never exposes validated location's RPC)
+      await assert.rejects(
+        () =>
+          railClient.snapshot(
+            { query: "", offset: 0 },
+            { location: { directory: realForeignDir } },
+          ),
+        (err) => err?.type === "rpc.unavailable" || err?.type === "rpc.method_not_found",
+      )
+    } finally {
+      proc.kill("SIGTERM")
+      await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL")
+          resolve()
+        }, 3_000)
+        proc.once("exit", () => {
+          clearTimeout(timer)
+          resolve()
+        })
+      })
+      fs.rmSync(base, { recursive: true, force: true })
+    }
+  },
+)

@@ -1,0 +1,425 @@
+import { ABOYEUR_AGENT_ID, STATION_AGENT_ID, clampString, isDirectSource } from "./constants.js"
+import { safeRealpath } from "./policy.js"
+
+function findRecord(snapshot, space, key) {
+  return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
+}
+
+function getSessionDirectory(session) {
+  const raw = session?.location?.directory ?? null
+  if (typeof raw !== "string" || raw.length === 0) return null
+  return safeRealpath(raw) ?? raw
+}
+
+function getSessionAgent(session) {
+  return typeof session?.agent === "string" && session.agent.length > 0 ? session.agent : null
+}
+
+function isRootSession(session) {
+  return session != null && (session.parentID === undefined || session.parentID === null)
+}
+
+/**
+ * Revalidates a persisted root session binding against live ctx.session.get.
+ * Never adopts a session by title; fails closed on missing/mismatched location, agent, root, or metadata.
+ */
+export async function revalidateBoundRoot({ ctx, binding, expectedRoot, expectedAgent }) {
+  if (!binding?.sessionID) {
+    return { ok: false, reason: "missing_binding" }
+  }
+  if (binding.root !== expectedRoot) {
+    return { ok: false, reason: "binding_root_mismatch" }
+  }
+  if (binding.agent !== expectedAgent) {
+    return { ok: false, reason: "binding_agent_mismatch" }
+  }
+
+  let session
+  try {
+    session = await ctx.session.get({ sessionID: binding.sessionID })
+  } catch {
+    return { ok: false, reason: "bound_session_missing" }
+  }
+  if (!session || session.id !== binding.sessionID) {
+    return { ok: false, reason: "bound_session_not_found" }
+  }
+  if (!isRootSession(session)) {
+    return { ok: false, reason: "bound_session_is_child" }
+  }
+  const sessionDir = getSessionDirectory(session)
+  if (!sessionDir || sessionDir !== expectedRoot) {
+    return { ok: false, reason: "bound_session_wrong_location", sessionDir, expectedRoot }
+  }
+  const currentAgent = getSessionAgent(session)
+  if (!currentAgent || currentAgent !== expectedAgent) {
+    return { ok: false, reason: "bound_session_switched_agent", currentAgent, expectedAgent }
+  }
+  if (session.metadata !== undefined && session.metadata !== null) {
+    if (
+      session.metadata.escoffierBinding !== undefined &&
+      session.metadata.escoffierBinding !== binding.key
+    ) {
+      return { ok: false, reason: "bound_session_metadata_binding_mismatch" }
+    }
+    if (
+      session.metadata.escoffierProfile !== undefined &&
+      session.metadata.escoffierProfile !== binding.profile
+    ) {
+      return { ok: false, reason: "bound_session_metadata_profile_mismatch" }
+    }
+  }
+
+  return { ok: true, session }
+}
+
+/**
+ * Ensures a unique long-lived root session binding exists for a station (or aboyeur job root).
+ * Strictly enforces location affinity: only the worker at expectedRoot may create or reuse it.
+ */
+export async function ensureBoundRoot({
+  ctx,
+  pass,
+  now,
+  bindingKey,
+  title,
+  expectedRoot,
+  expectedAgent,
+  profile,
+  workerId,
+}) {
+  const currentDir = safeRealpath(ctx.location?.directory) ?? ctx.location?.directory
+  if (currentDir !== expectedRoot) {
+    return { ok: false, reason: "wrong_location_for_binding", currentDir, expectedRoot }
+  }
+
+  const snap = await pass.read()
+  const existing = findRecord(snap, "binding", bindingKey)
+
+  if (existing?.data?.status === "ready") {
+    const check = await revalidateBoundRoot({
+      ctx,
+      binding: existing.data,
+      expectedRoot,
+      expectedAgent,
+    })
+    if (!check.ok) {
+      return { ok: false, reason: `rebind_required:${check.reason}`, binding: existing.data }
+    }
+    return { ok: true, sessionID: existing.data.sessionID, binding: existing.data, created: false }
+  }
+
+  if (existing?.data?.status === "binding") {
+    return { ok: false, reason: "binding_in_progress" }
+  }
+
+  // Reserve unique binding slot via CAS (version 0) before creating root session
+  const reserveRes = await pass.apply({
+    type: "put",
+    id: `binding:reserve:${bindingKey}:${workerId}`,
+    now: now(),
+    space: "binding",
+    key: bindingKey,
+    version: 0,
+    data: {
+      key: bindingKey,
+      profile,
+      root: expectedRoot,
+      agent: expectedAgent,
+      sessionID: null,
+      status: "binding",
+      worker: workerId,
+      boundAt: now(),
+    },
+  })
+
+  if (!reserveRes.ok) {
+    // Another worker reserved concurrently; re-read once
+    const retrySnap = await pass.read()
+    const latest = findRecord(retrySnap, "binding", bindingKey)
+    if (latest?.data?.status === "ready") {
+      const check = await revalidateBoundRoot({
+        ctx,
+        binding: latest.data,
+        expectedRoot,
+        expectedAgent,
+      })
+      if (!check.ok) return { ok: false, reason: `rebind_required:${check.reason}` }
+      return { ok: true, sessionID: latest.data.sessionID, binding: latest.data, created: false }
+    }
+    return { ok: false, reason: "binding_reservation_conflict", code: reserveRes.code }
+  }
+
+  // Create root session without parentID, binding native location and Escoffier metadata
+  let created
+  try {
+    created = await ctx.session.create({
+      title,
+      location: { directory: expectedRoot },
+      metadata: {
+        escoffierBinding: bindingKey,
+        escoffierProfile: profile,
+      },
+    })
+  } catch (err) {
+    return { ok: false, reason: "session_create_failed", message: String(err?.message ?? err) }
+  }
+
+  if (!created?.id || !isRootSession(created)) {
+    return { ok: false, reason: "created_session_not_root" }
+  }
+
+  try {
+    await ctx.session.switchAgent({ sessionID: created.id, agent: expectedAgent })
+  } catch (err) {
+    return { ok: false, reason: "session_switch_agent_failed", message: String(err?.message ?? err) }
+  }
+
+  const readyData = {
+    key: bindingKey,
+    profile,
+    root: expectedRoot,
+    agent: expectedAgent,
+    sessionID: created.id,
+    status: "ready",
+    worker: workerId,
+    boundAt: now(),
+  }
+
+  const commitRes = await pass.apply({
+    type: "put",
+    id: `binding:commit:${bindingKey}:${created.id}`,
+    now: now(),
+    space: "binding",
+    key: bindingKey,
+    version: reserveRes.value.version,
+    data: readyData,
+  })
+  if (!commitRes.ok) {
+    return { ok: false, reason: "binding_commit_failed", code: commitRes.code }
+  }
+
+  return { ok: true, sessionID: created.id, binding: readyData, created: true }
+}
+
+export function buildStationDispatchPrompt({ task, stationReg }) {
+  const { orderId, nodeId, source, brief } = task.payload
+  const reportOnly = isDirectSource(source)
+  const lines = [
+    `[ESCOFFIER DISPATCH]`,
+    `taskId: ${task.id}`,
+    `orderId: ${orderId}`,
+    `nodeId: ${nodeId}`,
+    `station: ${stationReg.id}`,
+    `source: ${source}`,
+    `mode: ${reportOnly ? "direct-report-only" : "station-delivery"}`,
+    `brief: ${clampString(brief, 2000)}`,
+    ``,
+    `Instructions:`,
+    reportOnly
+      ? `- Direct report-only investigation. Do not modify source files, do not create worktrees, do not call external providers.`
+      : `- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`,
+    `- Report progress and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
+    `- Outcomes: claimed | claim-conflict | worktree-ready | pr-open | done | failed.`,
+  ]
+  return lines.join("\n")
+}
+
+export async function submitQueuedStationPrompt({
+  ctx,
+  pass,
+  now,
+  task,
+  stationReg,
+  profile,
+  workerId,
+}) {
+  const bound = await ensureBoundRoot({
+    ctx,
+    pass,
+    now,
+    bindingKey: stationReg.id,
+    title: `escoffier:${stationReg.id}`,
+    expectedRoot: stationReg.root,
+    expectedAgent: STATION_AGENT_ID,
+    profile,
+    workerId,
+  })
+  if (!bound.ok) {
+    return { ok: false, stage: "binding", ...bound }
+  }
+
+  // Recheck lease fence right before I/O
+  const preSnap = await pass.read()
+  const currentTask = preSnap.tasks.find((t) => t.id === task.id)
+  if (!currentTask || currentTask.state !== "leased" || currentTask.fence !== task.fence || currentTask.until <= now()) {
+    return { ok: false, stage: "fence", reason: "stale_lease_before_prompt" }
+  }
+
+  const text = buildStationDispatchPrompt({ task, stationReg })
+  let receipt
+  try {
+    receipt = await ctx.session.prompt({
+      sessionID: bound.sessionID,
+      text,
+      delivery: "queue",
+      metadata: {
+        escoffierDispatchId: task.id,
+        orderId: task.payload.orderId,
+        nodeId: task.payload.nodeId,
+        stationId: stationReg.id,
+        fence: task.fence,
+      },
+    })
+  } catch (err) {
+    // Ambiguous submission failure: move to uncertain, NEVER auto-resend
+    await pass.apply({
+      type: "settle",
+      id: `settle:uncertain:${task.id}:${task.fence}`,
+      now: now(),
+      taskId: task.id,
+      fence: task.fence,
+      state: "uncertain",
+      due: null,
+      result: { reason: "prompt_submission_ambiguous", error: clampString(String(err?.message ?? err), 200) },
+    })
+    return { ok: false, stage: "prompt", reason: "prompt_submission_ambiguous" }
+  }
+
+  const sentAt = now()
+  const settleRes = await pass.apply({
+    type: "settle",
+    id: `settle:sent:${task.id}:${task.fence}`,
+    now: sentAt,
+    taskId: task.id,
+    fence: task.fence,
+    state: "sent",
+    due: null,
+    result: {
+      sessionID: bound.sessionID,
+      messageID: receipt?.id ?? receipt?.messageID ?? null,
+      sentAt,
+    },
+  })
+
+  if (!settleRes.ok) {
+    return { ok: false, stage: "settle", reason: "settle_sent_failed", code: settleRes.code }
+  }
+
+  // Replay any early terminal report persisted in `delivery` space before `sent` settled
+  const postSnap = await pass.read()
+  const delivery = findRecord(postSnap, "delivery", task.id)
+  if (delivery?.data?.earlyTerminal && (delivery.data.outcome === "done" || delivery.data.outcome === "failed")) {
+    await pass.apply({
+      type: "finish",
+      id: `finish:replay:${task.id}:${delivery.data.outcome}`,
+      now: now(),
+      taskId: task.id,
+      state: delivery.data.outcome,
+      result: {
+        outcome: delivery.data.outcome,
+        summary: delivery.data.summary ?? "",
+        ref: delivery.data.ref ?? null,
+        replayed: true,
+      },
+    })
+  }
+
+  return { ok: true, sessionID: bound.sessionID, task: settleRes.value }
+}
+
+/**
+ * Reconciles an uncertain station dispatch by inspecting durable delivery reports and
+ * authoritative exact-identity session metadata before calling pass `resolve`.
+ * Never uses substring matching, and never auto-requeues on absent/compacted context.
+ */
+export async function reconcileUncertainDispatch({ ctx, pass, now, task, stationReg }) {
+  const snap = await pass.read()
+  const delivery = findRecord(snap, "delivery", task.id)
+  if (
+    delivery?.data &&
+    delivery.data.taskId === task.id &&
+    delivery.data.stationId === stationReg.id &&
+    delivery.data.source === task.payload?.source &&
+    (delivery.data.outcome === "done" || delivery.data.outcome === "failed")
+  ) {
+    return pass.apply({
+      type: "resolve",
+      id: `resolve:report:${task.id}:${task.attempt}:${delivery.data.outcome}`,
+      now: now(),
+      taskId: task.id,
+      state: delivery.data.outcome,
+      result: {
+        outcome: delivery.data.outcome,
+        summary: delivery.data.summary ?? "",
+        ref: delivery.data.ref ?? null,
+        reconciledFrom: "delivery_report",
+      },
+    })
+  }
+
+  const binding = findRecord(snap, "binding", stationReg.id)
+  if (!binding?.data?.sessionID) {
+    // Missing binding is not authoritative proof of non-admission; remain uncertain for inspection
+    return { ok: false, code: "blocked", reason: "reconcile_blocked:missing_station_binding" }
+  }
+
+  const check = await revalidateBoundRoot({
+    ctx,
+    binding: binding.data,
+    expectedRoot: stationReg.root,
+    expectedAgent: STATION_AGENT_ID,
+  })
+  if (!check.ok) {
+    // Bound root is missing or switched; hold in uncertain for human inspection
+    return { ok: false, code: "blocked", reason: `reconcile_blocked:${check.reason}` }
+  }
+
+  let messages
+  try {
+    messages = await ctx.session.context({ sessionID: binding.data.sessionID })
+  } catch {
+    return { ok: false, code: "blocked", reason: "session_context_unavailable" }
+  }
+
+  const list = Array.isArray(messages) ? messages : Array.isArray(messages?.data) ? messages.data : []
+
+  // Require authoritative exact identity match on non-model-visible message metadata ONLY.
+  // Never match prompt text substrings (e.g., n1 vs n10) or untrusted message content.
+  const admitted = list.some((m) => {
+    const meta = m?.metadata
+    if (!meta || typeof meta !== "object") return false
+    if (meta.escoffierDispatchId !== task.id) return false
+    if (meta.stationId !== undefined && meta.stationId !== stationReg.id) return false
+    if (meta.orderId !== undefined && meta.orderId !== task.payload?.orderId) return false
+    if (meta.nodeId !== undefined && meta.nodeId !== task.payload?.nodeId) return false
+    return true
+  })
+
+  if (admitted) {
+    return pass.apply({
+      type: "resolve",
+      id: `resolve:admitted:${task.id}:${task.attempt}`,
+      now: now(),
+      taskId: task.id,
+      state: "sent",
+      result: { sessionID: binding.data.sessionID, reconciledFrom: "authoritative_session_metadata" },
+    })
+  }
+
+  // Absent or compacted context is NOT proof of non-admission; remain uncertain and never auto-requeue.
+  return { ok: false, code: "blocked", reason: "admission_unconfirmed_remain_uncertain" }
+}
+
+export async function ensureAboyeurRoot({ ctx, pass, now, jobEntry, profile, workerId }) {
+  return ensureBoundRoot({
+    ctx,
+    pass,
+    now,
+    bindingKey: `aboyeur:${jobEntry.job.id}`,
+    title: `escoffier:aboyeur:${jobEntry.job.id}`,
+    expectedRoot: jobEntry.root,
+    expectedAgent: ABOYEUR_AGENT_ID,
+    profile,
+    workerId,
+  })
+}
