@@ -1,0 +1,153 @@
+# The Rail
+
+[Handbook](../README.md) · Version 0.4.0 · Read-only board
+
+**The Rail** is a read-only Kanban and live **Stations** board over The Pass (`escoffier.rail` RPC). It displays **Orders**, **Cooking**, **Served** and **Stations** views in OpenCode Desktop (experimental GUI) and OpenCode Terminal (`/rail` plus sidebar). Viewing The Rail never approves proposals, dispatches work, changes schedules or edits ledger state.
+
+## Where it runs
+
+- **OpenCode Desktop 2.6.7 (experimental GUI):** Exported via `./gui-experimental` (`src/gui/plugin.toml`, contract `1.22`, plugin ID `escoffier-rail`). Connected OpenCode Desktop 2.6.7 fetches the GUI bundle from the active OpenCode 2.6.7 server via `/api/plugin/gui?id=escoffier&include=files` with the workspace `location` (not bare `include=files`). **Do not add the whole Escoffier server plugin to global `~/.config/opencode/opencode.json(c)`.** Keep the server plugin scoped to your registered standalone project on your trusted server.
+  1. Start your trusted OpenCode 2.6.7 server with the Escoffier server plugin configured in your registered project's `opencode.json` (see [Local setup](install.md#3-register-one-home-station)).
+  2. Connect OpenCode Desktop 2.6.7 to that trusted server and open the registered project root.
+  3. When Desktop prompts to enable **Escoffier Rail**, verify the trust prompt requests **`server-rpc` only** (never `server-write` or other privileged capabilities) and matches the expected plugin source.
+  4. Click **Open Rail** or **Stations** in the sidebar summary, or run **Escoffier: Toggle Rail** (`/rail`) or **Escoffier: Open Stations**. When the Desktop panel is filtered or in history mode, the sidebar labels it accordingly (`Escoffier Rail (Filtered)` / `Escoffier Rail (History)`).
+- **OpenCode Terminal (TUI):** Exported via `./tui` (`escoffier.tui`). Run `/rail` (aliases `/board`, `/orders`)—with an optional query such as `/rail *` or `/rail <text>`—to open the full read-only board. A collapsible **sidebar** summary (`sidebar.content`) shows live Rail counts independently from the `/rail` board's search, history or pagination state. Palette commands also include **Open Escoffier Rail**, **Toggle Escoffier Rail sidebar** and **Refresh Escoffier Rail**.
+- **No mobile support promised:** No mobile Rail support is promised (the Desktop panel also returns empty for `mobile` placement). From a paired mobile client, ask Head Chef for [`pass_status` or `pass_briefing`](tools.md#read-status) instead.
+
+### Static, native smoke vs live Desktop verification
+
+- **Verified statically and with simulated harnesses:** Package metadata, `./tui` and `./gui-experimental` exports, `src/gui/plugin.toml` (`contract = "1.22"`, `capabilities = ["server-rpc"]`, version `0.4.0`), deterministic Rail projection (orders and live Stations), fail-closed `escoffier.rail` RPC checks, and simulated Desktop GUI and Terminal TUI test suites.
+- **Verified with native OpenCode 2.6.7 smoke:** Packaged `escoffier.rail` RPC execution and server GUI bundle delivery via `/api/plugin/gui?id=escoffier&include=files` with `location`.
+- **Not exercised end to end:** Live OpenCode Desktop app rendering and live Desktop trust-prompt approval have not been exercised.
+
+### Trusted server boundary
+
+Both Desktop and Terminal views are thin read-only clients of the **Escoffier server plugin running on your trusted server**, where `policy.json`, station manifests and `pass.sqlite` live. The Rail never opens `pass.sqlite` directly, never bypasses server policy and never grants permissions. Every `escoffier.rail` `snapshot` call rechecks profile, location, server identity and policy revision on the server and fails closed on mismatch.
+
+## Read-only by design
+
+**The Rail has no approvals and no actions.** It cannot approve or reject proposals, dispatch orders, pause or resume schedules, claim tickets, cancel work or clean up worktrees.
+
+When `highlightApprovals` is `true`, The Rail highlights cards where `needsApproval` is `true` (backed by pending proposals with a reliable future `expiresAt`) so you know where your attention is needed. To act on a proposal, switch to the Head Chef conversation and complete the [independent consent flow](approvals.md). Viewing or focusing a card or station on The Rail is never approval. See [safety boundaries](safety.md#an-order-is-not-an-approval).
+
+## Columns, stages and privacy contract
+
+The Rail groups cards into three columns—`orders`, `cooking` and `served`—with these stages:
+
+| Column | Stages |
+|---|---|
+| `orders` | `awaiting-approval`, `queued` |
+| `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `reserved`, `waiting` |
+| `served` | `served` (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
+
+Selecting a card opens a read-only detail view limited strictly to the Rail privacy contract:
+
+- **Card fields:** `id`, `column`, `stage`, `stations`, `agent` (nullable), `createdAt`, `updatedAt`, `needsApproval`, `blocked` and `nodes`.
+- **Node fields:** `{id, station, state}` only.
+- **Omitted by privacy contract:** The Rail exposes **no sources, no task records, no dependency links, no slot holds and no agent or session bindings** (and no raw briefs, reports or secrets).
+
+Display options only control presentation of those fields: `showAgent` toggles the card's nullable `agent` value, `showElapsedTime` toggles elapsed duration from card timestamps, and `highlightApprovals` highlights cards with `needsApproval`. Detail views provide no mutation controls.
+
+## Live Stations
+
+The `escoffier.rail` snapshot also projects a read-only `stations` inventory seeded from validated policy and manifests (including idle stations), surfaced in OpenCode Desktop via the **Stations** tab (`Stations (N)`), the sidebar **Stations** button, and the **Escoffier: Open Stations** command.
+
+- **Station statuses:** `blocked`, `cooking`, `held`, `queued`, `idle` (sorted by urgency, then station ID).
+- **Station fields:** `id`, `status`, `agent` (nullable), `capacity` (nullable), `activeCount`, `queuedCount`, `needsApproval`, `blocked` and `active` assignments (`{orderId, nodeId, status, agent, updatedAt, needsApproval, blocked}`).
+- **Same privacy and read-only contract:** Stations expose no sources, task records, dependency links, session bindings, raw briefs or mutation controls.
+
+## Live board, searchable history and pagination
+
+- **Live board (empty query):** Displays active cards, **failures** (which stay visible in `cooking`), and recently **served** (successfully completed) cards within `servedRetentionHours`, using balanced column ordering across `orders`, `cooking` and `served`.
+- **Only successful completions are served; failures stay visible.** Failed orders are never placed in `served` and are never hidden by `servedRetentionHours`.
+- **Legacy retention (`updatedAt: null`):** Legacy served cards without a reliable `updatedAt` timestamp stay visible on the live board rather than being hidden by `servedRetentionHours`.
+- **Served retention only hides—it never purges.** `servedRetentionHours` is a display filter on the live board only. When a served card ages past the retention window, The Rail hides it from the live view; **no records are deleted, purged or compacted from `pass.sqlite`**. Older served cards remain durable in The Pass and accessible through history.
+- **Searchable history:** Enter `*` for full history across all columns regardless of `servedRetentionHours`, or enter a query (up to 256 characters) for case-insensitive substring matching on card `id`, `column`, `stage`, `agent`, `stations` and node `id`, `station` or `state`. **There is no source search**, because sources are not exposed by The Rail.
+- **Page size and page-local indicators:** Both live and history snapshots return at most **60 cards per page** (`offset` pagination). When results span multiple pages, approval and blocked indicator badges in both Desktop GUI and Terminal TUI reflect **page-local** counts for the currently loaded page.
+
+## Terminal keyboard shortcuts (`/rail`)
+
+| Keys | Action |
+|---|---|
+| `left` / `h`, `right` / `l` | Previous / next column |
+| `1`, `2`, `3` | Jump to `Orders`, `Cooking` or `Served` column |
+| `down` / `j`, `up` / `k` | Next / previous card |
+| `g` / `Shift+G` | First / last card in the current column |
+| `Enter` / `Space` | Open or close the selected card detail view |
+| `/` | Open search prompt |
+| `Shift+H` | Toggle full history (`*`) vs live board |
+| `c` | Clear search and return to the live board |
+| `[` / `PageUp`, `]` / `PageDown` | Previous / next page (60 cards per page) |
+| `r` | Manual refresh |
+| `Esc` / `q` | Close detail view, or exit the Rail board |
+
+## Refresh, stale indicator and errors
+
+- **Auto-refresh:** Controlled by `autoRefreshSeconds` (integers `5..300`, default `10`). A `0` interval is not accepted by configuration.
+- **Desktop GUI:** Tracks snapshot freshness against `asOf` and marks the board stale when `now - asOf` exceeds `max(autoRefreshSeconds * 2, 30)` seconds, shows offline state when the server disconnects, and displays explicit RPC errors.
+- **Terminal TUI:** Shows `Syncing…` during refreshes and marks the board `STALE` with the last successful refresh timestamp (`last ok …`) when refreshes are delayed or fail, while keeping the last snapshot visible alongside the error message. The live sidebar tracks live counts independently of the `/rail` board's search or history view.
+- **Server errors:** When the Escoffier server plugin is unloaded, denied by policy (`policy_denied`), unavailable (`unavailable`), or rejects bad input (`invalid_input`), The Rail shows the error rather than silently presenting an empty board.
+
+Stale and error states never mutate The Pass, never retry side effects and never prove that an order succeeded or stopped. Check your OpenCode server status and [troubleshooting and recovery](recovery.md).
+
+## Configure The Rail
+
+The `rail` object is **optional** in standalone plugin configuration (`opencode.json` under `plugins[].options.rail`). Omitting `rail` uses all five defaults below.
+
+| Key | Type and range | Default | Meaning |
+|---|---|---|---|
+| `servedRetentionHours` | integer `1..8760` | `24` | Hours successfully completed (served) cards with a reliable `updatedAt` stay visible on the live board before hiding into history only (no purge; failures and legacy `updatedAt: null` cards stay visible). |
+| `autoRefreshSeconds` | integer `5..300` | `10` | Automatic live-board refresh interval in seconds. |
+| `showAgent` | boolean | `true` | Show the card's nullable `agent` field when present (never session or station bindings). |
+| `showElapsedTime` | boolean | `true` | Show elapsed duration for active and recent cards. |
+| `highlightApprovals` | boolean | `true` | Visually highlight cards where `needsApproval` is `true` (read-only indicator). |
+
+### Standalone plugin `options.rail` (`opencode.json`)
+
+Place the optional `rail` object inside the Escoffier plugin's `options`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [{
+    "package": "/opt/escoffier",
+    "options": {
+      "profile": "home",
+      "stations": [".opencode/stations/demo.json"],
+      "mode": "observe",
+      "jobs": [],
+      "catalog": [],
+      "memory": false,
+      "slack": { "enabled": false, "team": null, "channels": [] },
+      "rail": {
+        "servedRetentionHours": 24,
+        "autoRefreshSeconds": 10,
+        "showAgent": true,
+        "showElapsedTime": true,
+        "highlightApprovals": true
+      }
+    }
+  }]
+}
+```
+
+`servedRetentionHours` accepts integers `1` through `8760` (one hour to one year); `autoRefreshSeconds` accepts integers `5` through `300` (five seconds to five minutes). Non-integers, out-of-range values and unknown keys are rejected. These settings control display only; they never widen permissions, intake mode or approval authority.
+
+OpenCode watches `opencode.json(c)` and reloads configuration on save (use `/reload` to force a refresh). In Desktop, updating plugin files triggers a capability re-approval prompt.
+
+## Set up The Rail
+
+1. Clone a reviewed **0.4.0** checkout of `patrick-leb/escoffier` and run `npm ci --ignore-scripts`.
+2. Optionally add `options.rail` to the Escoffier plugin entry in your registered project's `opencode.json` (see [Local setup](install.md#3-register-one-home-station)). Do not add the server plugin to global `~/.config/opencode/opencode.json(c)`.
+3. Run `/reload` (or launch `opencode --standalone` in the registered project). Open `/rail` in Terminal, or connect OpenCode Desktop 2.6.7 to that server, verify the `server-rpc`-only trust prompt, and click **Open Rail** or **Stations**.
+
+## Upgrade and rollback
+
+Policy version remains `1` and Pass schema remains `1`. Because `rail` is optional, an existing `opencode.json` continues to work with default Rail settings after upgrading to 0.4.0.
+
+1. Finish or pause active work and reconcile any outstanding orders, worktrees or pending approvals.
+2. Back up your private state directory (`$OPENCODE_KITCHEN_HOME/escoffier/<profile>`, including `pass.sqlite`, SQLite sidecars, policy and station boards).
+3. Update the checkout to a reviewed **0.4.0** commit, run `npm ci --ignore-scripts`, optionally add `options.rail` to `opencode.json`, and run `/reload`.
+4. To roll back, restore the previous reviewed checkout and `opencode.json` (removing `options.rail` if added) and run `/reload`. Because Pass schema remains `1` and The Rail is read-only, rolling back does not require modifying `pass.sqlite`.
+
+**Next:** [Configuration reference](configuration.md) · [Conversation tools](tools.md#read-status) · [Safety boundaries](safety.md#an-order-is-not-an-approval)
