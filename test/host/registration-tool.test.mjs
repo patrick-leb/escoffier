@@ -475,3 +475,271 @@ test("pass_register_project denies non-Head agents and non-HQ Home locations", a
     sb.cleanup()
   }
 })
+
+test("pass_register_project awaits delayed correlated permission.replied and ignores unrelated replies", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { hqDir, dbPath } = setupHomeHq(sb)
+    const targetRepo = createLocalGitRepo(sb.base, "delayed-reply")
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: hqDir,
+      options: { profile: "home", stations: [".opencode/stations/hq-demo.json"] },
+      permissionBehavior: "once",
+    })
+
+    // Override assert to deliver permission.asked and correlated permission.replied asynchronously
+    // AFTER assert resolves, with an unrelated reply in between.
+    ctx.permission.assert = async (input) => {
+      ctx.__test.permissionAsserts.push(input)
+      const evalEvent = {
+        sessionID: input.sessionID,
+        agent: input.agent,
+        action: input.action,
+        resources: [...(input.resources ?? [])],
+        metadata: input.metadata,
+        source: input.source,
+        effect: "allow",
+        message: undefined,
+      }
+      for (const h of ctx.__test.permissionEvaluateHooks) {
+        await h(evalEvent)
+      }
+      if (evalEvent.effect !== "ask") {
+        throw new Error(`Expected ask effect, got ${evalEvent.effect}`)
+      }
+      setTimeout(() => {
+        ctx.__test.emitEvent({
+          type: "permission.asked",
+          data: {
+            id: "per_delayed_1",
+            sessionID: input.sessionID,
+            action: input.action,
+            resources: [...(input.resources ?? [])],
+            save: input.save ?? [],
+            metadata: input.metadata,
+          },
+        })
+        // Unrelated reply for a different requestID must be ignored
+        ctx.__test.emitEvent({
+          type: "permission.replied",
+          data: { sessionID: input.sessionID, requestID: "per_other_999", reply: "always" },
+        })
+        // Unrelated reply for a different sessionID must be ignored
+        ctx.__test.emitEvent({
+          type: "permission.replied",
+          data: { sessionID: "ses-other", requestID: "per_delayed_1", reply: "reject" },
+        })
+        setTimeout(() => {
+          ctx.__test.emitEvent({
+            type: "permission.replied",
+            data: { sessionID: input.sessionID, requestID: "per_delayed_1", reply: "once" },
+          })
+        }, 30)
+      }, 20)
+    }
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      permissionReplyTimeoutMs: 500,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const res = await ctx.__test.invokeTool(
+      "pass_register_project",
+      { path: targetRepo, product: "Delayed Reply", station: "delayed-reply", area: "main" },
+      { agent: "head-chef", sessionID: "ses-delayed-1" },
+    )
+    assert.equal(res.ok, true)
+    assert.equal(res.registered, true)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("pass_register_project fails closed on bounded timeout when correlated permission.replied never arrives", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { hqDir, dbPath } = setupHomeHq(sb)
+    const targetRepo = createLocalGitRepo(sb.base, "timeout-repo")
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: hqDir,
+      options: { profile: "home", stations: [".opencode/stations/hq-demo.json"] },
+      permissionBehavior: "once",
+    })
+
+    ctx.permission.assert = async (input) => {
+      const evalEvent = {
+        sessionID: input.sessionID,
+        agent: input.agent,
+        action: input.action,
+        resources: [...(input.resources ?? [])],
+        metadata: input.metadata,
+        source: input.source,
+        effect: "allow",
+        message: undefined,
+      }
+      for (const h of ctx.__test.permissionEvaluateHooks) {
+        await h(evalEvent)
+      }
+      ctx.__test.emitEvent({
+        type: "permission.asked",
+        data: {
+          id: "per_timeout_1",
+          sessionID: input.sessionID,
+          action: input.action,
+          resources: [...(input.resources ?? [])],
+          save: input.save ?? [],
+        },
+      })
+      // Never emit correlated permission.replied
+    }
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      permissionReplyTimeoutMs: 60,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const res = await ctx.__test.invokeTool(
+      "pass_register_project",
+      { path: targetRepo, product: "Timeout Repo", station: "timeout-repo", area: "main" },
+      { agent: "head-chef", sessionID: "ses-timeout-1" },
+    )
+    assert.equal(res.ok, false)
+    assert.equal(res.code, "denied")
+    assert.equal(res.reason, "registration_reply_timeout")
+    assert.equal(res.registered, false)
+
+    const status = await ctx.__test.invokeTool("pass_status", {}, { agent: "head-chef", sessionID: "ses-timeout-1" })
+    assert.equal(status.stations.some((s) => s.id === "timeout-repo"), false)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("pass_register_project reloads and intersects policy before commit to deny mid-approval edits", async () => {
+  const scenarios = [
+    {
+      name: "policy.json modified mid-approval",
+      mutate({ sb, hqDir }) {
+        writePrivatePolicy(sb.kitchenHome, "home", {
+          version: 1,
+          profile: "home",
+          headRoot: hqDir,
+          mode: "observe",
+          memory: false,
+          locations: [
+            {
+              root: hqDir,
+              stations: [
+                {
+                  id: "hq-demo",
+                  manifest: ".opencode/stations/hq-demo.json",
+                  forgeRepo: "example/hq-demo",
+                  jiraSite: null,
+                  legacy: {},
+                },
+              ],
+            },
+          ],
+          jobs: [],
+          catalog: [{ product: "HQ Suite", area: "ops", station: "hq-demo", requires: [] }],
+          jiraReadTools: [],
+          slack: { enabled: false, team: null, channels: [] },
+        })
+      },
+    },
+    {
+      name: "policy.json permissions loosened mid-approval",
+      mutate({ sb }) {
+        const policyPath = path.join(sb.kitchenHome, "escoffier", "home", "policy.json")
+        fs.chmodSync(policyPath, 0o644)
+      },
+    },
+    {
+      name: "station manifest edited mid-approval",
+      mutate({ hqDir }) {
+        writeStationManifest(
+          hqDir,
+          ".opencode/stations/hq-demo.json",
+          createDemoManifest("hq-demo", hqDir, { maxConcurrentWorktrees: 2 }),
+        )
+      },
+    },
+    {
+      name: "ctx.options widened mid-approval",
+      mutate({ ctx }) {
+        ctx.options.mode = "auto"
+      },
+    },
+  ]
+
+  for (const sc of scenarios) {
+    const sb = makeTempSandbox()
+    let pass = null
+    let cleanup = null
+    try {
+      const { hqDir, dbPath } = setupHomeHq(sb)
+      const targetRepo = createLocalGitRepo(sb.base, "mid-edit-repo")
+      pass = await openPass({ file: dbPath, profile: "home" })
+      const ctx = createFakeCtx({
+        directory: hqDir,
+        options: { profile: "home", stations: [".opencode/stations/hq-demo.json"], mode: "observe" },
+        permissionBehavior: "once",
+      })
+
+      const origAssert = ctx.permission.assert.bind(ctx.permission)
+      ctx.permission.assert = async (input) => {
+        sc.mutate({ sb, hqDir, ctx })
+        return origAssert(input)
+      }
+
+      cleanup = await start(ctx, {
+        pass,
+        service,
+        product,
+        now: () => 1_700_000_000_000,
+        kitchenHome: sb.kitchenHome,
+        disableTimer: true,
+        disableEventLoop: true,
+      })
+
+      const res = await ctx.__test.invokeTool(
+        "pass_register_project",
+        { path: targetRepo, product: "Mid Edit Repo", station: "mid-edit-repo", area: "main" },
+        { agent: "head-chef", sessionID: "ses-mid-edit" },
+      )
+      assert.equal(res.ok, false, sc.name)
+      assert.equal(res.code, "stale", sc.name)
+      assert.equal(res.reason, "policy_changed_before_commit", sc.name)
+      assert.equal(res.registered, false, sc.name)
+
+      const regPath = path.join(sb.kitchenHome, "escoffier", "home", "registrations.json")
+      assert.equal(fs.existsSync(regPath), false, `${sc.name}: must not persist`)
+    } finally {
+      if (cleanup) await cleanup()
+      if (pass) await pass.close()
+      sb.cleanup()
+    }
+  }
+})

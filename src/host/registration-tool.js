@@ -1,3 +1,4 @@
+import os from "node:os"
 import path from "node:path"
 import { REGISTER_CONSENT_ACTION } from "./agents.js"
 import {
@@ -9,6 +10,7 @@ import {
   isPlainObject,
   isSafeId,
 } from "./constants.js"
+import { loadAndIntersectPolicy, safeRealpath } from "./policy.js"
 
 const ALLOWED_INPUT_KEYS = new Set(["path", "product", "station", "area"])
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
@@ -16,6 +18,7 @@ const MAX_PATH_LEN = 1024
 const MAX_PRODUCT_LEN = 128
 const MAX_AREA_LEN = 64
 const SHORT_DIGEST_LEN = 12
+const DEFAULT_PERMISSION_REPLY_WAIT_MS = 2_000
 
 let cachedRegistrationsModulePromise = null
 
@@ -283,6 +286,7 @@ async function confirmViaPermission({
   summary,
   source,
   signal,
+  replyTimeoutMs,
 }) {
   if (
     typeof ctx?.permission?.assert !== "function" ||
@@ -299,6 +303,17 @@ async function confirmViaPermission({
   const combinedSignal = signal ? AbortSignal.any([controller.signal, signal]) : controller.signal
   const askedRequestIds = new Set()
   let observedReply = null
+  let replySettled = false
+  let resolveReply = null
+  const replyPromise = new Promise((resolve) => {
+    resolveReply = resolve
+  })
+  const settleReply = (reply) => {
+    if (replySettled) return
+    replySettled = true
+    observedReply = reply
+    resolveReply({ settled: true, reply })
+  }
 
   const streamTask = (async () => {
     try {
@@ -323,12 +338,13 @@ async function confirmViaPermission({
         } else if (ev?.type === "permission.replied") {
           const d = ev.data
           if (d?.sessionID === sessionID && askedRequestIds.has(d?.requestID)) {
-            observedReply = d.reply
+            settleReply(d.reply)
+            break
           }
         }
       }
     } catch {
-      // Aborted after assert settles
+      // Aborted or stream closed
     }
   })()
 
@@ -365,7 +381,36 @@ async function confirmViaPermission({
     }
   }
 
-  await Promise.resolve()
+  const timeoutMs =
+    typeof replyTimeoutMs === "number" && Number.isFinite(replyTimeoutMs) && replyTimeoutMs > 0
+      ? replyTimeoutMs
+      : DEFAULT_PERMISSION_REPLY_WAIT_MS
+
+  let timedOut = false
+  if (!replySettled && !signal?.aborted) {
+    let timer = null
+    let onAbort = null
+    const waitOutcome = new Promise((resolve) => {
+      timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs)
+      if (typeof timer.unref === "function") timer.unref()
+      if (signal) {
+        onAbort = () => resolve({ aborted: true })
+        signal.addEventListener("abort", onAbort, { once: true })
+      }
+    })
+    try {
+      const outcome = await Promise.race([
+        replyPromise,
+        streamTask.then(() => ({ streamEnded: true })),
+        waitOutcome,
+      ])
+      timedOut = outcome?.timedOut === true
+    } finally {
+      if (timer) clearTimeout(timer)
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort)
+    }
+  }
+
   controller.abort()
   await streamTask.catch(() => {})
 
@@ -378,7 +423,17 @@ async function confirmViaPermission({
   if (!evaluated) {
     return { ok: false, code: "denied", reason: "register_evaluate_hook_bypassed" }
   }
-  if (askedRequestIds.size === 0 || observedReply !== "once") {
+  if (askedRequestIds.size === 0) {
+    return { ok: false, code: "denied", reason: "registration_auto_allowed_forbidden" }
+  }
+  if (observedReply === null) {
+    return {
+      ok: false,
+      code: "denied",
+      reason: timedOut ? "registration_reply_timeout" : "registration_auto_allowed_forbidden",
+    }
+  }
+  if (observedReply !== "once") {
     return { ok: false, code: "denied", reason: "registration_auto_allowed_forbidden" }
   }
   return { ok: true, channel: "permission" }
@@ -528,6 +583,8 @@ async function confirmViaForm({
 }
 
 export function createRegisterProjectTool({ ctx, state, now, kitchenHome, deps = {} }) {
+  const installedProfile = deps.installedProfile ?? deps.env?.ESCOFFIER_PROFILE ?? null
+  const homeDir = deps.homeDir ?? os.homedir()
   return {
     name: REGISTER_PROJECT_TOOL,
     description:
@@ -641,6 +698,7 @@ export function createRegisterProjectTool({ ctx, state, now, kitchenHome, deps =
             summary,
             source: toolSource,
             signal: context.signal,
+            replyTimeoutMs: deps.permissionReplyTimeoutMs,
           })
         : await confirmViaForm({
             ctx,
@@ -662,18 +720,38 @@ export function createRegisterProjectTool({ ctx, state, now, kitchenHome, deps =
       if (context?.signal?.aborted) {
         return jsonContent({ ok: false, code: "denied", reason: "registration_cancelled", registered: false })
       }
+      const expectedDir = policy.canonicalDir
       if (
         !state.policy?.ok ||
         state.policy.profile !== "home" ||
         !state.policy.isHeadLocation ||
-        state.policy.policyRev !== policyRev
+        !state.enabledAgents?.[HEAD_AGENT_ID] ||
+        state.policy.policyRev !== policyRev ||
+        safeRealpath(ctx?.location?.directory) !== expectedDir
+      ) {
+        return jsonContent({ ok: false, code: "stale", reason: "policy_changed_before_commit", registered: false })
+      }
+
+      const recheck = loadAndIntersectPolicy({
+        options: ctx?.options ?? {},
+        locationDirectory: ctx?.location?.directory,
+        installedProfile,
+        kitchenHome,
+        homeDir,
+      })
+      if (
+        !recheck.ok ||
+        recheck.profile !== "home" ||
+        !recheck.isHeadLocation ||
+        recheck.canonicalDir !== expectedDir ||
+        recheck.policyRev !== policyRev
       ) {
         return jsonContent({ ok: false, code: "stale", reason: "policy_changed_before_commit", registered: false })
       }
 
       let committed
       try {
-        committed = api.commitRegistration({ ...regArgs, digest })
+        committed = api.commitRegistration({ ...regArgs, policy: recheck, digest })
       } catch (err) {
         const message = safeErrorMessage(err)
         return jsonContent({
