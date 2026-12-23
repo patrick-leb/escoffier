@@ -748,6 +748,7 @@ export function intersectProjectOptions(policy, options, canonicalDir) {
       isHeadLocation,
       mode: effectiveMode,
       memory: effectiveMemory,
+      locationRoots: policy.locations.map((loc) => loc.root),
       stationsById: policy.stationsById,
       localRegisteredStationIds: new Set(localRegistered.map((s) => s.id)),
       activeLocalStationIds,

@@ -2,19 +2,27 @@ import {
   ABOYEUR_AGENT_ID,
   HEAD_AGENT_ID,
   HEAD_TOOLS,
+  HOME_HEAD_TOOLS,
   SOUS_AGENT_ID,
   STATION_AGENT_ID,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
+import { listAvailableModels, validateModelRef } from "./settings.js"
 
 const HEAD_SYSTEM_PROMPT = [
   "You are Head Chef, the conversational coordinator for Escoffier.",
   "Answer general questions directly as ordinary conversation, even when unrelated to Escoffier.",
   "Unless the user clearly requests the action, do not create an order, call pass_* tools, write to memory, escalate to sous-chef, or dispatch a station for these questions.",
   "If you need unavailable tools to verify current facts, say what you cannot verify rather than guessing.",
-  "For coordination requests, summarize state, draft plans, surface decisions, and consult sous-chef only on ambiguous scope or trade-offs.",
+  "For coordination requests, summarize state, draft plans, surface decisions, inspect or propose kitchen settings changes via pass_settings, and consult sous-chef only on ambiguous scope or trade-offs.",
   "You never edit source files, never run shell commands, never call providers directly, and never approve your own proposals.",
-  "All dispatch and schedule changes require explicit verified human consent.",
+  "All dispatch, schedule, and settings changes require explicit verified human consent.",
+].join(" ")
+
+const HEAD_HOME_REGISTRATION_PROMPT = [
+  "On Home HQ, when the user explicitly asks to add or register a local git project as a product or station, call pass_register_project with the user's explicit absolute path and product display name (preserving apostrophes and punctuation, plus optional station slug and area) so Escoffier can confirm observe-mode metadata-only registration through the native interactive prompt—do not refuse valid Home HQ registration requests.",
+  "Never guess what 'this repo' means at HQ: if the user says 'add this repo as a station' or omits an explicit absolute path or product name, ask for the exact absolute local git path and product name before calling pass_register_project.",
+  "Project registration via pass_register_project is observe-mode metadata only: it never dispatches work, creates grants/bindings/jobs/plans, runs shell commands, or modifies the target repository.",
 ].join(" ")
 
 const SOUS_SYSTEM_PROMPT = [
@@ -31,6 +39,7 @@ const ABOYEUR_SYSTEM_PROMPT = [
 ].join(" ")
 
 export const CONSENT_ACTION = "escoffier_consent"
+export const REGISTER_CONSENT_ACTION = "escoffier_register_project"
 
 export function buildAgentPermissions(allowedRules, askRules = []) {
   return [
@@ -93,6 +102,9 @@ export function verifyEffectivePermissions(permissions, expectedAllowKeys, expec
 
 export function getAllowedToolsForAgent(agentId, policy) {
   if (agentId === HEAD_AGENT_ID) {
+    if (policy?.ok && policy.profile === "home" && policy.isHeadLocation) {
+      return new Set(HOME_HEAD_TOOLS)
+    }
     return new Set(HEAD_TOOLS)
   }
   if (agentId === SOUS_AGENT_ID) {
@@ -155,13 +167,21 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
 
   const policy = state.policy
   const canRegisterHead = Boolean(policy?.ok && policy.isHeadLocation)
+  const canRegisterProjects = Boolean(canRegisterHead && policy.profile === "home")
   const canRegisterAboyeur = await canGrantJira(policy, verifyJiraScope)
 
+  const headToolsForProfile = canRegisterProjects ? HOME_HEAD_TOOLS : HEAD_TOOLS
   const headAllowedRules = [
-    ...HEAD_TOOLS.map((action) => ({ action, resource: "*" })),
+    ...headToolsForProfile.map((action) => ({ action, resource: "*" })),
     { action: "subagent", resource: SOUS_AGENT_ID },
   ]
-  const headAskRules = [{ action: CONSENT_ACTION, resource: "*" }]
+  const headAskRules = [
+    { action: CONSENT_ACTION, resource: "*" },
+    ...(canRegisterProjects ? [{ action: REGISTER_CONSENT_ACTION, resource: "*" }] : []),
+  ]
+  const headSystemPrompt = canRegisterProjects
+    ? `${HEAD_SYSTEM_PROMPT} ${HEAD_HOME_REGISTRATION_PROMPT}`
+    : HEAD_SYSTEM_PROMPT
   const sousAllowedRules = []
   const aboyeurAllowedRules = canRegisterAboyeur
     ? [
@@ -170,15 +190,65 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       ]
     : []
 
+  // Validate persisted model overrides against current host model availability at startup
+  const invalidPersistedModels = new Set()
+  state.invalidPersistedModels = invalidPersistedModels
+  const startupModels = state.settings?.models ?? {}
+  if (Object.keys(startupModels).length > 0) {
+    const modelsRes = await listAvailableModels(ctx)
+    if (!modelsRes.ok) {
+      verificationErrors.models = modelsRes.reason
+      for (const agentId of Object.keys(startupModels)) {
+        invalidPersistedModels.add(agentId)
+      }
+    } else {
+      for (const [agentId, rawRef] of Object.entries(startupModels)) {
+        const parsed = validateModelRef(rawRef)
+        if (!parsed.ok) {
+          invalidPersistedModels.add(agentId)
+          verificationErrors[`model:${agentId}`] = parsed.reason
+          continue
+        }
+        const match = modelsRes.models.find(
+          (m) => m.providerID === parsed.providerID && m.id === parsed.modelID,
+        )
+        if (!match) {
+          invalidPersistedModels.add(agentId)
+          verificationErrors[`model:${agentId}`] = "model_not_available"
+          continue
+        }
+        if (parsed.variant !== null && !match.variants.includes(parsed.variant)) {
+          invalidPersistedModels.add(agentId)
+          verificationErrors[`model:${agentId}`] = "model_variant_not_available"
+        }
+      }
+    }
+  }
+
   const reg = await ctx.agent.transform((editor) => {
+    const configuredModels = state.settings?.models ?? {}
+    const applyConfiguredModel = (agentId, agent) => {
+      if (invalidPersistedModels.has(agentId)) return
+      const rawRef = configuredModels[agentId]
+      if (typeof rawRef !== "string") return
+      const parsed = validateModelRef(rawRef)
+      if (!parsed.ok) return
+      agent.model = {
+        providerID: parsed.providerID,
+        id: parsed.modelID,
+        ...(parsed.variant ? { variant: parsed.variant } : {}),
+      }
+    }
+
     if (canRegisterHead) {
       editor.update(HEAD_AGENT_ID, (agent) => {
         agent.name = "Head Chef"
         agent.description = "Conversational Escoffier coordinator for multi-station status, plans, briefings, and consent-gated dispatches."
         agent.mode = "primary"
         agent.hidden = false
-        agent.system = HEAD_SYSTEM_PROMPT
+        agent.system = headSystemPrompt
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(headAllowedRules, headAskRules)]
+        applyConfiguredModel(HEAD_AGENT_ID, agent)
       })
 
       editor.update(SOUS_AGENT_ID, (agent) => {
@@ -188,6 +258,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         agent.hidden = false
         agent.system = SOUS_SYSTEM_PROMPT
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(sousAllowedRules)]
+        applyConfiguredModel(SOUS_AGENT_ID, agent)
       })
     }
 
@@ -199,7 +270,17 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         agent.hidden = true
         agent.system = ABOYEUR_SYSTEM_PROMPT
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(aboyeurAllowedRules)]
+        applyConfiguredModel(ABOYEUR_AGENT_ID, agent)
       })
+    }
+
+    for (const agentId of Object.keys(configuredModels)) {
+      if (agentId === HEAD_AGENT_ID || agentId === SOUS_AGENT_ID || agentId === ABOYEUR_AGENT_ID) continue
+      if (typeof editor.get === "function" && editor.get(agentId)) {
+        editor.update(agentId, (agent) => {
+          applyConfiguredModel(agentId, agent)
+        })
+      }
     }
   })
   registrations.push(reg)
@@ -306,7 +387,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
           }
           return
         }
-        if (!HEAD_TOOLS.includes(toolName)) {
+        if (!headToolsForProfile.includes(toolName)) {
           throw new Error(`Denied: ${HEAD_AGENT_ID} cannot execute tool ${toolName}`)
         }
         return
@@ -324,7 +405,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       }
 
       // Non-Escoffier agents cannot invoke Escoffier Head or Aboyeur tools
-      if (HEAD_TOOLS.includes(toolName) || toolName === "pass_intake_report") {
+      if (HOME_HEAD_TOOLS.includes(toolName) || toolName === "pass_intake_report") {
         throw new Error(`Denied: agent ${agentId} cannot invoke ${toolName}`)
       }
       if (toolName === "pass_report" && agentId !== STATION_AGENT_ID) {
@@ -334,26 +415,44 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     registrations.push(beforeReg)
   }
 
-  // Enforce forced-ask permission hook for escoffier_consent so global allow-all or saved approvals
-  // can NEVER silently auto-allow a consent check.
+  // Enforce forced-ask permission hook for escoffier_consent and escoffier_register_project
+  // so global allow-all or saved approvals can NEVER silently auto-allow a prompt.
   state.consentEvaluateHookInstalled = false
   state.consentEvaluations = new Set()
+  state.registerEvaluateHookInstalled = false
+  state.registerEvaluations = new Set()
   if (typeof ctx.permission?.hook === "function") {
     const permReg = await ctx.permission.hook("evaluate", (event) => {
-      if (event?.action !== CONSENT_ACTION) return
-      // Never allow accidental auto-allow; always force interactive "ask"
-      event.effect = "ask"
-      if (typeof event.metadata?.summary === "string") {
-        event.message = event.metadata.summary
+      if (event?.action === CONSENT_ACTION) {
+        // Never allow accidental auto-allow; always force interactive "ask"
+        event.effect = "ask"
+        if (typeof event.metadata?.summary === "string") {
+          event.message = event.metadata.summary
+        }
+        const proposalId = event.resources?.[0]
+        const digest = event.resources?.[1]
+        if (event.sessionID && proposalId && digest) {
+          state.consentEvaluations.add(`${event.sessionID}:${proposalId}:${digest}`)
+        }
+        return
       }
-      const proposalId = event.resources?.[0]
-      const digest = event.resources?.[1]
-      if (event.sessionID && proposalId && digest) {
-        state.consentEvaluations.add(`${event.sessionID}:${proposalId}:${digest}`)
+      if (event?.action === REGISTER_CONSENT_ACTION) {
+        // Never allow accidental auto-allow or saved approvals for project registration
+        event.effect = "ask"
+        if (typeof event.metadata?.summary === "string") {
+          event.message = event.metadata.summary
+        }
+        const digest = event.resources?.[0]
+        const station = event.resources?.[1]
+        const root = event.resources?.[2]
+        if (event.sessionID && digest && station && root) {
+          state.registerEvaluations.add(`${event.sessionID}:${digest}:${station}:${root}`)
+        }
       }
     })
     registrations.push(permReg)
     state.consentEvaluateHookInstalled = true
+    state.registerEvaluateHookInstalled = true
   }
 
   return { registrations, enabledAgents, verificationErrors }

@@ -1629,3 +1629,55 @@ test("regression: queued-only stations label 'in Pass' (not 'reserved') and 256+
 
   host.dispose()
 })
+
+test("regression: unwraps { output } RPC envelope for valid snapshots and surfaces errors for invalid wrapped payloads", async () => {
+  const nowMs = 1_700_000_002_000
+  const host = createMockGuiHost({
+    routedSession: { id: "s1", serverId: "local", directory: "/work/valid" },
+    rpcHandler: async (_rpcId, _method, _input, options) => {
+      if (options.directory === "/work/invalid") {
+        return { ok: true, status: 200, json: { output: { asOf: "bad" } } }
+      }
+      return { ok: true, status: 200, json: { output: makeSnapshot({ asOf: nowMs }) } }
+    },
+  })
+
+  setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => nowMs })
+  await flushMicrotasks()
+
+  const panelSpec = host.contributions.panels.get("rail")
+  const view = createMockView()
+
+  // Valid wrapped response loads cleanly
+  const validTree = panelSpec.render(view, {
+    sessionId: "s1",
+    directory: "/work/valid",
+    active: true,
+    placement: "side",
+    width: 900,
+    height: 700,
+  })
+  assert.equal(findByKey(validTree, "rail-error"), null)
+  assert.ok(findByKey(validTree, "rail-kanban-board"))
+  const validTexts = collectText(validTree)
+  assert.ok(validTexts.includes("ORD-1"))
+  assert.ok(validTexts.includes("ORD-2"))
+  assert.ok(validTexts.includes("ORD-3"))
+
+  // Invalid wrapped response fails cleanly with validation error
+  host.setRoutedSession({ id: "s2", serverId: "local", directory: "/work/invalid" })
+  await flushMicrotasks()
+
+  const invalidTree = panelSpec.render(view, {
+    sessionId: "s2",
+    directory: "/work/invalid",
+    active: true,
+    placement: "side",
+    width: 900,
+    height: 700,
+  })
+  assert.ok(findByKey(invalidTree, "rail-error"))
+  assert.ok(collectText(invalidTree).includes("Snapshot missing valid asOf timestamp"))
+
+  host.dispose()
+})

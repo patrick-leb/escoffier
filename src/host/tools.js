@@ -12,6 +12,7 @@ import {
   canonicalJson,
   clampString,
   hasExactKeys,
+  hasOnlyAllowedKeys,
   isDirectSource,
   isPlainObject,
   isSafeId,
@@ -19,7 +20,19 @@ import {
 } from "./constants.js"
 import { collectProfileOccupancy } from "./board.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
+import {
+  buildPreviewCatalog,
+  buildProductsSummary,
+  createRegisterProjectTool,
+  loadDynamicRegistrations,
+} from "./registration-tool.js"
 import { revalidateBoundRoot } from "./sessions.js"
+import {
+  applySettingsChanges,
+  getEffectiveSettings,
+  listAvailableModels,
+  validateSettingsChanges,
+} from "./settings.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
 const INTAKE_ITEM_KEYS = ["source", "provider", "revision", "eligible"]
@@ -152,6 +165,8 @@ export async function registerTools({
   worker,
   now,
   kitchenHome,
+  homeDir,
+  installedProfile = null,
   deps = {},
 }) {
   if (!ctx?.tool?.transform) return []
@@ -229,6 +244,8 @@ export async function registerTools({
             expiresAt: r.data.proposal?.expiresAt ?? null,
           }))
 
+        const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+        const seenStationIds = new Set(policy.stationsById.keys())
         const stations = [...policy.stationsById.values()].map((regSt) => {
           const manifest = policy.manifestsById.get(regSt.id)
           const binding = findRecord(snap, "binding", regSt.id)
@@ -241,6 +258,24 @@ export async function registerTools({
             bindingStatus: binding?.data?.status ?? "unbound",
           }
         })
+        for (const reg of dynamicRegs) {
+          if (seenStationIds.has(reg.station)) continue
+          seenStationIds.add(reg.station)
+          stations.push({
+            id: reg.station,
+            root: reg.root,
+            limit: 0,
+            localActive: false,
+            boundSessionId: null,
+            bindingStatus: "observe-only",
+            source: "registered",
+            dispatchable: false,
+            product: reg.product,
+            area: reg.area,
+            forgeRepo: reg.forgeRepo ?? null,
+          })
+        }
+        const products = buildProductsSummary(policy.catalog, dynamicRegs)
 
         return jsonContent({
           ok: true,
@@ -250,6 +285,7 @@ export async function registerTools({
           policyRev: policy.policyRev,
           rev: snap.rev,
           stations,
+          products,
           orders,
           tasks,
           pendingDecisions,
@@ -311,8 +347,33 @@ export async function registerTools({
           if (!product?.route) {
             return jsonContent({ ok: false, code: "denied", reason: "product_router_unavailable" })
           }
+          // Dispatchable routing uses the original policy catalog exclusively.
           const routed = product.route({ product: input.product, areas: input.areas }, policy.catalog)
           if (!routed || !Array.isArray(routed.stations) || routed.stations.length === 0) {
+            const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+            if (dynamicRegs.length > 0) {
+              const previewCatalog = buildPreviewCatalog(policy.catalog, dynamicRegs)
+              const previewRouted = product.route({ product: input.product, areas: input.areas }, previewCatalog)
+              if (previewRouted && Array.isArray(previewRouted.stations) && previewRouted.stations.length > 0) {
+                const observeOnlyStations = previewRouted.stations.filter((st) => !policy.stationsById.has(st))
+                if (observeOnlyStations.length > 0) {
+                  return jsonContent({
+                    ok: false,
+                    code: "blocked",
+                    reason: "observe_only_registration_cannot_dispatch",
+                    previewOnly: true,
+                    dispatchable: false,
+                    product: input.product,
+                    areas: input.areas,
+                    stations: previewRouted.stations,
+                    edges: previewRouted.edges || [],
+                    observeOnlyStations,
+                    nextAction:
+                      "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched until added to private policy with a station manifest.",
+                  })
+                }
+              }
+            }
             return jsonContent({
               ok: false,
               code: "blocked",
@@ -615,7 +676,219 @@ export async function registerTools({
       },
     })
 
-    // 6. pass_intake_report (Work aboyeur-jira ONLY)
+    // 6. pass_settings (Head Chef ONLY; apply requires verified escoffier_consent)
+    editor.add({
+      name: "pass_settings",
+      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, policy, rail, compaction, catalog, jobs, or station concurrency after explicit verified human consent (action='apply').",
+      input: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["get", "apply"] },
+          changes: {
+            type: "object",
+            properties: {
+              models: {
+                type: "object",
+                additionalProperties: { anyOf: [{ type: "string" }, { type: "null" }] },
+              },
+              policy: {
+                type: "object",
+                properties: {
+                  mode: { type: "string", enum: ["observe", "triage", "auto"] },
+                  memory: { type: "boolean" },
+                },
+                additionalProperties: false,
+              },
+              rail: {
+                type: "object",
+                properties: {
+                  servedRetentionHours: { type: "integer" },
+                  autoRefreshSeconds: { type: "integer" },
+                  showAgent: { type: "boolean" },
+                  showElapsedTime: { type: "boolean" },
+                  highlightApprovals: { type: "boolean" },
+                },
+                additionalProperties: false,
+              },
+              compaction: {
+                anyOf: [
+                  { type: "null" },
+                  {
+                    type: "object",
+                    properties: {
+                      autoCompactTokens: { type: "integer" },
+                    },
+                    required: ["autoCompactTokens"],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+              catalog: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    product: { type: "string" },
+                    area: { type: "string" },
+                    station: { type: "string" },
+                    requires: { type: "array", items: { type: "string" } },
+                  },
+                  required: ["product", "area", "station", "requires"],
+                  additionalProperties: false,
+                },
+              },
+              jobs: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    root: { type: "string" },
+                    stations: { type: "array", items: { type: "string" } },
+                    job: {
+                      type: "object",
+                      properties: {
+                        id: { type: "string" },
+                        kind: { type: "string", enum: ["agent", "deterministic"] },
+                        cron: { type: "string" },
+                        zone: { type: "string" },
+                        paused: { type: "boolean" },
+                        catchupMs: { type: "integer" },
+                      },
+                      required: ["id", "kind", "cron", "zone", "paused", "catchupMs"],
+                      additionalProperties: false,
+                    },
+                  },
+                  required: ["root", "stations", "job"],
+                  additionalProperties: false,
+                },
+              },
+              station: {
+                type: "object",
+                properties: {
+                  id: { type: "string" },
+                  patch: {
+                    type: "object",
+                    properties: {
+                      maxConcurrentWorktrees: { type: "integer" },
+                    },
+                    additionalProperties: false,
+                  },
+                },
+                required: ["id", "patch"],
+                additionalProperties: false,
+              },
+            },
+            additionalProperties: false,
+          },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+      options: { permission: "pass_settings", codemode: false },
+      execute: async (input, context) => {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+
+        if (!isPlainObject(input) || !hasOnlyAllowedKeys(input, new Set(["action", "changes"]))) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_settings_args" })
+        }
+
+        const { action, changes } = input
+        const modelsRes = await listAvailableModels(ctx)
+        const availableModels = modelsRes.ok ? modelsRes.models : null
+
+        if (action === "get") {
+          if (changes !== undefined) {
+            return jsonContent({ ok: false, code: "invalid", reason: "unexpected_changes_for_get" })
+          }
+          return jsonContent({
+            ok: true,
+            settings: getEffectiveSettings({ state, availableModels }),
+          })
+        }
+
+        if (action !== "apply") {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_settings_action" })
+        }
+
+        const validated = validateSettingsChanges({
+          changes,
+          state,
+          options: ctx?.options ?? {},
+          availableModels,
+        })
+        if (!validated.ok) {
+          return jsonContent({ ok: false, code: "invalid", ...validated })
+        }
+
+        const proposalId = `prop-settings-${now()}-${++proposalSeq}`
+        const frozen = await freezeProposal({
+          pass,
+          now,
+          proposalId,
+          profile: state.policy.profile,
+          actor: context.agent,
+          sessionID: context.sessionID,
+          action: "update_settings",
+          targets: validated.targets,
+          payload: { changes: validated.normalized },
+          policyRev: state.policy.policyRev,
+          summary: validated.summary,
+          ttlMs: deps.consentTtlMs,
+        })
+        if (!frozen.ok) return jsonContent(frozen)
+
+        const toolSource =
+          context?.messageID && context?.id
+            ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
+            : null
+
+        const consent = await requestAndVerifyConsent({
+          ctx,
+          pass,
+          state,
+          now,
+          proposalId: frozen.proposalId,
+          sessionID: context.sessionID,
+          actor: context.agent,
+          currentPolicyRev: state.policy.policyRev,
+          source: toolSource,
+          verifyConsent: deps.verifyConsent ?? null,
+          requireInteractivePermission: true,
+          signal: context.signal,
+        })
+        if (!consent.ok) {
+          return jsonContent({ ok: false, code: consent.code, reason: consent.reason })
+        }
+
+        const applied = await applySettingsChanges({
+          ctx,
+          state,
+          changes: consent.proposal.payload.changes,
+          kitchenHome,
+          homeDir,
+          installedProfile,
+          expectedPolicyRev: consent.proposal.policyRev,
+        })
+        if (!applied.ok) {
+          return jsonContent(applied)
+        }
+
+        return jsonContent({
+          ok: true,
+          proposalId: frozen.proposalId,
+          digest: consent.digest,
+          policyRev: applied.policyRev,
+          settings: applied.settings,
+          ...(applied.reloadErrors ? { reloadErrors: applied.reloadErrors } : {}),
+        })
+      },
+    })
+
+    // 7. pass_register_project (Home HQ observe-mode metadata-only registration)
+    editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
+
+    // 8. pass_intake_report (Work aboyeur-jira ONLY)
     editor.add({
       name: "pass_intake_report",
       description: "Submit structured Work Jira intake candidates from the bound aboyeur-jira session for an active job run.",
@@ -809,7 +1082,7 @@ export async function registerTools({
       },
     })
 
-    // 7. pass_report (bound station chef-de-partie ONLY)
+    // 9. pass_report (bound station chef-de-partie ONLY)
     editor.add({
       name: "pass_report",
       description: "Report station dispatch checkpoint or terminal outcome strictly from the bound station root session.",

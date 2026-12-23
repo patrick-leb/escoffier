@@ -10,6 +10,19 @@ Register that manifest and a unique station ID in the private policy. Select the
 
 **Check:** A change to the app alone stays within scope. A shared-package change requires affected tests and explicit review of other consumers. A sensitive change still needs your approval.
 
+## Onboard a Home repo conversationally
+
+To record a local repository for observation without editing policy files first, ask Home Head Chef with an explicit absolute path and product name:
+
+> Add the repo `/path/to/demo` as a product called Harbor Lights
+
+This uses [`pass_register_project`](tools.md#register-a-project) (`path` and `product`, optional `station` and `area` defaulting to `main`).
+
+1. Review the product, path, station, and short digest in the native `escoffier_register_project` prompt and choose **Allow once** (saved or automatic approvals are rejected).
+2. Without restarting, confirm the entry appears in [`pass_status`](tools.md#read-status) (`stations` with `bindingStatus: "observe-only"` and `products`) and the Rail [**Stations**](rail.md#live-stations) view after a live refresh.
+
+**Limits:** Home Head Chef only (Home profile at `headRoot`). It saves persistent local observe-only metadata (`dispatchable: false`). It does not grant permissions, trigger automatic dispatch, or edit the target repository; `pass_plan` blocks dispatch for observe-only entries until they are added to private policy with a station manifest. For policy-managed stations or monorepo scoping, follow the manifest recipe above.
+
 ## Split a feature across stations
 
 Suppose a fictional **Orchard** release updates an API in Core and a public description in Market. Website needs both. [Run this route and investigate a missed merge](orchard.md). These names and dependencies are illustrative, not a description of a real deployment.

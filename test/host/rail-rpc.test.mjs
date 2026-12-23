@@ -957,6 +957,327 @@ test("multi-location HQ setup: stations, manifest capacities, truthful bindings,
   }
 })
 
+test("Home HQ observe-only project registrations appear on next Rail RPC refresh without restart, with capacity=null, zero leaks, and no dispatch authority change", async () => {
+  const sb = makeTempSandbox()
+  let pass
+  let cleanup
+  try {
+    const hqDir = path.join(sb.base, "home-hq")
+    fs.mkdirSync(hqDir, { recursive: true })
+    const realHq = fs.realpathSync(hqDir)
+
+    writeStationManifest(realHq, ".opencode/stations/hq-ops.json", {
+      ...createDemoManifest("hq-ops", realHq),
+      profile: "home",
+      maxConcurrentWorktrees: 2,
+    })
+    writePrivatePolicy(
+      sb.kitchenHome,
+      "home",
+      buildHomePolicy(realHq, [
+        {
+          id: "hq-ops",
+          manifest: ".opencode/stations/hq-ops.json",
+          forgeRepo: "example/hq-ops",
+          jiraSite: null,
+          legacy: {},
+        },
+      ]),
+    )
+
+    const options = {
+      profile: "home",
+      stations: [".opencode/stations/hq-ops.json"],
+      mode: "observe",
+    }
+    const policy = loadAndIntersectPolicy({
+      options,
+      locationDirectory: realHq,
+      kitchenHome: sb.kitchenHome,
+    })
+    assert.equal(policy.ok, true)
+    assert.equal(policy.isHeadLocation, true)
+
+    pass = await openPass({ file: policy.dbPath, profile: "home" })
+
+    let savedRegistrations = []
+    let throwOnLoad = false
+    const loaderCalls = []
+    const loadRegistrations = ({ kitchenHome, policy: recheck }) => {
+      loaderCalls.push({
+        kitchenHome,
+        profile: recheck.profile,
+        isHeadLocation: recheck.isHeadLocation,
+        canonicalDir: recheck.canonicalDir,
+      })
+      if (throwOnLoad) {
+        throw new Error("EACCES /synthetic/secret/registrations.json")
+      }
+      return savedRegistrations
+    }
+
+    const ctx = createFakeCtx({ directory: realHq, options, enableRpc: true, serverID: "srv-home-hq" })
+    cleanup = await start(ctx, {
+      pass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_060_000,
+      disableEventLoop: true,
+      loadRegistrations,
+    })
+
+    const rpc = ctx.rpc(RailRpc)
+
+    // 1. Initial refresh: only policy-registered station hq-ops appears
+    const snap1 = await rpc.snapshot({ query: "", offset: 0 })
+    assert.deepEqual(
+      snap1.stations.map((s) => ({ id: s.id, status: s.status, capacity: s.capacity, agent: s.agent })),
+      [{ id: "hq-ops", status: "idle", capacity: 2, agent: null }],
+    )
+    assert.equal(loaderCalls.length, 1)
+    assert.deepEqual(loaderCalls[0], {
+      kitchenHome: sb.kitchenHome,
+      profile: "home",
+      isHeadLocation: true,
+      canonicalDir: realHq,
+    })
+
+    // 2. Save new observe-only registration (plus policy-id collision & unsafe id) — NO restart
+    savedRegistrations = [
+      {
+        product: "widget-suite",
+        area: "web",
+        station: "obs-widget",
+        root: "/synthetic/private/widget-repo",
+        forgeRepo: "synthetic-owner/widget-repo",
+      },
+      {
+        product: "hq",
+        area: "ops",
+        station: "hq-ops",
+        root: "/synthetic/private/override-attempt",
+        forgeRepo: "synthetic-owner/override-attempt",
+      },
+      {
+        product: "bad",
+        area: "traversal",
+        station: "../escape",
+        root: "/synthetic/private/bad",
+        forgeRepo: "synthetic-owner/bad",
+      },
+    ]
+
+    const snap2 = await rpc.snapshot({ query: "", offset: 0 })
+    assert.equal(loaderCalls.length, 2)
+    assert.deepEqual(
+      snap2.stations,
+      [
+        {
+          id: "hq-ops",
+          status: "idle",
+          agent: null,
+          capacity: 2,
+          activeCount: 0,
+          queuedCount: 0,
+          needsApproval: false,
+          blocked: false,
+          active: [],
+        },
+        {
+          id: "obs-widget",
+          status: "idle",
+          agent: null,
+          capacity: null,
+          activeCount: 0,
+          queuedCount: 0,
+          needsApproval: false,
+          blocked: false,
+          active: [],
+        },
+      ],
+    )
+
+    // Zero leaked paths, forgeRepos, products, or areas
+    const snap2Json = JSON.stringify(snap2)
+    for (const secret of [
+      realHq,
+      "/synthetic/private/widget-repo",
+      "/synthetic/private/override-attempt",
+      "synthetic-owner/widget-repo",
+      "widget-suite",
+      "../escape",
+    ]) {
+      assert.equal(snap2Json.includes(secret), false, `Snapshot leaked forbidden value: ${secret}`)
+    }
+
+    // Dispatch authority and policy state remain untouched
+    assert.equal(cleanup.controller.state.policy.stationsById.has("obs-widget"), false)
+    assert.equal(cleanup.controller.state.policy.activeLocalStationIds.has("obs-widget"), false)
+    assert.equal(cleanup.controller.state.policy.localRegisteredStationIds.has("obs-widget"), false)
+
+    // 3. Loader error fails safely to policy stations without leaking error path
+    throwOnLoad = true
+    const snap3 = await rpc.snapshot({ query: "", offset: 0 })
+    assert.deepEqual(
+      snap3.stations.map((s) => ({ id: s.id, status: s.status, capacity: s.capacity })),
+      [{ id: "hq-ops", status: "idle", capacity: 2 }],
+    )
+    assert.equal(JSON.stringify(snap3).includes("registrations.json"), false)
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})
+
+test("observe-only registrations are strictly gated to validated Home HQ (never called on Home non-HQ or Work HQ)", async () => {
+  const sb = makeTempSandbox()
+  let homePass
+  let workPass
+  let satCleanup
+  let workCleanup
+  try {
+    const homeHq = path.join(sb.base, "home-hq")
+    const homeSat = path.join(sb.base, "home-sat")
+    const workHq = path.join(sb.base, "work-hq")
+    for (const d of [homeHq, homeSat, workHq]) {
+      fs.mkdirSync(d, { recursive: true })
+    }
+    const realHomeHq = fs.realpathSync(homeHq)
+    const realHomeSat = fs.realpathSync(homeSat)
+    const realWorkHq = fs.realpathSync(workHq)
+
+    writeStationManifest(realHomeHq, ".opencode/stations/hq-ops.json", {
+      ...createDemoManifest("hq-ops", realHomeHq),
+      profile: "home",
+      maxConcurrentWorktrees: 2,
+    })
+    writeStationManifest(realHomeSat, ".opencode/stations/sat-app.json", {
+      ...createDemoManifest("sat-app", realHomeSat),
+      profile: "home",
+      maxConcurrentWorktrees: 1,
+    })
+    writePrivatePolicy(sb.kitchenHome, "home", {
+      version: 1,
+      profile: "home",
+      headRoot: realHomeHq,
+      mode: "observe",
+      memory: false,
+      locations: [
+        {
+          root: realHomeHq,
+          stations: [
+            { id: "hq-ops", manifest: ".opencode/stations/hq-ops.json", forgeRepo: "example/hq-ops", jiraSite: null, legacy: {} },
+          ],
+        },
+        {
+          root: realHomeSat,
+          stations: [
+            { id: "sat-app", manifest: ".opencode/stations/sat-app.json", forgeRepo: "example/sat-app", jiraSite: null, legacy: {} },
+          ],
+        },
+      ],
+      jobs: [],
+      catalog: [],
+      jiraReadTools: [],
+      slack: { enabled: false, team: null, channels: [] },
+    })
+
+    writeStationManifest(realWorkHq, ".opencode/stations/work-core.json", {
+      ...createDemoManifest("work-core", realWorkHq),
+      profile: "work",
+      intake: { provider: "jira-mcp", query: "project = CORP" },
+      forge: { type: "gitlab", repo: "corp/core" },
+      maxConcurrentWorktrees: 3,
+    })
+    writePrivatePolicy(sb.kitchenHome, "work", {
+      version: 1,
+      profile: "work",
+      headRoot: realWorkHq,
+      mode: "observe",
+      memory: false,
+      locations: [
+        {
+          root: realWorkHq,
+          stations: [
+            { id: "work-core", manifest: ".opencode/stations/work-core.json", forgeRepo: "corp/core", jiraSite: "jira.example.invalid", legacy: {} },
+          ],
+        },
+      ],
+      jobs: [],
+      catalog: [],
+      jiraReadTools: [],
+      slack: { enabled: false, team: null, channels: [] },
+    })
+
+    const satOptions = { profile: "home", stations: [".opencode/stations/sat-app.json"] }
+    const workOptions = { profile: "work", stations: [".opencode/stations/work-core.json"] }
+
+    const satPol = loadAndIntersectPolicy({ options: satOptions, locationDirectory: realHomeSat, kitchenHome: sb.kitchenHome })
+    const workPol = loadAndIntersectPolicy({ options: workOptions, locationDirectory: realWorkHq, kitchenHome: sb.kitchenHome })
+    assert.equal(satPol.ok, true)
+    assert.equal(satPol.isHeadLocation, false)
+    assert.equal(workPol.ok, true)
+    assert.equal(workPol.isHeadLocation, true)
+
+    homePass = await openPass({ file: satPol.dbPath, profile: "home" })
+    workPass = await openPass({ file: workPol.dbPath, profile: "work" })
+
+    let satLoaderCalls = 0
+    let workLoaderCalls = 0
+    const syntheticObserve = [
+      {
+        product: "home-obs",
+        area: "api",
+        station: "obs-home-only",
+        root: "/synthetic/home-only/repo",
+        forgeRepo: "synthetic-owner/home-only",
+      },
+    ]
+
+    const satCtx = createFakeCtx({ directory: realHomeSat, options: satOptions, enableRpc: true, serverID: "srv-sat" })
+    const workCtx = createFakeCtx({ directory: realWorkHq, options: workOptions, enableRpc: true, serverID: "srv-work" })
+
+    satCleanup = await start(satCtx, {
+      pass: homePass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_070_000,
+      disableEventLoop: true,
+      loadRegistrations: () => {
+        satLoaderCalls += 1
+        return syntheticObserve
+      },
+    })
+    workCleanup = await start(workCtx, {
+      pass: workPass,
+      kitchenHome: sb.kitchenHome,
+      now: () => 1_700_000_070_000,
+      disableEventLoop: true,
+      loadRegistrations: () => {
+        workLoaderCalls += 1
+        return syntheticObserve
+      },
+    })
+
+    const satSnap = await satCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+    const workSnap = await workCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
+
+    assert.equal(satLoaderCalls, 0, "loadRegistrations must never run on non-HQ Home location")
+    assert.equal(workLoaderCalls, 0, "loadRegistrations must never run on Work HQ location")
+    assert.equal(satSnap.stations.some((s) => s.id === "obs-home-only"), false)
+    assert.equal(workSnap.stations.some((s) => s.id === "obs-home-only"), false)
+    assert.deepEqual(
+      workSnap.stations.map((s) => ({ id: s.id, capacity: s.capacity })),
+      [{ id: "work-core", capacity: 3 }],
+    )
+  } finally {
+    await satCleanup?.()
+    await workCleanup?.()
+    await homePass?.close()
+    await workPass?.close()
+    sb.cleanup()
+  }
+})
+
 function hasOpenCode26() {
   const res = spawnSync("opencode", ["--version"], { encoding: "utf8" })
   return res.status === 0 && typeof res.stdout === "string" && /\bv?2\.(?:[5-9]|[1-9]\d)\./.test(res.stdout)
