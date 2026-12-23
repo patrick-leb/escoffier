@@ -12,16 +12,16 @@ Register that manifest and a unique station ID in the private policy. Select the
 
 ## Onboard a Home repo conversationally
 
-*In development.* To record a local repository for observation without editing policy files first, ask Home Head Chef:
+To record a local repository for observation without editing policy files first, ask Home Head Chef with an explicit absolute path and product name:
 
 > Add the repo `/path/to/demo` as a product called Harbor Lights
 
-This flow uses [`pass_register_project`](tools.md#register-a-project) (`path` and `product`, optional `station` and `area`). Exact approval prompt text and final schema are still being developed.
+This uses [`pass_register_project`](tools.md#register-a-project) (`path` and `product`, optional `station` and `area` defaulting to `main`).
 
-1. Confirm the request through OpenCode's native approval prompt.
-2. Without restarting, verify the new entry appears in [`pass_status`](tools.md#read-status) and the Rail [**Stations**](rail.md#live-stations) view after a live refresh.
+1. Review the product, path, station, and short digest in the native `escoffier_register_project` prompt and choose **Allow once** (saved or automatic approvals are rejected).
+2. Without restarting, confirm the entry appears in [`pass_status`](tools.md#read-status) (`stations` with `bindingStatus: "observe-only"` and `products`) and the Rail [**Stations**](rail.md#live-stations) view after a live refresh.
 
-**Limits:** Home Head Chef only (Home profile at `headRoot`). It saves persistent local observe-only metadata. It does not grant permissions, trigger automatic dispatch, or edit the target repository. For policy-managed stations or monorepo scoping, follow the manifest recipe above.
+**Limits:** Home Head Chef only (Home profile at `headRoot`). It saves persistent local observe-only metadata (`dispatchable: false`). It does not grant permissions, trigger automatic dispatch, or edit the target repository; `pass_plan` blocks dispatch for observe-only entries until they are added to private policy with a station manifest. For policy-managed stations or monorepo scoping, follow the manifest recipe above.
 
 ## Split a feature across stations
 
