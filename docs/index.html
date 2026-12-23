@@ -992,7 +992,7 @@
             <span class="status-chip sage">No OpenCode or API keys needed</span>
           </div>
           <p class="onboard-lead">
-            Clone the standalone repository, inspect the real <code>o1/n1</code> fixture against the Home policy, and run the disposable handbook test suite. Nothing contacts a provider or modifies your setup.
+            Clone the standalone repository, install pinned dependencies without lifecycle scripts, and run the disposable handbook test suite against the real <code>o1/n1</code> fixture. Nothing contacts an AI provider or modifies your OpenCode setup.
           </p>
           <div class="terminal-card">
             <div class="terminal-bar">
@@ -1004,6 +1004,7 @@
             </div>
             <pre class="terminal-pre"><code id="cmd-offline">git clone https://github.com/patrick-leb/escoffier.git
 cd escoffier
+npm ci --ignore-scripts
 node --test test/docs/*.test.mjs</code></pre>
           </div>
           <ul class="onboard-notes">

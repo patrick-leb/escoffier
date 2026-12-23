@@ -241,3 +241,51 @@ test("repository and documentation links target patrick-leb/escoffier docs and r
     assert.ok(rel.includes("noopener") && rel.includes("noreferrer"), `External link missing noopener noreferrer: ${tag}`);
   }
 });
+
+test("fresh-clone quickstart installs dependencies with npm ci --ignore-scripts before handbook tests and wires copy button", () => {
+  const html = read(siteFiles.html);
+  const js = read(siteFiles.js);
+
+  const quickstartMatch = html.match(/<code\b[^>]*\bid="cmd-offline"[^>]*>([\s\S]*?)<\/code>/);
+  assert.ok(quickstartMatch, "docs/index.html must include #cmd-offline quickstart block");
+
+  const lines = quickstartMatch[1]
+    .trim()
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  const cloneIdx = lines.indexOf(`git clone ${REPO_URL}.git`);
+  const cdIdx = lines.indexOf("cd escoffier");
+  const installIdx = lines.indexOf("npm ci --ignore-scripts");
+  const testIdx = lines.indexOf("node --test test/docs/*.test.mjs");
+
+  assert.ok(cloneIdx >= 0, "Quickstart must clone patrick-leb/escoffier");
+  assert.ok(cdIdx > cloneIdx, "Quickstart must cd into escoffier after cloning");
+  assert.ok(installIdx > cdIdx, "Quickstart must run npm ci --ignore-scripts after cd escoffier");
+  assert.ok(testIdx > installIdx, "Quickstart must run npm ci --ignore-scripts before node --test test/docs/*.test.mjs");
+
+  // Copy button must target #cmd-offline and every copy button must target an existing <code> element.
+  const copyButtons = findTags(html, "button").filter(({ attrs }) =>
+    (attrs.get("class") || "").split(/\s+/).includes("copy-btn")
+  );
+  assert.ok(
+    copyButtons.some(({ attrs }) => attrs.get("data-copy") === "cmd-offline"),
+    "Quickstart must provide a .copy-btn wired to data-copy=\"cmd-offline\""
+  );
+  for (const { attrs } of copyButtons) {
+    const targetId = attrs.get("data-copy");
+    assert.ok(targetId, "Every .copy-btn must specify data-copy");
+    assert.match(
+      html,
+      new RegExp(`<code\\b[^>]*\\bid="${targetId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"[^>]*>`),
+      `Copy button target #${targetId} must exist as a <code> block`
+    );
+  }
+
+  // Verify app.js reads data-copy and copies the target element's textContent.
+  assert.match(js, /document\.querySelectorAll\("\.copy-btn"\)/);
+  assert.match(js, /btn\.getAttribute\("data-copy"\)/);
+  assert.match(js, /document\.getElementById\(targetId\)/);
+  assert.match(js, /codeEl\.textContent/);
+});
