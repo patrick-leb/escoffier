@@ -175,7 +175,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
   const invalidPersistedModels = new Set()
   state.invalidPersistedModels = invalidPersistedModels
   const startupModels = state.settings?.models ?? {}
-  if (Object.keys(startupModels).length > 0 && typeof ctx?.model?.list === "function") {
+  if (Object.keys(startupModels).length > 0) {
     const modelsRes = await listAvailableModels(ctx)
     if (!modelsRes.ok) {
       verificationErrors.models = modelsRes.reason

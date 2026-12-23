@@ -135,18 +135,15 @@ export async function listAvailableModels(ctx) {
       if (!isPlainObject(m) || typeof m.providerID !== "string" || m.providerID.length === 0 || typeof m.id !== "string" || m.id.length === 0) {
         return { ok: false, reason: "model_availability_unavailable" }
       }
-      let variants = []
-      if (m.variants !== undefined) {
-        if (!Array.isArray(m.variants)) {
+      if (!Array.isArray(m.variants)) {
+        return { ok: false, reason: "model_availability_unavailable" }
+      }
+      const variants = []
+      for (const v of m.variants) {
+        if (!isPlainObject(v) || typeof v.id !== "string" || v.id.length === 0) {
           return { ok: false, reason: "model_availability_unavailable" }
         }
-        variants = []
-        for (const v of m.variants) {
-          if (!isPlainObject(v) || typeof v.id !== "string" || v.id.length === 0) {
-            return { ok: false, reason: "model_availability_unavailable" }
-          }
-          variants.push(v.id)
-        }
+        variants.push(v.id)
       }
       result.push({
         ref: `${m.providerID}/${m.id}`,

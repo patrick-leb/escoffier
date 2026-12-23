@@ -12,6 +12,7 @@ import {
   VALID_MODEL_AGENTS,
   applySettingsChanges,
   getPrivateSettingsPath,
+  listAvailableModels,
   readSettingsFile,
   validateModelRef,
   writeJsonAtomic,
@@ -1326,4 +1327,49 @@ test("Consent summary includes complete job/catalog fields and rejects oversized
     if (pass) await pass.close()
     sb.cleanup()
   }
+})
+
+test("Persisted model override is suppressed at startup when ctx.model.list is missing", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb)
+    writeJsonAtomic(settingsPath, { models: { "head-chef": "openai/gpt-5.4" } }, { mode: 0o600 })
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const headAgent = await ctx.agent.get({ agentID: "head-chef" })
+    assert.equal(headAgent.model, undefined)
+    assert.equal(cleanup.controller.state.verificationErrors.models, "model_availability_unavailable")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Native model record missing variants is rejected by listAvailableModels", async () => {
+  const res = await listAvailableModels({
+    model: {
+      async list() {
+        return [{ providerID: "openai", id: "gpt-5.4" }]
+      },
+    },
+  })
+  assert.equal(res.ok, false)
+  assert.equal(res.reason, "model_availability_unavailable")
 })
