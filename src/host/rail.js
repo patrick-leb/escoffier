@@ -1,4 +1,4 @@
-import { hasExactKeys } from "./constants.js"
+import { hasExactKeys, isSafeId } from "./constants.js"
 import { loadAndIntersectPolicy, safeRealpath, validateRailOptions } from "./policy.js"
 import {
   RAIL_ASSIGNMENT_STATUSES,
@@ -322,6 +322,9 @@ export async function registerRailRpc({
 
   let disposed = false
   let cachedProjectRail = typeof deps.projectRail === "function" ? deps.projectRail : null
+  let cachedLoadRegistrations =
+    typeof deps.loadRegistrations === "function" ? deps.loadRegistrations : null
+  let registrationsModuleResolved = cachedLoadRegistrations !== null
 
   async function resolveProjectRail() {
     if (cachedProjectRail) return cachedProjectRail
@@ -335,6 +338,20 @@ export async function registerRailRpc({
       // Projection module not yet present or failed to load; fail closed
     }
     return null
+  }
+
+  async function resolveLoadRegistrations() {
+    if (registrationsModuleResolved) return cachedLoadRegistrations
+    registrationsModuleResolved = true
+    try {
+      const mod = await import("./registrations.js")
+      if (typeof mod?.loadRegistrations === "function") {
+        cachedLoadRegistrations = mod.loadRegistrations
+      }
+    } catch {
+      // Optional sibling registrations module not yet present or failed to load
+    }
+    return cachedLoadRegistrations
   }
 
   const reg = await ctx.rpc.register(RailRpc, {
@@ -401,15 +418,37 @@ export async function registerRailRpc({
         return rpcError(context, "unavailable", "Invalid host clock", "invalid_clock")
       }
 
-      const registeredStations = [...recheck.stationsById.keys()]
-        .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
-        .map((id) => {
-          const limit = recheck.manifestsById?.get(id)?.maxConcurrentWorktrees
-          return Object.freeze({
-            id,
-            capacity: Number.isInteger(limit) && limit >= 1 && limit <= 64 ? limit : null,
-          })
+      const stationDescriptors = new Map()
+      for (const id of recheck.stationsById.keys()) {
+        const limit = recheck.manifestsById?.get(id)?.maxConcurrentWorktrees
+        stationDescriptors.set(id, {
+          id,
+          capacity: Number.isInteger(limit) && limit >= 1 && limit <= 64 ? limit : null,
         })
+      }
+
+      if (recheck.profile === "home" && recheck.isHeadLocation === true) {
+        const loadRegistrations = await resolveLoadRegistrations()
+        if (typeof loadRegistrations === "function") {
+          let extraRegistrations = null
+          try {
+            extraRegistrations = loadRegistrations({ kitchenHome, policy: recheck })
+          } catch {
+            extraRegistrations = null
+          }
+          if (Array.isArray(extraRegistrations)) {
+            for (const entry of extraRegistrations) {
+              const stationId = entry?.station
+              if (!isSafeId(stationId) || stationDescriptors.has(stationId)) continue
+              stationDescriptors.set(stationId, { id: stationId, capacity: null })
+            }
+          }
+        }
+      }
+
+      const registeredStations = [...stationDescriptors.values()]
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+        .map((entry) => Object.freeze({ id: entry.id, capacity: entry.capacity }))
 
       let raw
       try {

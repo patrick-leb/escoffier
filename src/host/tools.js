@@ -20,6 +20,12 @@ import {
 } from "./constants.js"
 import { collectProfileOccupancy } from "./board.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
+import {
+  buildPreviewCatalog,
+  buildProductsSummary,
+  createRegisterProjectTool,
+  loadDynamicRegistrations,
+} from "./registration-tool.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
   applySettingsChanges,
@@ -238,6 +244,8 @@ export async function registerTools({
             expiresAt: r.data.proposal?.expiresAt ?? null,
           }))
 
+        const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+        const seenStationIds = new Set(policy.stationsById.keys())
         const stations = [...policy.stationsById.values()].map((regSt) => {
           const manifest = policy.manifestsById.get(regSt.id)
           const binding = findRecord(snap, "binding", regSt.id)
@@ -250,6 +258,24 @@ export async function registerTools({
             bindingStatus: binding?.data?.status ?? "unbound",
           }
         })
+        for (const reg of dynamicRegs) {
+          if (seenStationIds.has(reg.station)) continue
+          seenStationIds.add(reg.station)
+          stations.push({
+            id: reg.station,
+            root: reg.root,
+            limit: 0,
+            localActive: false,
+            boundSessionId: null,
+            bindingStatus: "observe-only",
+            source: "registered",
+            dispatchable: false,
+            product: reg.product,
+            area: reg.area,
+            forgeRepo: reg.forgeRepo ?? null,
+          })
+        }
+        const products = buildProductsSummary(policy.catalog, dynamicRegs)
 
         return jsonContent({
           ok: true,
@@ -259,6 +285,7 @@ export async function registerTools({
           policyRev: policy.policyRev,
           rev: snap.rev,
           stations,
+          products,
           orders,
           tasks,
           pendingDecisions,
@@ -320,8 +347,33 @@ export async function registerTools({
           if (!product?.route) {
             return jsonContent({ ok: false, code: "denied", reason: "product_router_unavailable" })
           }
+          // Dispatchable routing uses the original policy catalog exclusively.
           const routed = product.route({ product: input.product, areas: input.areas }, policy.catalog)
           if (!routed || !Array.isArray(routed.stations) || routed.stations.length === 0) {
+            const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+            if (dynamicRegs.length > 0) {
+              const previewCatalog = buildPreviewCatalog(policy.catalog, dynamicRegs)
+              const previewRouted = product.route({ product: input.product, areas: input.areas }, previewCatalog)
+              if (previewRouted && Array.isArray(previewRouted.stations) && previewRouted.stations.length > 0) {
+                const observeOnlyStations = previewRouted.stations.filter((st) => !policy.stationsById.has(st))
+                if (observeOnlyStations.length > 0) {
+                  return jsonContent({
+                    ok: false,
+                    code: "blocked",
+                    reason: "observe_only_registration_cannot_dispatch",
+                    previewOnly: true,
+                    dispatchable: false,
+                    product: input.product,
+                    areas: input.areas,
+                    stations: previewRouted.stations,
+                    edges: previewRouted.edges || [],
+                    observeOnlyStations,
+                    nextAction:
+                      "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched until added to private policy with a station manifest.",
+                  })
+                }
+              }
+            }
             return jsonContent({
               ok: false,
               code: "blocked",
@@ -833,7 +885,10 @@ export async function registerTools({
       },
     })
 
-    // 7. pass_intake_report (Work aboyeur-jira ONLY)
+    // 7. pass_register_project (Home HQ observe-mode metadata-only registration)
+    editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
+
+    // 8. pass_intake_report (Work aboyeur-jira ONLY)
     editor.add({
       name: "pass_intake_report",
       description: "Submit structured Work Jira intake candidates from the bound aboyeur-jira session for an active job run.",
@@ -1027,7 +1082,7 @@ export async function registerTools({
       },
     })
 
-    // 7. pass_report (bound station chef-de-partie ONLY)
+    // 9. pass_report (bound station chef-de-partie ONLY)
     editor.add({
       name: "pass_report",
       description: "Report station dispatch checkpoint or terminal outcome strictly from the bound station root session.",

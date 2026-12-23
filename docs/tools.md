@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers eight tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers nine tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -11,7 +11,8 @@ Head Chef is the conversational entry point at `headRoot`. You are the Executive
 | Fields | How to interpret them |
 |---|---|
 | `profile`, `mode`, `canonicalLocation`, `policyRev`, `rev` | Confirm the expected root and profile. `policyRev` identifies configuration; `rev` tracks ledger changes. |
-| `stations` | Each station's `id`, `root`, `limit`, `localActive`, `boundSessionId` and `bindingStatus`. `unbound` is normal before a first handoff. The limit is not the number of free slots. |
+| `stations` | Each station's `id`, `root`, `limit`, `localActive`, `boundSessionId` and `bindingStatus`. `unbound` is normal before a first handoff. The limit is not the number of free slots. Home Head Chef observe-only registrations appear with `bindingStatus: "observe-only"`, `source: "registered"`, `dispatchable: false` and `limit: 0`. |
+| `products` | Summary of policy catalog and Home Head Chef observe-only product entries. |
 | `orders` | Each `id` and its nodes: `id`, `station`, `source`, `after`, `state`, `held`. A terminal node can still occupy a slot. |
 | `tasks` | `id`, `kind`, `target`, `state`, `due`, `attempt`. A `sent` prompt is not a completed report. |
 | `pendingDecisions` | `id`, `action`, `reason`, `digest`, `expiresAt`. An opaque Slack escalation can have a reason but no digest or expiry. It is not a dispatch proposal. |
@@ -20,6 +21,19 @@ Head Chef is the conversational entry point at `headRoot`. You are the Executive
 The order filter narrows orders and tasks, not the station or pending-decision lists. Status omits raw briefs and report summaries but includes local paths and identifiers. Redact before sharing. A policy failure can yield `disabled: true` if the tool is reachable; do not assume a failed registration exposes a working diagnostic agent.
 
 **`pass_briefing`** accepts `{}`. It returns `profile`, a `briefing` string and `sources` notes. It formats current Pass data rather than polling every provider. Unknown capacity or stale source information is not evidence of a quiet queue. For a read-only visual board in OpenCode Desktop or Terminal (`/rail` and sidebar), see [The Rail](rail.md).
+
+## Register a project
+
+**`pass_register_project`** registers a local Git repository as persistent observe-only metadata on Home Head Chef (Home profile at `headRoot` only). Ask Home Head Chef in plain language with an explicit absolute path and product name, for example:
+
+> Add the repo `/path/to/demo` as a product called Harbor Lights
+
+If you omit the explicit absolute path or product name (for example, saying "add this repo"), Head Chef asks for them rather than guessing.
+
+- **Inputs (closed object, no extra keys):** Required `path` (explicit absolute path to an existing local Git repository root, without symlinks or overlap with `headRoot`, kitchen home, policy locations, or existing registrations, and with an unambiguous `github.com` remote) and `product` (display name up to 64 characters; apostrophes and punctuation are preserved). Optional `station` (safe ID slug) and `area` (safe ID slug; defaults to `main`).
+- **Confirmation:** Requires per-request native approval via the forced-ask `escoffier_register_project` permission prompt—choose **Allow once** only for the matching product, path, station, and short digest. Auto-allow and saved approvals are rejected. When permission hooks are unavailable, the host falls back to an interactive confirmation form bound to the same metadata and digest (never after a permission rejection).
+- **Result and live refresh:** Returns `ok`, `registered`, `alreadyRegistered`, `mode` (`"observe"`), `dispatchable` (`false`), `digest`, `entry`, and `nextAction` (identical existing registrations return `alreadyRegistered: true` without re-prompting). Without restarting, check [`pass_status`](#read-status) (`stations` and `products`) and the **Stations** view in [The Rail](rail.md#live-stations) on the next refresh to confirm the entry appears.
+- **Limits:** Home Head Chef only (rejected on Work and non-HQ locations). Stores persistent local observe-only metadata. It never grants permissions, enables automatic dispatch, creates bindings, jobs or plans, runs shell commands, or edits the target repository. `pass_plan` can preview a routed observe-only entry, but blocks dispatch (`observe_only_registration_cannot_dispatch`) until that station is added to private policy with a station manifest.
 
 ## Plan before dispatch
 
