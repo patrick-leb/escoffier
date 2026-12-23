@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers seven tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers eight tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -70,6 +70,10 @@ After consent, the host submits the order and returns `admitted` and `blocked` e
 ## Manage a schedule
 
 **`pass_schedule`** requires `{"jobId":"morning","action":"pause"}`. Valid actions: `pause`, `resume`, `run`. The job must be registered. This tool creates its own proposal and requires the same independent consent, even for pause. Pause and resume return `paused` and `cursor`; a manual run returns `taskId` and `runId` without changing the regular cadence. A paused job does not execute even a queued manual task. If you cannot obtain approval and need to stop execution, [unload the plugin](install.md#uninstall). See [clock behavior](recipes.md#plan-a-morning-briefing).
+
+## Manage kitchen settings
+
+**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (consent-gated via verified `escoffier_consent` Allow-once approval). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, and `station` (`{id, patch: {maxConcurrentWorktrees}}`). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent.
 
 ## Report to the station or Head
 

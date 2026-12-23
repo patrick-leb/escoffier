@@ -8,6 +8,7 @@ import { registerCompactionModelTransform } from "./compaction.js"
 import { loadAndIntersectPolicy, resolveKitchenHome } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { registerRailRpc } from "./rail.js"
+import { mergePersistedSettingsIntoPolicy, readSettingsFile } from "./settings.js"
 import { registerTools } from "./tools.js"
 import { createWorker } from "./worker.js"
 
@@ -91,8 +92,22 @@ export async function start(ctx, deps = {}) {
     }
   }
 
+  let persistedSettings = { models: {}, rail: null, compaction: null }
+  let settingsError = null
+  if (policy.ok) {
+    const settingsRes = readSettingsFile({ profile: policy.profile, kitchenHome })
+    if (settingsRes.ok) {
+      persistedSettings = settingsRes.settings
+      mergePersistedSettingsIntoPolicy(policy, persistedSettings)
+    } else {
+      settingsError = settingsRes.reason
+    }
+  }
+
   const state = {
     policy,
+    settings: persistedSettings,
+    settingsError,
     memoryHealth,
     enabledAgents: {},
     verificationErrors: {},
@@ -163,6 +178,8 @@ export async function start(ctx, deps = {}) {
     worker,
     now,
     kitchenHome,
+    homeDir,
+    installedProfile,
     deps,
   })
   registrations.push(...toolRegs)

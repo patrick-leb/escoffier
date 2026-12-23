@@ -17,7 +17,7 @@ test("Head Chef treats unrelated questions as conversation, not work orders", as
   assert.match(head.system, /Answer general questions directly as ordinary conversation, even when unrelated/)
   assert.match(head.system, /Unless the user clearly requests the action, do not create an order, call pass_\* tools, write to memory, escalate to sous-chef, or dispatch a station/)
   assert.match(head.system, /unavailable tools to verify current facts, say what you cannot verify/)
-  assert.match(head.system, /All dispatch and schedule changes require explicit verified human consent/)
+  assert.match(head.system, /All dispatch, schedule, and settings changes require explicit verified human consent/)
 })
 
 test("Head Chef chat retains deny-by-default permissions and command isolation", async () => {
@@ -25,7 +25,7 @@ test("Head Chef chat retains deny-by-default permissions and command isolation",
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing"]
+    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "subagent", resource: "sous-chef", effect: "allow" },
     { action: "escoffier_consent", resource: "*", effect: "ask" },

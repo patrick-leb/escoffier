@@ -308,7 +308,6 @@ export async function registerRailRpc({
 
   const expectedDir = state.policy.canonicalDir
   const expectedProfile = state.policy.profile
-  const expectedPolicyRev = state.policy.policyRev
   const expectedServerId = ctx?.app?.serverID ?? ctx?.location?.serverID ?? null
   const expectedProjectCanonical = ctx?.location?.project?.canonical ?? null
   const expectedProjectId = ctx?.location?.project?.id ?? null
@@ -382,7 +381,7 @@ export async function registerRailRpc({
         !recheck.ok ||
         recheck.profile !== expectedProfile ||
         recheck.canonicalDir !== expectedDir ||
-        recheck.policyRev !== expectedPolicyRev
+        recheck.policyRev !== state.policy.policyRev
       ) {
         return rpcError(context, "policy_denied", "Rail snapshot denied by policy", "policy_mismatch")
       }
@@ -417,7 +416,7 @@ export async function registerRailRpc({
         raw = await projectRail({
           pass: readOnlyPass,
           now: ts,
-          settings: Object.freeze({ ...recheck.rail }),
+          settings: Object.freeze({ ...(state.policy.rail ?? recheck.rail) }),
           query: inputCheck.query,
           offset: inputCheck.offset,
           stations: Object.freeze(registeredStations),

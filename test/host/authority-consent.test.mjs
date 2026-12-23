@@ -149,6 +149,7 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
       pass_dispatch: {},
       pass_schedule: {},
       pass_briefing: {},
+      pass_settings: {},
       pass_intake_report: {},
       pass_report: {},
       subagent: {},
@@ -157,7 +158,7 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
     const headTools = ctx.__test.runContextHooks("head-chef", sampleTools)
     assert.deepEqual(
       Object.keys(headTools).sort(),
-      ["pass_briefing", "pass_dispatch", "pass_plan", "pass_schedule", "pass_status", "subagent"],
+      ["pass_briefing", "pass_dispatch", "pass_plan", "pass_schedule", "pass_settings", "pass_status", "subagent"],
     )
 
     const sousTools = ctx.__test.runContextHooks("sous-chef", sampleTools)

@@ -48,6 +48,7 @@ export const HEAD_TOOLS = Object.freeze([
   "pass_dispatch",
   "pass_schedule",
   "pass_briefing",
+  "pass_settings",
 ])
 
 export function isPlainObject(value) {

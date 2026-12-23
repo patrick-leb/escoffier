@@ -98,7 +98,7 @@ test("the tool reference covers the registered closed input objects", async () =
     ctx: { tool: { transform: (register) => register({ add: (tool) => tools.set(tool.name, tool) }) } },
   });
   const reference = read("docs/tools.md");
-  assert.equal(tools.size, 7);
+  assert.equal(tools.size, 8);
   for (const [name, { input }] of tools) {
     assert.ok(reference.includes(`\`${name}\``), `Missing tool ${name}`);
     assert.equal(input.additionalProperties, false);

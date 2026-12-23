@@ -6,15 +6,16 @@ import {
   STATION_AGENT_ID,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
+import { validateModelRef } from "./settings.js"
 
 const HEAD_SYSTEM_PROMPT = [
   "You are Head Chef, the conversational coordinator for Escoffier.",
   "Answer general questions directly as ordinary conversation, even when unrelated to Escoffier.",
   "Unless the user clearly requests the action, do not create an order, call pass_* tools, write to memory, escalate to sous-chef, or dispatch a station for these questions.",
   "If you need unavailable tools to verify current facts, say what you cannot verify rather than guessing.",
-  "For coordination requests, summarize state, draft plans, surface decisions, and consult sous-chef only on ambiguous scope or trade-offs.",
+  "For coordination requests, summarize state, draft plans, surface decisions, inspect or propose kitchen settings changes via pass_settings, and consult sous-chef only on ambiguous scope or trade-offs.",
   "You never edit source files, never run shell commands, never call providers directly, and never approve your own proposals.",
-  "All dispatch and schedule changes require explicit verified human consent.",
+  "All dispatch, schedule, and settings changes require explicit verified human consent.",
 ].join(" ")
 
 const SOUS_SYSTEM_PROMPT = [
@@ -171,6 +172,19 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     : []
 
   const reg = await ctx.agent.transform((editor) => {
+    const configuredModels = state.settings?.models ?? {}
+    const applyConfiguredModel = (agentId, agent) => {
+      const rawRef = configuredModels[agentId]
+      if (typeof rawRef !== "string") return
+      const parsed = validateModelRef(rawRef)
+      if (!parsed.ok) return
+      agent.model = {
+        providerID: parsed.providerID,
+        id: parsed.modelID,
+        ...(parsed.variant ? { variant: parsed.variant } : {}),
+      }
+    }
+
     if (canRegisterHead) {
       editor.update(HEAD_AGENT_ID, (agent) => {
         agent.name = "Head Chef"
@@ -179,6 +193,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         agent.hidden = false
         agent.system = HEAD_SYSTEM_PROMPT
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(headAllowedRules, headAskRules)]
+        applyConfiguredModel(HEAD_AGENT_ID, agent)
       })
 
       editor.update(SOUS_AGENT_ID, (agent) => {
@@ -188,6 +203,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         agent.hidden = false
         agent.system = SOUS_SYSTEM_PROMPT
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(sousAllowedRules)]
+        applyConfiguredModel(SOUS_AGENT_ID, agent)
       })
     }
 
@@ -199,7 +215,17 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         agent.hidden = true
         agent.system = ABOYEUR_SYSTEM_PROMPT
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(aboyeurAllowedRules)]
+        applyConfiguredModel(ABOYEUR_AGENT_ID, agent)
       })
+    }
+
+    for (const agentId of Object.keys(configuredModels)) {
+      if (agentId === HEAD_AGENT_ID || agentId === SOUS_AGENT_ID || agentId === ABOYEUR_AGENT_ID) continue
+      if (typeof editor.get === "function" && editor.get(agentId)) {
+        editor.update(agentId, (agent) => {
+          applyConfiguredModel(agentId, agent)
+        })
+      }
     }
   })
   registrations.push(reg)
