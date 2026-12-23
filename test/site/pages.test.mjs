@@ -209,9 +209,14 @@ test("repository and documentation links target patrick-leb/escoffier docs and r
   ];
   assert.ok(githubUrls.length >= 10, `Expected repository and doc links, found ${githubUrls.length}`);
 
+  const docsBlobPrefix = `${REPO_BLOB_PREFIX}docs/`;
   const allowedRepoPattern = /^https:\/\/github\.com\/patrick-leb\/escoffier(?:$|\.git$|\/)/;
   for (const { file, url } of githubUrls) {
     assert.match(url, allowedRepoPattern, `${file} must link only to ${REPO_URL}: found ${url}`);
+    if (file === "docs/app.js" && url === docsBlobPrefix) {
+      assert.ok(existsSync(docsDir) && statSync(docsDir).isDirectory(), "docs/ directory must exist for DOC_BASE");
+      continue;
+    }
     if (url.startsWith(REPO_BLOB_PREFIX)) {
       const relPath = decodeURIComponent(url.slice(REPO_BLOB_PREFIX.length).split("#")[0]);
       const target = join(root, relPath);
@@ -222,8 +227,10 @@ test("repository and documentation links target patrick-leb/escoffier docs and r
   // Verify app.js DOC_BASE and every dynamic docUrl resolve to real repo docs.
   const docBaseMatch = js.match(/const DOC_BASE = "([^"]+)";/);
   assert.ok(docBaseMatch, "docs/app.js must define DOC_BASE");
-  assert.equal(docBaseMatch[1], `${REPO_BLOB_PREFIX}docs/`, "docs/app.js DOC_BASE must target patrick-leb/escoffier docs/");
-  for (const [, docFile] of js.matchAll(/docUrl:\s*DOC_BASE\s*\+\s*"([^"]+)"/g)) {
+  assert.equal(docBaseMatch[1], docsBlobPrefix, "docs/app.js DOC_BASE must target patrick-leb/escoffier docs/");
+  const interpolatedDocs = Array.from(js.matchAll(/docUrl:\s*DOC_BASE\s*\+\s*"([^"]+)"/g), ([, docFile]) => docFile);
+  assert.ok(interpolatedDocs.length > 0, "docs/app.js must define interpolated DOC_BASE docUrl entries");
+  for (const docFile of interpolatedDocs) {
     const target = join(docsDir, docFile);
     assert.ok(existsSync(target) && statSync(target).isFile(), `docs/app.js docUrl missing in docs/: ${docFile}`);
   }
