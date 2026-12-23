@@ -338,33 +338,38 @@ export async function registerTools({
           if (!product?.route) {
             return jsonContent({ ok: false, code: "denied", reason: "product_router_unavailable" })
           }
-          const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
-          const previewCatalog =
-            dynamicRegs.length > 0 ? buildPreviewCatalog(policy.catalog, dynamicRegs) : policy.catalog
-          const routed = product.route({ product: input.product, areas: input.areas }, previewCatalog)
+          // Dispatchable routing uses the original policy catalog exclusively.
+          const routed = product.route({ product: input.product, areas: input.areas }, policy.catalog)
           if (!routed || !Array.isArray(routed.stations) || routed.stations.length === 0) {
+            const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })
+            if (dynamicRegs.length > 0) {
+              const previewCatalog = buildPreviewCatalog(policy.catalog, dynamicRegs)
+              const previewRouted = product.route({ product: input.product, areas: input.areas }, previewCatalog)
+              if (previewRouted && Array.isArray(previewRouted.stations) && previewRouted.stations.length > 0) {
+                const observeOnlyStations = previewRouted.stations.filter((st) => !policy.stationsById.has(st))
+                if (observeOnlyStations.length > 0) {
+                  return jsonContent({
+                    ok: false,
+                    code: "blocked",
+                    reason: "observe_only_registration_cannot_dispatch",
+                    previewOnly: true,
+                    dispatchable: false,
+                    product: input.product,
+                    areas: input.areas,
+                    stations: previewRouted.stations,
+                    edges: previewRouted.edges || [],
+                    observeOnlyStations,
+                    nextAction:
+                      "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched until added to private policy with a station manifest.",
+                  })
+                }
+              }
+            }
             return jsonContent({
               ok: false,
               code: "blocked",
               reason: routed?.reason ?? "unroutable_product_areas",
               nextAction: "Consult sous-chef with curated catalog facts; do not expand scope automatically.",
-            })
-          }
-          const observeOnlyStations = routed.stations.filter((st) => !policy.stationsById.has(st))
-          if (observeOnlyStations.length > 0) {
-            return jsonContent({
-              ok: false,
-              code: "blocked",
-              reason: "observe_only_registration_cannot_dispatch",
-              previewOnly: true,
-              dispatchable: false,
-              product: input.product,
-              areas: input.areas,
-              stations: routed.stations,
-              edges: routed.edges || [],
-              observeOnlyStations,
-              nextAction:
-                "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched until added to private policy with a station manifest.",
             })
           }
           const oid = input.orderId

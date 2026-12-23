@@ -227,6 +227,19 @@ function resolveHomeHqPolicy(policy, { allowNonHomeHqEmpty = false } = {}) {
   const locationRoots = new Set([canonicalHeadRoot])
   const catalogKeys = new Set()
 
+  const addLocationRoot = (rawRoot) => {
+    if (
+      typeof rawRoot !== "string" ||
+      rawRoot.length === 0 ||
+      rawRoot.includes("\0") ||
+      !path.isAbsolute(rawRoot)
+    ) {
+      return
+    }
+    const real = safeRealpath(rawRoot)
+    locationRoots.add(real ?? path.resolve(rawRoot))
+  }
+
   const addStationReg = (st) => {
     if (!isPlainObject(st)) return
     if (typeof st.id === "string" && st.id.length > 0) {
@@ -235,10 +248,7 @@ function resolveHomeHqPolicy(policy, { allowNonHomeHqEmpty = false } = {}) {
     if (typeof st.forgeRepo === "string" && st.forgeRepo.length > 0) {
       forgeRepos.add(st.forgeRepo.toLowerCase())
     }
-    if (typeof st.root === "string" && path.isAbsolute(st.root)) {
-      const real = safeRealpath(st.root)
-      if (real) locationRoots.add(real)
-    }
+    addLocationRoot(st.root)
   }
 
   if (policy.stationsById instanceof Map) {
@@ -253,13 +263,16 @@ function resolveHomeHqPolicy(policy, { allowNonHomeHqEmpty = false } = {}) {
     }
   }
 
+  if (policy.locationRoots instanceof Set || Array.isArray(policy.locationRoots)) {
+    for (const locRoot of policy.locationRoots) {
+      addLocationRoot(locRoot)
+    }
+  }
+
   if (Array.isArray(policy.locations)) {
     for (const loc of policy.locations) {
       if (!isPlainObject(loc)) continue
-      if (typeof loc.root === "string" && path.isAbsolute(loc.root)) {
-        const real = safeRealpath(loc.root)
-        if (real) locationRoots.add(real)
-      }
+      addLocationRoot(loc.root)
       if (Array.isArray(loc.stations)) {
         for (const st of loc.stations) addStationReg(st)
       }
