@@ -245,7 +245,11 @@ export function createRailStore(deps: RailStoreDeps) {
       return
     }
 
-    const normalized = normalizeSnapshot(res.json)
+    const payload =
+      res.json && typeof res.json === "object" && !Array.isArray(res.json) && "output" in res.json
+        ? (res.json as Record<string, unknown>).output
+        : res.json
+    const normalized = normalizeSnapshot(payload)
     if (!normalized.ok) {
       state.error = normalized.error
       state.lastErrorAt = now()
