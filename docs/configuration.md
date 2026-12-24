@@ -78,6 +78,6 @@ See [tool inputs, responses and consent limits](tools.md). These are not termina
 | Bound station | `pass_report`, `pass_progress` | Checkpoints, results and a display-only checklist for its own task only |
 | Bound station | `pass_admin` | Issues and milestones in the station's own repository, for its own admin order only |
 | Work discovery agent | `pass_intake_report` | Structured candidates for one pending Jira run, not a claim |
-| Sous Chef | None | Advice from supplied context only |
+| [Sous Chef](sous-chef.md) | None | A host check, not an agent: orders fixes for kitchen problems when turned on |
 
 **Next:** [Customize the workflow](recipes.md) · [Check permissions](safety.md)

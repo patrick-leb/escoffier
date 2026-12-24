@@ -149,7 +149,7 @@ export async function start(ctx, deps = {}) {
     }
   }
 
-  let persistedSettings = { models: {}, instructions: {}, rail: null, compaction: null }
+  let persistedSettings = { models: {}, instructions: {}, rail: null, compaction: null, sousChef: null }
   let settingsError = null
   if (policy.ok) {
     const settingsRes = readSettingsFile({ profile: policy.profile, kitchenHome })

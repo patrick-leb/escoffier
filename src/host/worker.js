@@ -18,6 +18,7 @@ import {
   submitQueuedStationPrompt,
 } from "./sessions.js"
 import { drainHeadNotifications } from "./notifications.js"
+import { orderKitchenFixes } from "./sous-chef.js"
 import {
   MAX_RETRY_AFTER_MS,
   extractRetryAfterMs,
@@ -1432,13 +1433,14 @@ export function createWorker({
       const recovery = await recoverAndReconcile()
       const releases = await releaseVerifiedTerminalHolds()
       await releaseBacklogLocks()
+      const fixes = await orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps }).catch(() => null)
       const admission = await admitWaitingNodes()
       const dispatches = await pumpStationDispatches()
       const notifications = await drainHeadNotifications({ ctx, pass, state, now })
       const schedules = await tickSchedules()
       const jobs = await pumpJobs()
       await wakeStations()
-      return { recovery, releases, admission, dispatches, notifications, schedules, jobs }
+      return { recovery, releases, fixes, admission, dispatches, notifications, schedules, jobs }
     })()
 
     try {

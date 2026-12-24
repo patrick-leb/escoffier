@@ -150,15 +150,13 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
 
     const agents = await ctx.agent.list()
     const head = agents.find((a) => a.id === "head-chef")
-    const sous = agents.find((a) => a.id === "sous-chef")
     const aboyeur = agents.find((a) => a.id === "aboyeur-jira")
 
-    assert.ok(head && sous && aboyeur)
+    assert.ok(head && aboyeur)
     assert.equal(cleanup.controller.state.enabledAgents["head-chef"], true)
-    assert.equal(cleanup.controller.state.enabledAgents["sous-chef"], true)
     assert.equal(cleanup.controller.state.enabledAgents["aboyeur-jira"], true)
 
-    // Context hook strips shell/edit/execute/MCP from head-chef and strips ALL tools from sous-chef
+    // Context hook strips shell/edit/execute/MCP and delegation from head-chef
     const sampleTools = {
       shell: {},
       edit: {},
@@ -180,11 +178,8 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
     const headTools = ctx.__test.runContextHooks("head-chef", sampleTools)
     assert.deepEqual(
       Object.keys(headTools).sort(),
-      ["pass_briefing", "pass_dispatch", "pass_plan", "pass_recover", "pass_schedule", "pass_settings", "pass_status", "subagent"],
+      ["pass_briefing", "pass_dispatch", "pass_plan", "pass_recover", "pass_schedule", "pass_settings", "pass_status"],
     )
-
-    const sousTools = ctx.__test.runContextHooks("sous-chef", sampleTools)
-    assert.deepEqual(Object.keys(sousTools), [])
 
     const aboyeurTools = ctx.__test.runContextHooks("aboyeur-jira", sampleTools)
     assert.deepEqual(Object.keys(aboyeurTools).sort(), ["jira_search_issues", "pass_intake_report"])
@@ -196,11 +191,7 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
     )
     await assert.rejects(
       () => ctx.__test.invokeTool("subagent", { agent: "build" }, { agent: "head-chef", sessionID: "s1" }),
-      /only delegate to sous-chef/,
-    )
-    await assert.rejects(
-      () => ctx.__test.invokeTool("pass_status", {}, { agent: "sous-chef", sessionID: "s2" }),
-      /zero tool permissions/,
+      /head-chef cannot execute tool subagent/,
     )
     await assert.rejects(
       () => ctx.__test.invokeTool("jira_create_issue", {}, { agent: "aboyeur-jira", sessionID: "s3" }),

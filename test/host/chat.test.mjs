@@ -16,7 +16,7 @@ test("Head Chef treats unrelated questions as conversation, not work orders", as
   const { head } = await registerHead("home")
   assert.equal(head.mode, "primary")
   assert.match(head.system, /Answer general questions directly as ordinary conversation, even when unrelated/)
-  assert.match(head.system, /Unless the user clearly requests the action, do not create an order, call pass_\* tools, write to memory, escalate to sous-chef, or dispatch a station/)
+  assert.match(head.system, /Unless the user clearly requests the action, do not create an order, call pass_\* tools, write to memory, or dispatch a station/)
   assert.match(head.system, /unavailable tools to verify current facts, say what you cannot verify/)
   assert.match(head.system, /By default across all profiles \(Home and Work\) when no custom verifyConsent wrapper is installed/)
   assert.match(head.system, /dispatch, schedule, and settings proposals proceed directly once validated and atomically consumed/)
@@ -33,7 +33,6 @@ test("Head Chef chat retains deny-by-default permissions and command isolation",
     { action: "*", resource: "*", effect: "deny" },
     ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_register_project"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
-    { action: "subagent", resource: "sous-chef", effect: "allow" },
     { action: "escoffier_consent", resource: "*", effect: "ask" },
     { action: "escoffier_register_project", resource: "*", effect: "ask" },
   ])
@@ -42,7 +41,7 @@ test("Head Chef chat retains deny-by-default permissions and command isolation",
   }
   await assert.rejects(
     ctx.__test.invokeTool("subagent", { agent: "chef-de-partie" }, { agent: head.id }),
-    /may only delegate to sous-chef/,
+    /head-chef cannot execute tool subagent/,
   )
 })
 
@@ -53,7 +52,6 @@ test("Head Chef on Work HQ does not grant pass_register_project or Home registra
     { action: "*", resource: "*", effect: "deny" },
     ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
-    { action: "subagent", resource: "sous-chef", effect: "allow" },
     { action: "escoffier_consent", resource: "*", effect: "ask" },
   ])
   assert.doesNotMatch(head.system, /pass_register_project/)

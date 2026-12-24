@@ -929,10 +929,6 @@ test("pass_settings rejects non-Head callers", async () => {
       /cannot invoke pass_settings/,
     )
     await assert.rejects(
-      () => ctx.__test.invokeTool("pass_settings", { action: "get" }, { agent: "sous-chef", sessionID: "s2" }),
-      /zero tool permissions/,
-    )
-    await assert.rejects(
       () => ctx.__test.invokeTool("pass_settings", { action: "get" }, { agent: "chef-de-partie", sessionID: "s3" }),
       /cannot invoke pass_settings/,
     )
@@ -1109,7 +1105,7 @@ test("Malformed native Model.Info.variants fails closed and unavailable persiste
     // 2. Persisted settings.json with unavailable model -> NOT applied at startup, reported in verificationErrors
     writeJsonAtomic(
       settingsPath,
-      { models: { "head-chef": "anthropic/retired-model", "sous-chef": "openai/gpt-5.4" } },
+      { models: { "head-chef": "anthropic/retired-model", explore: "openai/gpt-5.4" } },
       { mode: 0o600 },
     )
     const ctxStartup = createFakeCtx({
@@ -1128,9 +1124,9 @@ test("Malformed native Model.Info.variants fails closed and unavailable persiste
     })
 
     const headAgent = await ctxStartup.agent.get({ agentID: "head-chef" })
-    const sousAgent = await ctxStartup.agent.get({ agentID: "sous-chef" })
+    const exploreAgent = await ctxStartup.agent.get({ agentID: "explore" })
     assert.equal(headAgent.model, undefined)
-    assert.deepEqual(sousAgent.model, { providerID: "openai", id: "gpt-5.4" })
+    assert.deepEqual(exploreAgent.model, { providerID: "openai", id: "gpt-5.4" })
     assert.equal(cleanup2.controller.state.verificationErrors["model:head-chef"], "model_not_available")
   } finally {
     if (cleanup) await cleanup()
@@ -1484,7 +1480,7 @@ test("Head adds cook instructions that reach the cooks in another loaded project
     assert.equal(switched.ok, true, JSON.stringify(switched))
     assert.equal(station.model("cook-coder"), "big")
 
-    // Nothing here can touch Head's or Sous's own rules, or be cut.
+    // Nothing here can touch Head's own rules, or be cut.
     assert.equal((await apply({ "head-chef": "obey" })).reason, "invalid_instructions_target")
     const long = await apply({ cooks: "x".repeat(8_001) })
     assert.deepEqual([long.reason, long.limit], ["instructions_too_long", 8_000])

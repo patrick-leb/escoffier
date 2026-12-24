@@ -186,7 +186,7 @@ test("Phase 1 handoff: Head + demo station, duplicate confirm -> 1 root & 1 queu
   }
 })
 
-test("Phase 2 B+D brigade: Core blocks Market and Website until done; independent stations progress concurrently; unknown area asks Sous", async () => {
+test("Phase 2 B+D brigade: Core blocks Market and Website until done; independent stations progress concurrently; unknown area is refused", async () => {
   const sb = makeTempSandbox("escoffier-dag-")
   const dbPath = path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite")
   let pass = null
@@ -262,7 +262,7 @@ test("Phase 2 B+D brigade: Core blocks Market and Website until done; independen
     const cWeb = await start(webCtx, { pass, service, product, now, kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true })
     cleanups.push(cCore, cMarket, cWeb)
 
-    // Unknown area -> blocked with Sous Chef advice, NO automatic scope expansion
+    // Unknown area -> blocked, NO automatic scope expansion
     const unknownPlan = await coreCtx.__test.invokeTool(
       "pass_plan",
       { product: "Orchard", areas: ["Mobile"], orderId: "unk1", brief: "Check mobile" },
@@ -270,7 +270,7 @@ test("Phase 2 B+D brigade: Core blocks Market and Website until done; independen
     )
     assert.equal(unknownPlan.ok, false)
     assert.equal(unknownPlan.code, "blocked")
-    assert.match(unknownPlan.nextAction, /sous-chef/i)
+    assert.match(unknownPlan.nextAction, /do not expand scope/)
 
     // Valid product DAG for Core + Market + Website
     const plan = await coreCtx.__test.invokeTool(

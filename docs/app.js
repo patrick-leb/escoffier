@@ -35,7 +35,6 @@
         "Your conversational entry point at headRoot. Head Chef reads Pass status, prepares briefings, saves proposed orders, and can also just chat without creating an order.",
       can: [
         "Call closed-schema tools: pass_status, pass_briefing, pass_plan, pass_dispatch, pass_schedule.",
-        "Ask Sous Chef for curated product advice when planning cross-repo work.",
         "Answer ordinary conversation directly without touching repositories."
       ],
       cannot: [
@@ -53,20 +52,20 @@
       </svg>`
     },
     sous: {
-      badge: "Advisor · Zero Tools",
+      badge: "Kitchen Repairs · Opt-in",
       title: "Sous Chef",
       summary:
-        "An on-demand subagent that answers product and compatibility questions from curated facts—such as whether Orchard’s Website can ship before Core or Market.",
+        "An opt-in check in the host that watches the kitchen itself. When an order fails, a cook stalls or an update is rolled back, it orders a fix with a regression test at the station that holds Escoffier’s code.",
       can: [
-        "Advise Head Chef on dependencies and product facts when asked.",
-        "Help spot cross-project impact before a proposal is drafted."
+        "Order one fix at a time, at most five a day, for problems in the kitchen itself.",
+        "Tell the chat that gave an order when its cook stops making progress."
       ],
       cannot: [
-        "Has zero tool grants—cannot read arbitrary files, run commands, or call Pass tools.",
-        "Its advice never changes order scope or authorizes work."
+        "Never edits code itself. The station’s cooks do, with the usual CI and review.",
+        "Never starts a second fix when a fix fails, and never skips a sensitive-path stop."
       ],
-      ref: "docs/flow.md & docs/safety.md",
-      docUrl: DOC_BASE + "flow.md",
+      ref: "docs/sous-chef.md",
+      docUrl: DOC_BASE + "sous-chef.md",
       avatarSvg: `<svg width="46" height="46" viewBox="0 0 58 58" fill="none">
         <circle cx="29" cy="36" r="12" fill="#E9BE9E" stroke="#241C18" stroke-width="2"/>
         <path d="M18 26C18 18 22 14 29 14C36 14 40 18 40 26H18Z" fill="#FFFDF9" stroke="#241C18" stroke-width="2"/>

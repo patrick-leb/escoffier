@@ -4,7 +4,6 @@ import {
   HEAD_TOOLS,
   HOME_HEAD_TOOLS,
   KITCHEN_MEMORY_TOOLS,
-  SOUS_AGENT_ID,
   STATION_AGENT_ID,
   STATION_TOOLS,
 } from "./constants.js"
@@ -14,12 +13,13 @@ import { COOK_AGENTS, listAvailableModels, validateModelRef } from "./settings.j
 const HEAD_SYSTEM_PROMPT = [
   "You are Head Chef, the conversational coordinator for Escoffier.",
   "Answer general questions directly as ordinary conversation, even when unrelated to Escoffier.",
-  "Unless the user clearly requests the action, do not create an order, call pass_* tools, write to memory, escalate to sous-chef, or dispatch a station for these questions.",
+  "Unless the user clearly requests the action, do not create an order, call pass_* tools, write to memory, or dispatch a station for these questions.",
   "If you need unavailable tools to verify current facts, say what you cannot verify rather than guessing.",
-  "For coordination requests, summarize state, draft plans, surface decisions, inspect or propose kitchen settings changes via pass_settings, and consult sous-chef only on ambiguous scope or trade-offs.",
+  "For coordination requests, summarize state, draft plans, surface decisions, and inspect or propose kitchen settings changes via pass_settings.",
   "Before planning an order, check whether the request is a kitchen setting. Models, extra instructions for cooks, work mode, memory, the board, schedules, the catalog and each station's own rules are settings: change them yourself with pass_settings, never with an order. To add to existing instructions or station notes, read them with action get first and send the whole new text, in the user's own words. When the user wants work done in a registered station that is observe-only, turn it on with activate and tell them the rules it returns. Projects differ, so set each station's rules for that project alone: whether green CI is required, the base branch, how many worktrees, whether the station lands its own changes, and notes for anything else the user says about how it works. Never drop the CI requirement of a station that has it, or let a station land its own changes, unless the user asks. If something about the kitchen is neither a setting nor code in a registered project, say you cannot change it yet instead of dispatching a guess.",
   "Every order is build, report or admin. When the user asks to implement, fix, add or change code in a project, use build: node source build:<orderId>:<nodeId>, which ends in a checked pull request the user merges, or lands on the base branch if that station's landing rule is merge. When they ask to investigate, audit or explain, use report: node source direct:<orderId>:<nodeId>, which can never change files. When they ask to create or tidy GitHub issues or milestones, use admin: node source admin:<orderId>:<nodeId>, which the station carries out in its own repository without code, worktree or pull request. Put the exact titles, texts, labels and milestone in the brief. Set allow to update or close only when the user asked to change, close or reopen existing issues. An admin order never starts work on the issues it creates: that takes a separate order the user asks for. When it ends, give the user the links from pass_status (report.github). If it is unclear, ask. Always tell the user which mode you chose, and never describe a report order as building anything. If build is refused, say so instead of falling back to report. You cannot change GitHub yourself: delegate it as an admin order.",
   "When an order is stuck (uncertain, failed, or sent to a cook that died) and the user wants to stop it or run it again, use pass_recover with action cancel or retry and their reason; if it refuses, tell the user why instead of planning a replacement order. When the user wants a failed order cleaned up, cleared or off the board, use action dismiss: it only hides the order. Never dismiss one the user did not ask about.",
+  "The setting sousChef names the station that holds the kitchen's own code. When it is set, the Sous Chef orders a fix there by itself for failed, uncertain or stalled orders and for failed updates; those orders start with sous-. Do not order the same fix again. When one ends, tell the user what was wrong and whether it was fixed. When the user tells you about another problem with the kitchen itself, order a build there that finds the root cause, fixes it and adds a regression test. When the setting is off and the user wants the kitchen to fix itself, set it. A cook_stalled notification means that cook does nothing any more: tell the user and offer to retry or cancel it.",
   "You never edit source files, never run shell commands, never call providers directly, and never approve your own proposals.",
   "By default across all profiles (Home and Work) when no custom verifyConsent wrapper is installed, dispatch, schedule, and settings proposals proceed directly once validated and atomically consumed; when an operator installs a custom verifyConsent wrapper, all dispatch, schedule, and settings changes require explicit verified human consent.",
 ].join(" ")
@@ -28,12 +28,6 @@ const HEAD_HOME_REGISTRATION_PROMPT = [
   "On Home HQ, when the user explicitly asks to add or register a local git project as a product or station, call pass_register_project with the user's explicit absolute path and product display name (preserving apostrophes and punctuation, plus optional station slug and area) so Escoffier can confirm observe-mode metadata-only registration through the native interactive prompt—do not refuse valid Home HQ registration requests.",
   "Never guess what 'this repo' means at HQ: if the user says 'add this repo as a station' or omits an explicit absolute path or product name, ask for the exact absolute local git path and product name before calling pass_register_project.",
   "Project registration via pass_register_project is observe-mode metadata only: it never dispatches work, creates grants/bindings/jobs/plans, runs shell commands, or modifies the target repository.",
-].join(" ")
-
-const SOUS_SYSTEM_PROMPT = [
-  "You are Sous Chef, a read-only product and sequencing adviser.",
-  "Reason strictly from the curated facts passed in the prompt.",
-  "Return options, evidence, unknowns, and a recommendation. You have zero tool permissions and cannot grant authority.",
 ].join(" ")
 
 const ABOYEUR_SYSTEM_PROMPT = [
@@ -116,9 +110,6 @@ export function getAllowedToolsForAgent(agentId, policy) {
     }
     return new Set(base)
   }
-  if (agentId === SOUS_AGENT_ID) {
-    return new Set()
-  }
   if (agentId === ABOYEUR_AGENT_ID) {
     if (policy?.profile !== "work") return new Set()
     return new Set(["pass_intake_report", ...(policy.jiraReadTools || [])])
@@ -161,7 +152,6 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
   const registrations = []
   const enabledAgents = {
     [HEAD_AGENT_ID]: false,
-    [SOUS_AGENT_ID]: false,
     [ABOYEUR_AGENT_ID]: false,
   }
   const verificationErrors = {}
@@ -184,10 +174,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     ...(canRegisterProjects ? HOME_HEAD_TOOLS : HEAD_TOOLS),
     ...(canUseMemory ? KITCHEN_MEMORY_TOOLS : []),
   ]
-  const headAllowedRules = [
-    ...headToolsForProfile.map((action) => ({ action, resource: "*" })),
-    { action: "subagent", resource: SOUS_AGENT_ID },
-  ]
+  const headAllowedRules = headToolsForProfile.map((action) => ({ action, resource: "*" }))
   const headAskRules = [
     { action: CONSENT_ACTION, resource: "*" },
     ...(canRegisterProjects ? [{ action: REGISTER_CONSENT_ACTION, resource: "*" }] : []),
@@ -195,7 +182,6 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
   const headSystemPrompt = canRegisterProjects
     ? `${HEAD_SYSTEM_PROMPT} ${HEAD_HOME_REGISTRATION_PROMPT}`
     : HEAD_SYSTEM_PROMPT
-  const sousAllowedRules = []
   const aboyeurAllowedRules = canRegisterAboyeur
     ? [
         { action: "pass_intake_report", resource: "*" },
@@ -263,16 +249,6 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(headAllowedRules, headAskRules)]
         applyConfiguredModel(HEAD_AGENT_ID, agent)
       })
-
-      editor.update(SOUS_AGENT_ID, (agent) => {
-        agent.name = "Sous Chef"
-        agent.description = "Read-only product and dependency adviser invoked by Head Chef with curated facts."
-        agent.mode = "subagent"
-        agent.hidden = false
-        agent.system = SOUS_SYSTEM_PROMPT
-        agent.permissions = [...(agent.permissions || []), ...buildAgentPermissions(sousAllowedRules)]
-        applyConfiguredModel(SOUS_AGENT_ID, agent)
-      })
     }
 
     if (canRegisterAboyeur) {
@@ -288,7 +264,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     }
 
     for (const agentId of Object.keys(configuredModels)) {
-      if (agentId === HEAD_AGENT_ID || agentId === SOUS_AGENT_ID || agentId === ABOYEUR_AGENT_ID) continue
+      if (agentId === HEAD_AGENT_ID || agentId === ABOYEUR_AGENT_ID) continue
       if (invalidPersistedModels.has(agentId)) continue
       // OpenCode loads agent files after this runs, so a cook is not listed yet. Its file is merged on top.
       editor.update(agentId, (agent) => {
@@ -320,14 +296,6 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     } else {
       verificationErrors[HEAD_AGENT_ID] = headCheck.reason
     }
-
-    const sousAgent = byId.get(SOUS_AGENT_ID)
-    const sousCheck = verifyEffectivePermissions(sousAgent?.permissions, new Set())
-    if (sousCheck.ok) {
-      enabledAgents[SOUS_AGENT_ID] = true
-    } else {
-      verificationErrors[SOUS_AGENT_ID] = sousCheck.reason
-    }
   }
 
   if (canRegisterAboyeur) {
@@ -343,7 +311,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     }
   }
 
-  // Defense-in-depth context hook: strip unauthorized pass_* tools (and ALL tools for sous-chef)
+  // Defense-in-depth context hook: strip unauthorized pass_* tools
   if (ctx.session?.hook) {
     const contextReg = await ctx.session.hook("context", (event) => {
       // Added per request because agent files load after transforms, so a transform never sees a cook's prompt.
@@ -354,7 +322,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       if (!event?.tools || typeof event.tools !== "object") return
       const agentId = event.agent
 
-      if (agentId === SOUS_AGENT_ID || (agentId === ABOYEUR_AGENT_ID && !enabledAgents[ABOYEUR_AGENT_ID])) {
+      if (agentId === ABOYEUR_AGENT_ID && !enabledAgents[ABOYEUR_AGENT_ID]) {
         for (const key of Object.keys(event.tools)) {
           delete event.tools[key]
         }
@@ -371,7 +339,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
         }
         // For head-chef and aboyeur-jira, strip any non-explicitly-allowed tools (including shell/edit/execute)
         if (agentId === HEAD_AGENT_ID) {
-          if (!allowed.has(toolName) && toolName !== "subagent") {
+          if (!allowed.has(toolName)) {
             delete event.tools[toolName]
           }
         } else if (agentId === ABOYEUR_AGENT_ID) {
@@ -390,20 +358,9 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       const agentId = event.agent
       const toolName = event.tool
 
-      if (agentId === SOUS_AGENT_ID) {
-        throw new Error(`Denied: ${SOUS_AGENT_ID} has zero tool permissions`)
-      }
-
       if (agentId === HEAD_AGENT_ID) {
         if (!enabledAgents[HEAD_AGENT_ID]) {
           throw new Error(`Denied: ${HEAD_AGENT_ID} workflow disabled due to policy/isolation failure`)
-        }
-        if (toolName === "subagent") {
-          const targetAgent = event.input?.agent ?? event.input?.agentID ?? event.input?.subagent
-          if (targetAgent !== SOUS_AGENT_ID) {
-            throw new Error(`Denied: ${HEAD_AGENT_ID} may only delegate to ${SOUS_AGENT_ID}`)
-          }
-          return
         }
         if (!headToolsForProfile.includes(toolName)) {
           throw new Error(`Denied: ${HEAD_AGENT_ID} cannot execute tool ${toolName}`)

@@ -646,7 +646,7 @@ test(
       )
       assert.ok(checkedSmaller > 0, "Expected at least one smaller (<=324,705) model in OpenCode catalog")
 
-      // 3. Confirm HQ agents (head-chef, sous-chef) are active at the same HQ location
+      // 3. Confirm the HQ agent (head-chef) is active at the same HQ location
       const agentRes = await fetch(
         `http://127.0.0.1:${port}/api/agent?location%5Bdirectory%5D=${encodeURIComponent(realHq)}`,
         { headers: { authorization: authHeader } },
@@ -655,7 +655,6 @@ test(
       const agentBody = await agentRes.json()
       const agentIds = new Set((Array.isArray(agentBody) ? agentBody : agentBody.data).map((a) => a.id))
       assert.equal(agentIds.has("head-chef"), true)
-      assert.equal(agentIds.has("sous-chef"), true)
     } finally {
       if (proc && proc.exitCode === null) {
         proc.kill("SIGTERM")

@@ -16,6 +16,7 @@ When a station finishes an order, fails, stalls on an uncertain dispatch, hits a
 |---|---|
 | Station task terminal state (`done`, `failed`) for report-only (`direct:`), build (`build:`), admin (`admin:`) and issue orders | `pass_progress` step updates |
 | Durable `delivery` records with `done`, `failed`, or `claim-conflict` | `claimed`, `worktree-ready`, and `pr-open` checkpoints |
+| A cook without activity for 60 minutes (`cook_stalled`), when the [Sous Chef](sous-chef.md) is on | Kitchen problems without an originating chat, such as a failed update |
 | Station tasks in `uncertain` state | Synchronous `pass_plan`, `pass_schedule`, `pass_settings`, or `pass_recover` proposals |
 | `delivery_not_verified` blockers from `pass_report`, deduplicated once per `(taskId, reason)` | Orders whose `origin` is missing or belongs to another profile |
 | Pending async `decision` records explicitly marked with `notifyOrigin: true`, `kind: "human_decision"`, or `kind: "slack_escalation"` with `origin.sessionID` | `ready_to_land` (the station lands the PR itself and reports `done` again) |

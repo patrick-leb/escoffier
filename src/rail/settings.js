@@ -26,7 +26,6 @@ export const RAIL_ASSIGNMENT_STATUSES = Object.freeze([
 
 export const RAIL_PUBLIC_ROLES = Object.freeze([
   "head-chef",
-  "sous-chef",
   "chef-de-partie",
   "aboyeur-jira",
 ])

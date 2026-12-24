@@ -45,7 +45,6 @@ export const DEFAULT_TICK_MS = 15_000
 export const RETRY_DELAYS_MS = Object.freeze([30_000, 120_000, 480_000])
 
 export const HEAD_AGENT_ID = "head-chef"
-export const SOUS_AGENT_ID = "sous-chef"
 export const ABOYEUR_AGENT_ID = "aboyeur-jira"
 export const STATION_AGENT_ID = "chef-de-partie"
 

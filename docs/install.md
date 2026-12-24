@@ -27,7 +27,7 @@ Run in a clean shell without provider secrets, custom OpenCode overrides or an i
 ESCOFFIER_PROFILE=home node --test test/integration/native-host.test.mjs
 ```
 
-Look for **one pass, zero skips**. The test skips if it cannot find OpenCode 2.5.1. It runs `opencode serve` on loopback with separate HOME, XDG and kitchen directories. It checks plugin ID `escoffier` is active, `head-chef` is a primary agent, `sous-chef` is a subagent with no tool grants, and `pass.sqlite` exists. A pass does not establish working dispatch, consent provenance or provider connectivity.
+Look for **one pass, zero skips**. The test skips if it cannot find OpenCode 2.5.1. It runs `opencode serve` on loopback with separate HOME, XDG and kitchen directories. It checks plugin ID `escoffier` is active, `head-chef` is a primary agent, and `pass.sqlite` exists. A pass does not establish working dispatch, consent provenance or provider connectivity.
 
 **You can stop here.** To inspect a project manually, continue with a separate disposable local account or clean sandbox. Do not reuse a production kitchen home or a directory with inherited plugins.
 
@@ -133,7 +133,7 @@ Both pairs are checked against the actual policy loader with temporary substitut
 
 ## What loading does not connect
 
-- The plugin registers coordinators (`head-chef` and `sous-chef`), not `chef-de-partie` or cook definitions. Real handoffs require those agents at the target location and a separately reviewed permission model. Never grant broad permissions just to clear a failed test.
+- The plugin registers `head-chef`, not `chef-de-partie` or cook definitions. Real handoffs require those agents at the target location and a separately reviewed permission model. Never grant broad permissions just to clear a failed test.
 - The default entry point opens The Pass and loads service and product modules. It supplies no external provider bindings or consent verifier, so valid proposals go ahead without a separate approval prompt. The [trusted wrapper factory](providers.md) accepts `verifyConsent`, `verifyJiraScope`, scoped jobs and an optional Work Slack transport. These are code, not JSON options.
 - Unbound deterministic jobs are excluded from the factory's local worker. An existing task can remain pending. A lower-level worker that encounters an unsupported handler fails the task, not a successful no-op. A requested memory probe without an implementation reports degraded.
 - `pass_report` checks Home GitHub claims and pull requests through the signed-in `gh`. Jira claim checks and an optional memory probe require separate lower-level host dependencies. Binding a scheduled forge reader does **not** enable delivery verification or merge authority.

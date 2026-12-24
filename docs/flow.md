@@ -9,7 +9,7 @@ The diagram shows a configured deployment. By default, valid dispatch and schedu
 ```text
 1  You, the Executive Chef
              ↕ proposals and verified decisions
-2  Head Chef ── asks for advice ──→ Sous Chef
+2  Head Chef          Sous Chef (repairs the kitchen, opt-in)
              ↕ confirmed orders and status
 3  The Pass ← scoped candidates ── Aboyeur
           ↙     ↘
@@ -19,7 +19,7 @@ The diagram shows a configured deployment. By default, valid dispatch and schedu
 ```
 
 1. **You** own priorities, exceptions and sensitive decisions. You remain the final authority—never delegate approvals to an agent.
-2. **Head Chef** is the conversation, not a code editor or approver. **Sous Chef** answers product questions on demand from curated facts, for example whether two features can ship independently. Its advice does not change scope.
+2. **Head Chef** is the conversation, not a code editor or approver. **[Sous Chef](sous-chef.md)** is an opt-in check that orders a fix with a regression test when the kitchen itself hits a problem.
 3. **The Pass** records orders, decisions, reservations and outstanding effects. **Aboyeur** brings in candidates, not assignments. The Work-only **Maître d’Hôtel** handles narrowly scoped Slack questions separately; a message is not an order.
 4. Each **Chef de Partie** runs an independent station. One busy project should not interrupt a turn in another. A station can own several tickets up to its configured limit.
 5. **Cooks** explore, implement, review or fix in the assigned ticket worktree. They report to the station, not directly to you. No source edits in the primary checkout.
