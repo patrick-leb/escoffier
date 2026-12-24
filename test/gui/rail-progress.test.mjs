@@ -45,13 +45,13 @@ test("the current step spins and names its agents while they work", async () => 
   assert.equal(current.children[0].type, "loader")
   assert.equal(current.children[0].props.label, "Working on this step")
   assert.equal(spinners(tree), 1)
-  const texts = collectText(findByKey(tree, "rail-card-ORD-1::n1"))
-  for (const t of ["Fix the empty cart", "ORD-1 / n1", "32m", "3 agents working", "cook-coder: Write it", "cook-tester: Test it"]) {
+  const texts = collectText(findByKey(tree, "rail-inspector"))
+  for (const t of ["Fix the empty cart", "ORD-1", "32m", "3 agents working", "cook-coder: Write it", "cook-tester: Test it"]) {
     assert.ok(texts.includes(t), t)
   }
   assert.equal(findByKey(tree, "rail-agents-working").props.text, "3 agents working")
-  // The header folds a live card.
-  findByKey(tree, "rail-card-header-ORD-1::n1").props.onPress({})
+  // The header folds a live node checklist.
+  findByKey(tree, "rail-task-header-ORD-1::n1").props.onPress({})
   assert.equal(findByKey(render(), "rail-steps-ORD-1::n1"), null)
   host.dispose()
 })
@@ -114,7 +114,7 @@ test("the pull request opens only through a checked link", async () => {
   assert.deepEqual(host.openedUrls, [URL])
   assert.equal(findByKey(render(), "rail-pr-ORD-1::n2"), null)
   assert.ok(collectText(render()).includes("PR #7"))
-  assert.ok(collectText(render()).includes("Checks running"))
+  assert.ok(collectText(render()).some((t) => t.includes("Checks running")))
   host.dispose()
 })
 
@@ -130,11 +130,41 @@ test("a failed order shows its reason at the step where it stopped, with one sta
       nodes: [{ id: "n1", station: "demo", state: "failed", progress: failed }],
     }),
   ])
-  const node = findByKey(render(), "rail-card-ORD-1::n1")
+  const node = findByKey(render(), "rail-inspector")
   assert.ok(collectText(findByKey(node, "rail-step-ORD-1::n1-1")).includes(why))
   assert.equal(findByKey(node, "rail-step-ORD-1::n1-1").children[0].props.label, "Stopped")
-  const badges = findAll(node, (n) => n.type === "badge").map((n) => [n.props.text, n.props.variant])
-  assert.deepEqual(badges, [["0/1 done · 1 blocked", "danger"], ["failed, needs you", "danger"], ["demo", "neutral"]])
+  assert.ok(collectText(node).some((t) => t.includes("failed, needs you")))
+  assert.equal(findAll(node, (n) => n.type === "badge" && n.props.text === "Blocked").length, 0)
+  host.dispose()
+})
+
+test("long active checklists collapse completed and distant pending steps with disclosure toggles", async () => {
+  const longSteps = [
+    step("Done 1", "completed"),
+    step("Done 2", "completed"),
+    step("Done 3", "completed"),
+    step("Working now", "in_progress"),
+    step("Next 1", "pending"),
+    step("Next 2", "pending"),
+    step("Later 1", "pending"),
+    step("Later 2", "pending"),
+  ]
+  const { host, render } = await open([card({}, progress({ steps: longSteps }))])
+  let tree = render()
+  assert.equal(findByKey(tree, "rail-step-ORD-1::n1-0"), null)
+  assert.ok(findByKey(tree, "rail-done-steps-toggle-ORD-1::n1"))
+  assert.ok(findByKey(tree, "rail-step-ORD-1::n1-3"))
+  assert.ok(findByKey(tree, "rail-step-ORD-1::n1-4"))
+  assert.ok(findByKey(tree, "rail-step-ORD-1::n1-5"))
+  assert.equal(findByKey(tree, "rail-step-ORD-1::n1-6"), null)
+  assert.ok(findByKey(tree, "rail-pending-steps-toggle-ORD-1::n1"))
+
+  findByKey(tree, "rail-done-steps-toggle-ORD-1::n1").props.onPress({})
+  findByKey(tree, "rail-pending-steps-toggle-ORD-1::n1").props.onPress({})
+  tree = render()
+  assert.ok(findByKey(tree, "rail-step-ORD-1::n1-0"))
+  assert.ok(findByKey(tree, "rail-step-ORD-1::n1-6"))
+  assert.ok(findByKey(tree, "rail-step-ORD-1::n1-7"))
   host.dispose()
 })
 

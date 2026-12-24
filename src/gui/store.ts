@@ -45,8 +45,13 @@ export interface LocationState {
   error: string | null
   lastErrorAt: number | null
   expandedCards: Set<string>
+  expandedCards: Set<string>
   expandedAutomations: Set<string>
   automationNotice: AutomationNotice | null
+  selectedOrderId: string | null
+  compactDetailOpen: boolean
+  expandedDoneSteps: Set<string>
+  expandedPendingSteps: Set<string>
   compactColumn: CompactColumnFilter
   activeTab: RailPanelTab
   stationFilter: StationFilter
@@ -95,8 +100,13 @@ function createLocationState(server: string | null, directory: string | null): L
     error: null,
     lastErrorAt: null,
     expandedCards: new Set<string>(),
+    expandedCards: new Set<string>(),
     expandedAutomations: new Set<string>(),
     automationNotice: null,
+    selectedOrderId: null,
+    compactDetailOpen: false,
+    expandedDoneSteps: new Set<string>(),
+    expandedPendingSteps: new Set<string>(),
     compactColumn: "all",
     activeTab: "board",
     stationFilter: "all",
@@ -335,6 +345,7 @@ export function createRailStore(deps: RailStoreDeps) {
 
     if (changedLocation) {
       state.isolatedOrderId = null
+      state.compactDetailOpen = false
       cancelPoll()
       cancelDebounce()
       deps.onChanged()
@@ -379,6 +390,7 @@ export function createRailStore(deps: RailStoreDeps) {
     state.attempt += 1
     state.loading = false
     state.error = null
+    state.compactDetailOpen = false
     cancelDebounce()
     deps.onChanged()
 
@@ -438,6 +450,58 @@ export function createRailStore(deps: RailStoreDeps) {
     } else {
       state.expandedCards.add(cardId)
     }
+    deps.onChanged()
+  }
+
+  function selectOrder(orderId: string | null) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    const next = typeof orderId === "string" && orderId.length > 0 ? orderId : null
+    state.selectedOrderId = next
+    state.compactDetailOpen = Boolean(next)
+    deps.onChanged()
+  }
+
+  function closeCompactDetail() {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || !state.compactDetailOpen) return
+    state.compactDetailOpen = false
+    deps.onChanged()
+  }
+
+  function toggleDoneSteps(key: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    if (state.expandedDoneSteps.has(key)) {
+      state.expandedDoneSteps.delete(key)
+    } else {
+      state.expandedDoneSteps.add(key)
+    }
+    deps.onChanged()
+  }
+
+  function togglePendingSteps(key: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    if (state.expandedPendingSteps.has(key)) {
+      state.expandedPendingSteps.delete(key)
+    } else {
+      state.expandedPendingSteps.add(key)
+    }
+    deps.onChanged()
+  }
+
+  function jumpToOrder(orderId: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || !orderId) return
+    state.activeTab = "board"
+    state.selectedOrderId = orderId
+    state.compactDetailOpen = true
     deps.onChanged()
   }
 
@@ -593,6 +657,11 @@ export function createRailStore(deps: RailStoreDeps) {
     nextPage,
     prevPage,
     toggleCard,
+    selectOrder,
+    closeCompactDetail,
+    toggleDoneSteps,
+    togglePendingSteps,
+    jumpToOrder,
     setCompactColumn,
     setActiveTab,
     setStationFilter,

@@ -258,6 +258,21 @@ export function setupRailWindow(
           onToggleCard: (cardId) => {
             store.toggleCard(cardId)
           },
+          onSelectOrder: (orderId) => {
+            store.selectOrder(orderId)
+          },
+          onCloseCompactDetail: () => {
+            store.closeCompactDetail()
+          },
+          onToggleDoneSteps: (key) => {
+            store.toggleDoneSteps(key)
+          },
+          onTogglePendingSteps: (key) => {
+            store.togglePendingSteps(key)
+          },
+          onJumpToOrder: (orderId) => {
+            store.jumpToOrder(orderId)
+          },
           onToggleIsolateOrder: (orderId) => {
             store.toggleIsolatedOrder(orderId)
           },

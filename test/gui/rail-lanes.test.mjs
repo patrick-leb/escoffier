@@ -126,23 +126,34 @@ test("Desktop GUI renders exact rollout repro, collapsed honest checklist, and z
     })
 
   const tree = render()
-  assert.equal(findByKey(tree, "rail-col-count-orders").props.text, "3")
-  assert.equal(findByKey(tree, "rail-col-count-cooking").props.text, "0")
-  assert.equal(findByKey(tree, "rail-col-count-served").props.text, "1")
+  assert.ok(findByKey(tree, "rail-split-board"))
+  assert.ok(findByKey(tree, "rail-triage-list"))
+  assert.ok(findByKey(tree, "rail-inspector"))
+  assert.equal(findByKey(tree, "rail-section-count-needs_you").props.content, "1")
+  assert.equal(findByKey(tree, "rail-section-cooking"), null)
+  assert.equal(findByKey(tree, "rail-section-queued"), null)
+  assert.equal(findByKey(tree, "rail-section-served"), null)
   assert.equal(findByKey(tree, "rail-agents-working"), null)
 
-  // Completed claimed checklist starts collapsed and expands with honest notice.
+  // Multi-node order renders vertical timeline with notify collapsed and PR #6 link inline
+  assert.ok(findByKey(tree, "rail-task-escoffier-automation-rollout::notify"))
+  assert.ok(findByKey(tree, "rail-task-escoffier-automation-rollout::scheduler"))
+  assert.ok(findByKey(tree, "rail-task-escoffier-automation-rollout::rail"))
+  assert.ok(findByKey(tree, "rail-task-escoffier-automation-rollout::preflight"))
+  assert.ok(findByKey(tree, "rail-pr-escoffier-automation-rollout::notify"))
   assert.equal(findByKey(tree, "rail-steps-escoffier-automation-rollout::notify"), null)
-  const toggle = findByKey(tree, "rail-checklist-toggle-escoffier-automation-rollout::notify")
+
+  // Clicking completed node header expands its recorded cook checklist
+  const toggle = findByKey(tree, "rail-task-header-escoffier-automation-rollout::notify")
   assert.ok(toggle)
-  assert.equal(toggle.props.text, "Cook checklist (1/2 checked)")
   toggle.props.onPress({})
 
   const expanded = render()
   const stepsText = collectText(findByKey(expanded, "rail-steps-escoffier-automation-rollout::notify"))
-  assert.ok(stepsText.includes("Recorded cook checklist (not updated after completion)"))
+  assert.ok(stepsText.includes("Implement notifications"))
+  assert.ok(collectText(findByKey(expanded, "rail-inspector")).some((t) => t.includes("1 of 4 tasks done")))
   assert.equal(collectText(expanded).some((t) => /Ready for you to merge/i.test(t)), false)
-  assert.ok(collectText(expanded).some((t) => t.includes("1/4 done")))
+  assert.ok(collectText(findByKey(expanded, "rail-inspector")).some((t) => /Recorded cook checklist|Cook-reported steps/i.test(t)))
 
   // Sidebar counts match per-node lane counts when unpaginated (3 / 0 / 1).
   const sidebarTree = host.contributions.slots.get("sidebar").render(createMockView(), { server: "local", directory: "/home/kit" })
@@ -156,7 +167,7 @@ test("Desktop GUI renders exact rollout repro, collapsed honest checklist, and z
   host.dispose()
 })
 
-test("Desktop GUI isolates orders across lanes, clears on button & location switch, and works at width 480", async () => {
+test("Desktop GUI switches selected order, uses compact detail/back at width 480, and resets on location switch", async () => {
   const otherCard = {
     id: "other-order-9",
     column: "cooking",
@@ -189,49 +200,33 @@ test("Desktop GUI isolates orders across lanes, clears on button & location swit
     })
 
   let tree = render(960)
-  assert.equal(findByKey(tree, "rail-col-count-orders").props.text, "3")
-  assert.equal(findByKey(tree, "rail-col-count-cooking").props.text, "1")
-  assert.equal(findByKey(tree, "rail-col-count-served").props.text, "1")
+  assert.equal(findByKey(tree, "rail-section-count-needs_you").props.content, "1")
+  assert.equal(findByKey(tree, "rail-section-count-cooking").props.content, "1")
+  assert.ok(findByKey(tree, "rail-task-escoffier-automation-rollout::notify"))
 
-  // Isolate rollout order via badge button
-  findByKey(tree, "rail-order-badge-escoffier-automation-rollout::notify").props.onPress({})
+  // Select other order in left triage list -> updates inspector
+  findByKey(tree, "rail-order-row-other-order-9").props.onPress({})
   tree = render(960)
-  assert.ok(findByKey(tree, "rail-order-isolation-banner"))
-  assert.equal(findByKey(tree, "rail-col-count-orders").props.text, "3")
-  assert.equal(findByKey(tree, "rail-col-count-cooking").props.text, "0")
-  assert.equal(findByKey(tree, "rail-col-count-served").props.text, "1")
-  assert.equal(findByKey(tree, "rail-card-other-order-9::build"), null)
+  assert.ok(collectText(findByKey(tree, "rail-inspector")).some((t) => t.includes("other-order-9")))
+  assert.equal(findByKey(tree, "rail-task-escoffier-automation-rollout::notify"), null)
 
-  // Narrow width 480 renders compact board with isolation banner & accurate counts
-  const compact = render(480)
-  assert.ok(findByKey(compact, "rail-compact-board"))
-  assert.ok(findByKey(compact, "rail-order-isolation-banner"))
-  assert.equal(findByKey(compact, "rail-col-count-orders").props.text, "3")
-  assert.equal(findByKey(compact, "rail-col-count-cooking").props.text, "0")
-  assert.equal(findByKey(compact, "rail-col-count-served").props.text, "1")
+  // Narrow width 480 shows compact detail with Back button since an order was just selected
+  const compactDetail = render(480)
+  assert.ok(findByKey(compactDetail, "rail-compact-detail"))
+  assert.ok(findByKey(compactDetail, "rail-inspector-back"))
 
-  // Clear filter restores all items
-  findByKey(compact, "rail-order-isolation-clear").props.onPress({})
-  tree = render(960)
-  assert.equal(findByKey(tree, "rail-order-isolation-banner"), null)
-  assert.equal(findByKey(tree, "rail-col-count-cooking").props.text, "1")
-
-  // Location switch clears active isolation filter
-  findByKey(tree, "rail-order-badge-escoffier-automation-rollout::notify").props.onPress({})
-  assert.ok(findByKey(render(960), "rail-order-isolation-banner"))
+  // Location switch resets compact detail back to list
   host.setRoutedSession({ id: "s2", serverId: "local", directory: "/work/other" })
   host.scheduler.flushDeferred()
   await flushMicrotasks()
-  assert.equal(findByKey(render(960, { sessionId: "s2", directory: "/work/other" }), "rail-order-isolation-banner"), null)
-  host.setRoutedSession({ id: "s1", serverId: "local", directory: "/home/kit" })
-  host.scheduler.flushDeferred()
-  await flushMicrotasks()
-  assert.equal(findByKey(render(960), "rail-order-isolation-banner"), null)
+  const otherCompact = render(480, { sessionId: "s2", directory: "/work/other" })
+  assert.ok(findByKey(otherCompact, "rail-compact-board"))
+  assert.equal(findByKey(otherCompact, "rail-compact-detail"), null)
 
   host.dispose()
 })
 
-test("Desktop GUI uses collision-free card keys for hyphenated orderId/nodeId pairs", async () => {
+test("Desktop GUI uses collision-free keys for hyphenated orderId/nodeId pairs", async () => {
   const mkCard = (orderId, nodeId) => ({
     id: orderId,
     column: "orders",
@@ -243,7 +238,10 @@ test("Desktop GUI uses collision-free card keys for hyphenated orderId/nodeId pa
     startedAt: null,
     needsApproval: false,
     blocked: false,
-    nodes: [{ id: nodeId, station: "core", state: "queued", lane: "orders", phase: "queued", nodeStage: "queued", dependsOn: [], waitingOn: [], dismissed: false, progress: null }],
+    nodes: [
+      { id: nodeId, station: "core", state: "queued", lane: "orders", phase: "queued", nodeStage: "queued", dependsOn: [], waitingOn: [], dismissed: false, progress: null },
+      { id: `${nodeId}-2`, station: "core", state: "queued", lane: "orders", phase: "queued", nodeStage: "queued", dependsOn: [], waitingOn: [], dismissed: false, progress: null },
+    ],
   })
   const host = createMockGuiHost({
     routedSession: { id: "s1", serverId: "local", directory: "/home/kit" },
@@ -261,7 +259,8 @@ test("Desktop GUI uses collision-free card keys for hyphenated orderId/nodeId pa
   setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => AS_OF })
   await flushMicrotasks()
 
-  const tree = host.contributions.panels.get("rail").render(createMockView(), {
+  const panel = host.contributions.panels.get("rail")
+  const render = () => panel.render(createMockView(), {
     sessionId: "s1",
     directory: "/home/kit",
     active: true,
@@ -269,11 +268,14 @@ test("Desktop GUI uses collision-free card keys for hyphenated orderId/nodeId pa
     width: 960,
     height: 760,
   })
-  const k1 = findByKey(tree, "rail-card-foo-bar::baz")
-  const k2 = findByKey(tree, "rail-card-foo::bar-baz")
-  assert.ok(k1)
-  assert.ok(k2)
-  assert.notEqual(k1, k2)
+  const tree = render()
+  const r1 = findByKey(tree, "rail-order-row-foo-bar")
+  const r2 = findByKey(tree, "rail-order-row-foo")
+  assert.ok(r1 && r2 && r1 !== r2)
+  r1.props.onPress({})
+  assert.ok(findByKey(render(), "rail-task-foo-bar::baz"))
+  r2.props.onPress({})
+  assert.ok(findByKey(render(), "rail-task-foo::bar-baz"))
   host.dispose()
 })
 
