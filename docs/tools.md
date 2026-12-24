@@ -93,7 +93,7 @@ Planning stores a pending proposal, not a dispatch. The result includes `proposa
 
 Reject or cancel if the scope differs. In both cases the host checks session, actor, proposal digest, loaded policy revision and expiry before consuming a decision once. A stale proposal needs a new plan. A digest identifies the proposal, **not the person responding**. See [the local client trust boundary](safety.md#an-order-is-not-an-approval).
 
-After consuming the proposal, the host submits the order and returns `admitted` and `blocked` entries from an admission pass. Match them by order and node ID. A node waiting for prerequisites may be in neither list. The worker checks the queue asynchronously; the default tick interval is 15 seconds and lease duration is 60 seconds. Follow [the task and node states](recovery.md#read-a-dispatch-record), not the presence of a consumed proposal alone.
+After consuming the proposal, the host submits the order and returns `admitted` and `blocked` entries from an admission pass. Match them by order and node ID. A node waiting for prerequisites may be in neither list. Dispatch loads the station's project if needed and wakes its worker right away. The worker checks the queue asynchronously; the default tick interval is 15 seconds and lease duration is 60 seconds. Follow [the task and node states](recovery.md#read-a-dispatch-record), not the presence of a consumed proposal alone.
 
 ## Manage a schedule
 

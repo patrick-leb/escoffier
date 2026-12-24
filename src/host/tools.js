@@ -544,6 +544,7 @@ export async function registerTools({
 
         // Attempt immediate admission without waiting for station execution
         const admission = await worker.admitWaitingNodes()
+        void worker.wakeStations().catch(() => {})
         return jsonContent({
           ok: true,
           orderId: order.id,

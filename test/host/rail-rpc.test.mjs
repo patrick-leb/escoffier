@@ -688,12 +688,14 @@ test("rail RPC returns ALL registered stations (incl. idle & capacity) and isola
       kitchenHome: sb.kitchenHome,
       now: () => 1_700_000_010_000,
       disableEventLoop: true,
+      disableTimer: true,
     })
     workCleanup = await start(workCtx, {
       pass: workPass,
       kitchenHome: sb.kitchenHome,
       now: () => 1_700_000_010_000,
       disableEventLoop: true,
+      disableTimer: true,
     })
 
     const homeSnap = await homeCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
@@ -1505,8 +1507,8 @@ test(
       assert.equal(sdkRes.cards[0].id, "ord-smoke-1")
       assert.ok(Array.isArray(sdkRes.stations) && sdkRes.stations.length === 1)
       assert.equal(sdkRes.stations[0].id, "demo")
-      assert.equal(sdkRes.stations[0].status, "queued")
-      assert.equal(sdkRes.stations[0].queuedCount, 1)
+      // The live worker starts on load, so the order may already have been admitted.
+      assert.ok(["queued", "cooking"].includes(sdkRes.stations[0].status))
       assert.equal(sdkRes.stations[0].capacity, 1)
       assert.deepEqual(sdkRes.settings, {
         servedRetentionHours: 72,

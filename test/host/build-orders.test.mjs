@@ -112,3 +112,58 @@ test("build sources are Home-only and must name their own order and node", () =>
   const long = "o".repeat(63)
   assert.equal(check(`build:${long}:n1`, "home", long).reason, "build_order_id_too_long")
 })
+
+test("HQ loads the project of a station that holds a slot, and no others", async () => {
+  const sb = makeTempSandbox("escoffier-wake-")
+  let pass, cleanup
+  try {
+    const root = fs.realpathSync(sb.base)
+    const [hq, demo, idle] = ["hq", "demo", "idle"].map((d) => path.join(root, d))
+    for (const [id, dir] of [["demo", demo], ["idle", idle]]) {
+      fs.mkdirSync(dir, { recursive: true })
+      writeStationManifest(dir, `.opencode/stations/${id}.json`, createDemoManifest(id, dir))
+    }
+    fs.mkdirSync(hq)
+    writePrivatePolicy(sb.kitchenHome, "home", {
+      version: 1, profile: "home", headRoot: hq, mode: "auto", memory: false,
+      locations: [{ root: hq, stations: [] }, ...[["demo", demo], ["idle", idle]].map(([id, dir]) => ({
+        root: dir,
+        stations: [{ id, manifest: `.opencode/stations/${id}.json`, forgeRepo: `example/${id}`, jiraSite: null, legacy: {} }],
+      }))],
+      jobs: [], catalog: [], jiraReadTools: [], slack: { enabled: false, team: null, channels: [] },
+    })
+    pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({ directory: hq, options: { profile: "home" } })
+    const loaded = []
+    let broken = false
+    const list = ctx.agent.list
+    ctx.agent.list = async (input) => {
+      if (input?.location) loaded.push(input.location.directory)
+      if (input?.location && broken) throw new Error("gone")
+      return list(input)
+    }
+    cleanup = await start(ctx, {
+      pass, service, product, now: () => (t += 100), kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true,
+    })
+    const { worker } = cleanup.controller
+    await worker.tick()
+    assert.deepEqual(loaded, [])
+
+    const order = { id: "o1", nodes: [{ id: "n1", station: "demo", source: "build:o1:n1", after: [], brief: "Build" }] }
+    assert.ok((await pass.apply({ type: "submit", id: "submit:o1", now: t, order })).ok)
+    await worker.tick()
+    assert.deepEqual(loaded, [demo])
+
+    // A project that cannot load is recorded once, not on every tick.
+    broken = true
+    await worker.tick()
+    await worker.tick()
+    const health = (await pass.read()).records.filter((r) => r.key.startsWith("project:"))
+    assert.deepEqual(health.map((r) => [r.version, r.data.status]), [[1, "unavailable"]])
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})

@@ -36,6 +36,9 @@ function arePredecessorsDone(order, node) {
   return true
 }
 
+// Running workers in this server process, by canonical project root.
+const liveWorkers = new Map()
+
 export function createWorker({
   ctx,
   pass,
@@ -56,6 +59,7 @@ export function createWorker({
   let stopped = false
   let slackSeq = 0
   let statsSeq = 0
+  const unloadedRoots = new Set()
 
   async function recordHealth(component, status, detail = null) {
     if (!pass) return
@@ -1141,6 +1145,30 @@ export function createWorker({
   }
 
   /**
+   * Stations only work while OpenCode has their project loaded, and a server restart unloads them.
+   * From HQ, load every station that holds a slot, then tell its worker to look now.
+   */
+  async function wakeStations() {
+    const policy = getPolicy()
+    if (stopped || !pass || !policy?.ok || !policy.isHeadLocation) return
+    const held = (await pass.read()).orders.flatMap((o) => o.nodes).filter((n) => n.held)
+    const roots = new Set(held.map((n) => policy.stationsById.get(n.station)?.root))
+    for (const root of roots) {
+      if (!root || root === policy.canonicalDir) continue
+      try {
+        // Any location-scoped read boots that project and its plugins.
+        await ctx.agent.list({ location: { directory: root } })
+        unloadedRoots.delete(root)
+        void liveWorkers.get(root)?.().catch(() => {})
+      } catch (err) {
+        if (unloadedRoots.has(root)) continue
+        unloadedRoots.add(root)
+        await recordHealth(`project:${sha256Hex(root).slice(0, 12)}`, "unavailable", clampString(String(err?.message ?? err), 200))
+      }
+    }
+  }
+
+  /**
    * Single-flight tick combining recovery, verified terminal hold release, DAG admission,
    * station dispatch, and scheduled jobs.
    */
@@ -1156,6 +1184,7 @@ export function createWorker({
       const dispatches = await pumpStationDispatches()
       const schedules = await tickSchedules()
       const jobs = await pumpJobs()
+      await wakeStations()
       return { recovery, releases, admission, dispatches, schedules, jobs }
     })()
 
@@ -1173,10 +1202,13 @@ export function createWorker({
       void tick().catch(() => {})
     }, tickMs)
     if (typeof timer.unref === "function") timer.unref()
+    liveWorkers.set(policy.canonicalDir, tick)
+    void tick().catch(() => {})
   }
 
   async function stop() {
     stopped = true
+    for (const [root, wake] of liveWorkers) if (wake === tick) liveWorkers.delete(root)
     if (timer) {
       clearInterval(timer)
       timer = null
@@ -1196,6 +1228,7 @@ export function createWorker({
     pumpJobs,
     releaseNode,
     handleSlackEvent,
+    wakeStations,
     startLoop,
     stop,
   }
