@@ -1,5 +1,6 @@
 import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
 import { stationRules } from "./activation.js"
+import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
 import { bindingKey } from "../pass/validate.js"
 
@@ -220,12 +221,15 @@ export async function ensureBoundRoot({
   return { ok: true, sessionID: created.id, binding: readyData, created: true }
 }
 
-export function buildStationDispatchPrompt({ task, stationReg, manifest }) {
+export function buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord }) {
   const { orderId, nodeId, source, brief } = task.payload
   const reportOnly = isDirectSource(source)
   const build = isBuildSource(source)
   const ticket = build ? buildTicket(orderId, nodeId) : null
-  const { requireCi, landing, notes } = stationRules(manifest)
+  const { requireCi, notes } = stationRules(manifest)
+  const landing = effectiveLanding === "merge" || effectiveLanding === "pull-request"
+    ? effectiveLanding
+    : computeEffectiveLanding({ manifest, brief, boundRecord: landingRecord }).landing
   const lines = [
     `[ESCOFFIER DISPATCH]`,
     `taskId: ${task.id}`,
@@ -317,7 +321,38 @@ export async function submitQueuedStationPrompt({
     if (!mapped.ok) return { ok: false, stage: "ticket", reason: "build_ticket_conflict" }
   }
 
-  const text = buildStationDispatchPrompt({ task, stationReg, manifest })
+  // Bind landing policy once for orders without a `pass_dispatch` origin.
+  // If `origin` exists without `landing`, `pass_dispatch` failed to bind (or predates binding) -> fail closed.
+  const nodeLandingKey = landingKey(task.payload.orderId, task.payload.nodeId)
+  const existingOrigin = findRecord(preSnap, "origin", task.payload.orderId)
+  let landingRecord = findRecord(preSnap, LANDING_SPACE, nodeLandingKey)
+  let promptLandingFailed = false
+  if (!landingRecord && !existingOrigin) {
+    try {
+      const bindRes = await recordNodeLanding({
+        pass,
+        now,
+        orderId: task.payload.orderId,
+        node: { id: task.payload.nodeId, station: stationReg.id, brief: task.payload.brief },
+        manifest,
+        reason: "prompt",
+      })
+      if (!bindRes.ok) promptLandingFailed = true
+    } catch {
+      promptLandingFailed = true
+    }
+    const landingSnap = await pass.read()
+    landingRecord = findRecord(landingSnap, LANDING_SPACE, nodeLandingKey)
+  }
+  const effectiveLanding = promptLandingFailed && !landingRecord
+    ? "pull-request"
+    : computeEffectiveLanding({
+        manifest,
+        brief: task.payload.brief,
+        boundRecord: landingRecord,
+      }).landing
+
+  const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord })
   let receipt
   try {
     receipt = await ctx.session.prompt({

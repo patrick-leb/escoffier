@@ -1,4 +1,3 @@
-import { stationRules } from "./activation.js"
 import {
   ABOYEUR_AGENT_ID,
   HEAD_AGENT_ID,
@@ -38,6 +37,7 @@ import { matchesRepo } from "./providers.js"
 import { bindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
+import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { wakeHead } from "./worker.js"
 import {
   INSTRUCTION_TARGETS,
@@ -648,6 +648,37 @@ export async function registerTools({
           proposalId,
         }).catch(() => {})
 
+        const landingBindingWarnings = []
+        for (const node of order.nodes) {
+          const nodeManifest = state.policy.manifestsById.get(node.station)
+          if (!nodeManifest) continue
+          try {
+            const bindRes = await recordNodeLanding({
+              pass,
+              now,
+              orderId: order.id,
+              node,
+              manifest: nodeManifest,
+              reason: "dispatch",
+            })
+            if (!bindRes?.ok) {
+              landingBindingWarnings.push({
+                nodeId: node.id,
+                stationId: node.station,
+                code: bindRes?.code ?? "error",
+                reason: bindRes?.reason ?? "landing_store_failed",
+              })
+            }
+          } catch {
+            landingBindingWarnings.push({
+              nodeId: node.id,
+              stationId: node.station,
+              code: "error",
+              reason: "landing_store_failed",
+            })
+          }
+        }
+
         // Attempt immediate admission without waiting for station execution
         const admission = await worker.admitWaitingNodes()
         void worker.wakeStations().catch(() => {})
@@ -658,6 +689,7 @@ export async function registerTools({
           digest: consent.digest,
           admitted: admission.admitted,
           blocked: admission.blocked,
+          ...(landingBindingWarnings.length > 0 ? { landingBindingWarnings } : {}),
           nextAction: "Queued dispatches run asynchronously on registered station workers; check pass_status.",
         })
       },
@@ -1358,40 +1390,62 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "denied", reason: `live_root_invalid:${liveRoot.reason}` })
         }
 
+        const order = snap.orders.find((o) => o.id === task.payload?.orderId)
+        const orderNode = order?.nodes.find((n) => n.id === task.payload?.nodeId)
+        const source = task.payload?.source ?? ""
+        const existingDelivery = findRecord(snap, "delivery", taskId)
+        const existingData = existingDelivery?.data ?? null
+        const exactSameDelivery = (expectedOutcome) =>
+          Boolean(
+            existingData &&
+            existingData.taskId === taskId &&
+            existingData.stationId === stationId &&
+            existingData.source === source &&
+            existingData.outcome === expectedOutcome &&
+            existingData.summary === safeSummary &&
+            canonicalJson(existingData.ref ?? null) === canonicalJson(ref ?? null),
+          )
+
         // Only admitted / in-flight dispatches may report — reject pending and already-terminal tasks
+        // (except an exact replay of the already-finished terminal report).
         if (task.state === "pending") {
           return jsonContent({ ok: false, code: "conflict", reason: "dispatch_not_admitted" })
         }
         if (task.state !== "sent" && task.state !== "leased" && task.state !== "uncertain") {
+          if (
+            existingData &&
+            TERMINAL_OUTCOMES.has(existingData.outcome) &&
+            task.state === existingData.outcome &&
+            exactSameDelivery(outcome) &&
+            orderNode &&
+            orderNode.station === stationId
+          ) {
+            return jsonContent({
+              ok: true,
+              idempotent: true,
+              taskId,
+              outcome: existingData.outcome,
+              finished: true,
+              held: Boolean(orderNode.held),
+            })
+          }
           return jsonContent({ ok: false, code: "conflict", reason: "dispatch_already_terminal", state: task.state })
         }
 
         // Verify order node membership and active reservation
-        const order = snap.orders.find((o) => o.id === task.payload?.orderId)
-        const orderNode = order?.nodes.find((n) => n.id === task.payload?.nodeId)
         if (!orderNode || orderNode.station !== stationId || orderNode.state !== "reserved" || !orderNode.held) {
           return jsonContent({ ok: false, code: "conflict", reason: "node_not_in_flight" })
         }
 
-        const source = task.payload?.source ?? ""
         const directReportOnly = isDirectSource(source)
         const build = isBuildSource(source)
 
         // Prevent overwriting terminal delivery records; if a prior crash stranded a `sent` task
         // after persisting the exact identical terminal delivery record, finish it idempotently
         // without overwriting the delivery record.
-        const existingDelivery = findRecord(snap, "delivery", taskId)
-        if (existingDelivery?.data && TERMINAL_OUTCOMES.has(existingDelivery.data.outcome)) {
-          const d = existingDelivery.data
-          const exactSameTerminal =
-            task.state === "sent" &&
-            d.taskId === taskId &&
-            d.stationId === stationId &&
-            d.source === source &&
-            d.outcome === outcome &&
-            d.summary === safeSummary &&
-            canonicalJson(d.ref ?? null) === canonicalJson(ref ?? null)
-          if (exactSameTerminal) {
+        if (existingData && TERMINAL_OUTCOMES.has(existingData.outcome)) {
+          const d = existingData
+          if (task.state === "sent" && exactSameDelivery(outcome)) {
             const finRes = await pass.apply({
               type: "finish",
               id: `finish:${taskId}:${d.outcome}`,
@@ -1423,10 +1477,27 @@ export async function registerTools({
         let verifiedOutcome = outcome
         let evidence = null
 
-        if (!directReportOnly) {
-          if (ref !== null && !matchesRepo({ reg: stationReg, manifest }, ref)) {
-            return jsonContent({ ok: false, code: "denied", reason: "ref_outside_station_repo" })
+        if (!directReportOnly && ref !== null && !matchesRepo({ reg: stationReg, manifest }, ref)) {
+          return jsonContent({ ok: false, code: "denied", reason: "ref_outside_station_repo" })
+        }
+
+        // Short-circuit exact non-terminal checkpoint replays (e.g. `claimed`, `pr-open`) before
+        // calling external tracker verifiers; conflicting repeats fail with conflict.
+        if (existingData && !TERMINAL_OUTCOMES.has(existingData.outcome) && existingData.outcome === outcome) {
+          if (exactSameDelivery(outcome)) {
+            return jsonContent({
+              ok: true,
+              idempotent: true,
+              taskId,
+              outcome,
+              finished: false,
+              earlyTerminal: false,
+            })
           }
+          return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
+        }
+
+        if (!directReportOnly) {
 
           // A chat build has no external ticket: the admitted order is the claim.
           if (outcome === "claimed" && !build) {
@@ -1487,10 +1558,27 @@ export async function registerTools({
               humanApproved: Boolean(boardEntry?.humanApproved),
             }
             const check = (station) => product.reconcile({ station, expected: ref, observed, review })
-            const lands = build && stationRules(manifest).landing === "merge"
-            // An open PR with sensitive files is left to the person merging, so they do not block it.
-            const reconciled = check(build && !(lands && observed.state === "merged") ? { ...manifest, sensitivePaths: [] } : manifest)
-            evidence = { observedState: observed.state, reconcile: reconciled }
+            const landingRecord = findRecord(snap, LANDING_SPACE, landingKey(order.id, orderNode.id))
+            const landingInfo = computeEffectiveLanding({
+              manifest,
+              brief: task.payload?.brief ?? orderNode.brief,
+              boundRecord: landingRecord,
+            })
+            const lands = build && landingInfo.landing === "merge"
+            // An open PR with sensitive files is left to the person merging; a merged PR is always checked strictly.
+            const reconciled = check(build && observed.state === "open" ? { ...manifest, sensitivePaths: [] } : manifest)
+            evidence = {
+              observedState: observed.state,
+              reconcile: reconciled,
+              effectiveLanding: landingInfo.landing,
+              landingSource: landingInfo.source,
+              ...(observed.state === "merged"
+                ? {
+                    mergeSha: observed.mergeSha,
+                    mergeKind: observed.mergeSha === observed.head ? "fast-forward" : "merge-or-squash",
+                  }
+                : {}),
+            }
             const delivered = reconciled?.action === "external-merge" ||
               (reconciled?.action === "eligible" && (build || observed.state === "merged"))
             if (delivered && lands && observed.state === "open" && check(manifest).action === "eligible") {
@@ -1532,7 +1620,7 @@ export async function registerTools({
           }
         }
 
-        if (existingDelivery?.data && existingDelivery.data.outcome === verifiedOutcome) {
+        if (existingData && existingData.outcome === verifiedOutcome) {
           return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
         }
 
@@ -1582,6 +1670,18 @@ export async function registerTools({
             outcome: verifiedOutcome,
             finished: true,
             held: true,
+            ...(evidence?.observedState === "merged"
+              ? {
+                  reconciliation: {
+                    observedState: evidence.observedState,
+                    action: evidence.reconcile?.action ?? null,
+                    mergeSha: evidence.mergeSha,
+                    mergeKind: evidence.mergeKind,
+                    effectiveLanding: evidence.effectiveLanding,
+                    landingSource: evidence.landingSource,
+                  },
+                }
+              : {}),
             nextAction: directReportOnly
               ? "Terminal report recorded; slot eligible for direct release."
               : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
