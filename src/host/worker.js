@@ -10,7 +10,7 @@ import {
   sha256Hex,
 } from "./constants.js"
 import { attemptKey } from "../pass/validate.js"
-import { collectProfileOccupancy, verifySafeForRelease } from "./board.js"
+import { cleanupHostWorktree, collectProfileOccupancy, verifySafeForRelease } from "./board.js"
 import {
   ensureAboyeurRoot,
   reconcileUncertainDispatch,
@@ -1151,11 +1151,75 @@ export function createWorker({
     if (!occ.ok) return { ok: false, code: "blocked", reason: occ.reason }
 
     const stationOcc = occ.byStation.get(stationReg.id)
-    const boardEntry = stationOcc?.entriesBySource?.get(node.source)?.entry ?? null
+    const passWorktreeRec = stationOcc?.passWorktreeRecords?.get(node.source) ?? null
     // Any attempt may have left work behind.
     const taskId = `dispatch:${orderId}:${nodeId}`
     const deliveries = snap.records.filter((r) => r.space === "delivery" && r.key.split("#")[0] === taskId)
     const deliveryRecord = deliveries.find((r) => r.data?.ref) ?? deliveries.at(-1) ?? null
+
+    if (
+      !checkOnly &&
+      node.state === "done" &&
+      passWorktreeRec &&
+      (passWorktreeRec.data?.state === "active" || passWorktreeRec.data?.state === "held") &&
+      deps.cleanupWorktree !== false &&
+      (typeof deps.inspectWorktree === "function" || typeof deps.runGit === "function")
+    ) {
+      const manifest = policy.manifestsById.get(stationReg.id) ?? null
+      const cleaned = await cleanupHostWorktree({
+        pass,
+        stationReg,
+        worktreeRecord: passWorktreeRec,
+        manifest,
+        kitchenHome,
+        now,
+        delivered: true,
+        activeCooks: 0,
+        inspectWorktree: deps.inspectWorktree,
+        runGit: deps.runGit,
+        removeIgnoredDir: deps.removeIgnoredDir,
+      })
+      if (!cleaned.ok) {
+        return { ok: false, code: "blocked", reason: cleaned.holdReason ?? "cleanup_refused", cleanup: cleaned }
+      }
+      // Refresh occupancy view now that the Pass worktree record is marked cleaned.
+      const refreshed = await pass.read()
+      const nextOcc = collectProfileOccupancy({
+        stationsById: new Map([[stationReg.id, stationReg]]),
+        profile: policy.profile,
+        kitchenHome,
+        records: refreshed.records,
+        readBoard: deps.readBoard,
+      })
+      if (!nextOcc.ok) return { ok: false, code: "blocked", reason: nextOcc.reason }
+      const refreshedStation = nextOcc.byStation.get(stationReg.id)
+      const safety = verifySafeForRelease({
+        source: node.source,
+        stationReg,
+        profile: policy.profile,
+        boardEntry: refreshedStation?.entriesBySource?.get(node.source)?.entry ?? null,
+        board: refreshedStation?.board ?? null,
+        boardMissing: Boolean(refreshedStation?.missing),
+        records: refreshed.records,
+        deliveryRecord,
+        expectedBranch,
+        expectedHead,
+        kitchenHome,
+        inspectGit: deps.inspectGit,
+        listGitWorktrees: deps.listGitWorktrees,
+      })
+      if (!safety.ok) return { ok: false, code: "blocked", ...safety }
+      const relRes = await pass.apply({
+        type: "release",
+        id: `release:${attemptKey(orderId, node)}`,
+        now: now(),
+        orderId,
+        nodeId,
+      })
+      return relRes.ok ? { ok: true, node: relRes.value, mode: safety.mode, cleaned: true } : relRes
+    }
+
+    const boardEntry = stationOcc?.entriesBySource?.get(node.source)?.entry ?? null
 
     const safety = verifySafeForRelease({
       source: node.source,
