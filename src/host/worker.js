@@ -299,12 +299,41 @@ export function createWorker({
         paused: typeof schedRec.data.paused === "boolean" ? schedRec.data.paused : baseJob.paused,
       }
 
+      // An edited schedule starts from now: the saved cursor belongs to the old one.
+      const spec = `${baseJob.cron} ${baseJob.zone}`
+      const cursor = (schedRec.data.spec ?? spec) === spec ? schedRec.data.cursor : flooredNow
+
+      const advance = async (plan) => {
+        // No slot passed, so due() answers the same from the saved cursor. Skip the write.
+        if (!plan.run && !plan.skipped && (plan.nextDue ?? null) === schedRec.data.nextDue && schedRec.data.spec === spec) {
+          return true
+        }
+        const advRes = await pass.apply({
+          type: "put",
+          id: `schedule:tick:${baseJob.id}:${schedRec.version}:${plan.nextCursor}`,
+          now: currentTs,
+          space: "schedule",
+          key: baseJob.id,
+          version: schedRec.version,
+          data: {
+            ...schedRec.data,
+            spec,
+            paused: effectiveJob.paused,
+            cursor: plan.nextCursor,
+            skipped: (schedRec.data.skipped ?? 0) + (plan.skipped ?? 0),
+            nextDue: plan.nextDue ?? null,
+            lag: plan.run ? Math.max(0, currentTs - plan.run.at) : schedRec.data.lag ?? 0,
+          },
+        })
+        return advRes.ok
+      }
+
       // Use C's `service.tick` when available, otherwise `service.due` directly
       if (typeof service.tick === "function") {
         let capturedPlan = null
         const ok = await service.tick(
           effectiveJob,
-          { cursor: schedRec.data.cursor, version: schedRec.version },
+          { cursor, version: schedRec.version },
           currentTs,
           {
             enqueue: async ({ taskId, kind, target, payload, due }) => {
@@ -320,25 +349,9 @@ export function createWorker({
               })
               return enqRes.ok || enqRes.code === "conflict"
             },
-            advance: async (jobId, version, plan) => {
+            advance: (_jobId, _version, plan) => {
               capturedPlan = plan
-              const advRes = await pass.apply({
-                type: "put",
-                id: `schedule:tick:${jobId}:${version}:${plan.nextCursor}`,
-                now: currentTs,
-                space: "schedule",
-                key: jobId,
-                version,
-                data: {
-                  ...schedRec.data,
-                  paused: effectiveJob.paused,
-                  cursor: plan.nextCursor,
-                  skipped: (schedRec.data.skipped ?? 0) + (plan.skipped ?? 0),
-                  nextDue: plan.nextDue ?? null,
-                  lag: plan.run ? Math.max(0, currentTs - plan.run.at) : schedRec.data.lag ?? 0,
-                },
-              })
-              return advRes.ok
+              return advance(plan)
             },
           },
         )
@@ -351,7 +364,7 @@ export function createWorker({
         continue
       }
 
-      const plan = service.due(effectiveJob, schedRec.data.cursor, currentTs)
+      const plan = service.due(effectiveJob, cursor, currentTs)
 
       // Enqueue before advancing cursor (contracts.md)
       if (plan.run) {
@@ -371,24 +384,8 @@ export function createWorker({
         }
       }
 
-      // CAS cursor update including on no-run ticks
-      const advRes = await pass.apply({
-        type: "put",
-        id: `schedule:tick:${baseJob.id}:${schedRec.version}:${plan.nextCursor}`,
-        now: currentTs,
-        space: "schedule",
-        key: baseJob.id,
-        version: schedRec.version,
-        data: {
-          ...schedRec.data,
-          paused: effectiveJob.paused,
-          cursor: plan.nextCursor,
-          skipped: (schedRec.data.skipped ?? 0) + (plan.skipped ?? 0),
-          nextDue: plan.nextDue ?? null,
-          lag: plan.run ? Math.max(0, currentTs - plan.run.at) : schedRec.data.lag ?? 0,
-        },
-      })
-      results.push({ jobId: baseJob.id, action: plan.run ? "enqueued" : "advanced", ok: advRes.ok, plan })
+      const ok = await advance(plan)
+      results.push({ jobId: baseJob.id, action: plan.run ? "enqueued" : "advanced", ok, plan })
     }
 
     return results

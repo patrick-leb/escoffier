@@ -8,7 +8,7 @@ export { intake, validItem, jiraPrompt, claimCheckpoint } from "./intake.js"
 export { slack, handleSlack } from "./slack.js"
 
 // Optional host helpers. Enqueue is idempotent by taskId. Advance uses
-// the version of the original schedule record, including on no-run ticks.
+// the version of the original schedule record and may skip unchanged no-run ticks.
 export async function tick(job, record, now, io) {
   const plan = due(job,record.cursor,now)
   if (plan.run && await io.enqueue({taskId:plan.run.id,kind:"job",target:job.id,
