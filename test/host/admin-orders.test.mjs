@@ -44,6 +44,8 @@ function fakeGitHub(clock) {
     const status = gh.fail(method, endpoint, body)
     if (status) throw httpError(status)
     if (method !== "GET") gh.writes.push(`${method} ${kind}${num ? `/${num}` : ""}${sub ? `/${sub}` : ""}`)
+    // GitHub accepts null to clear a due date, but not when it creates the milestone.
+    if (method === "POST" && body.due_on === null) throw httpError(422)
     const list = gh[kind]
     const found = num && list.find((x) => x.number === Number(num))
     if (num && !found) throw httpError(404)
@@ -502,4 +504,16 @@ test("receipts of a cancelled order stay readable, and do not follow the station
   await k.invoke("pass_recover", { orderId: "o1", nodeId: "n1", action: "cancel", reason: "stop" }, HEAD)
   const [task] = (await k.invoke("pass_status", { orderId: "o1" }, HEAD)).tasks
   assert.equal(task.github.items[0].url, `https://github.com/${REPO}/issues/1`)
+})
+
+test("an empty field is left out of a create, and still clears the field on a change", async (t) => {
+  const k = await kitchen(t)
+  await k.dispatch([adminNode()])
+  const { admin, report } = k.cook()
+  const made = await admin([{ type: "milestone", title: "M", dueOn: null }, issue(1, { milestone: null })])
+  assert.deepEqual([made.ok, made.counts.created], [true, 2])
+  await admin([{ type: "milestone", number: 1, dueOn: "2027-01-31" }])
+  assert.equal((await admin([{ type: "milestone", number: 1, dueOn: null }])).ok, true)
+  assert.equal(k.gh.milestones[0].due_on, null)
+  assert.equal((await report("done")).ok, true)
 })

@@ -224,7 +224,9 @@ async function perform({ repository, op, items, item, beforeWrite }) {
         await repository.api("PATCH", `${PATHS[type]}/${number}`, request)
       }
     } else {
-      const request = await requestBody(repository, wanted, type)
+      // GitHub refuses an empty due date on a new milestone. A new item has nothing to clear.
+      const filled = Object.fromEntries(Object.entries(wanted).filter(([, value]) => value !== null))
+      const request = await requestBody(repository, filled, type)
       await beforeWrite()
       const raw = await repository.api("POST", PATHS[type], request)
       number = raw.number
