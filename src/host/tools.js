@@ -34,6 +34,8 @@ import { createRecoverTool } from "./recover-tool.js"
 import { matchesRepo } from "./providers.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
+  INSTRUCTION_TARGETS,
+  MAX_INSTRUCTIONS_LEN,
   applySettingsChanges,
   getEffectiveSettings,
   listAvailableModels,
@@ -785,7 +787,7 @@ export async function registerTools({
     // 6. pass_settings (Head Chef ONLY; apply requires verified escoffier_consent)
     editor.add({
       name: "pass_settings",
-      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, policy, rail, compaction, catalog, jobs, or station concurrency after explicit verified human consent (action='apply').",
+      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, catalog, jobs, or station concurrency after explicit verified human consent (action='apply').",
       input: {
         type: "object",
         properties: {
@@ -796,6 +798,12 @@ export async function registerTools({
               models: {
                 type: "object",
                 additionalProperties: { anyOf: [{ type: "string" }, { type: "null" }] },
+              },
+              instructions: {
+                type: "object",
+                description: `Standing instructions added after an agent's own prompt. "cooks" reaches every line cook. The text replaces the earlier extra text for that target; null removes it. At most ${MAX_INSTRUCTIONS_LEN} characters each.`,
+                properties: Object.fromEntries(INSTRUCTION_TARGETS.map((id) => [id, { anyOf: [{ type: "string" }, { type: "null" }] }])),
+                additionalProperties: false,
               },
               policy: {
                 type: "object",

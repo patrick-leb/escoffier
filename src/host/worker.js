@@ -6,6 +6,7 @@ import {
   TERMINAL_OUTCOMES,
   clampString,
   isDirectSource,
+  serverWide,
   sha256Hex,
 } from "./constants.js"
 import { attemptKey } from "../pass/validate.js"
@@ -38,7 +39,7 @@ function arePredecessorsDone(order, node) {
 }
 
 // Running workers in this server process, by canonical project root.
-const liveWorkers = new Map()
+const liveWorkers = serverWide("liveWorkers", () => new Map())
 
 export function createWorker({
   ctx,

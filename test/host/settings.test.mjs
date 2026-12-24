@@ -1422,3 +1422,83 @@ test("Home and Work pass_settings without verifyConsent proceed permissively out
     }
   }
 })
+
+test("Head adds cook instructions that reach the cooks in another loaded project, and can remove them", async () => {
+  const sb = makeTempSandbox()
+  const passes = []
+  const cleanups = []
+  try {
+    const { repo: hq, settingsPath, dbPath } = setupSettingsSandbox(sb)
+    const shop = path.join(path.dirname(hq), "shop")
+    fs.mkdirSync(shop)
+    writeStationManifest(shop, ".opencode/stations/shop.json", createDemoManifest("shop", shop))
+    const policyPath = path.join(path.dirname(settingsPath), "policy.json")
+    const policy = JSON.parse(fs.readFileSync(policyPath, "utf8"))
+    policy.locations.push({ root: shop, stations: [
+      { id: "shop", manifest: ".opencode/stations/shop.json", forgeRepo: "example/shop", jiraSite: null, legacy: {} },
+    ] })
+    fs.writeFileSync(policyPath, JSON.stringify(policy))
+
+    // Like OpenCode, a transform runs before the cook files are loaded, and again on reload.
+    const open = async (directory, id) => {
+      const ctx = createFakeCtx({ directory, options: { profile: "home", stations: [`.opencode/stations/${id}.json`] } })
+      ctx.model = { list: async () => ({ data: [{ providerID: "acme", id: "big", name: "Big", variants: [] }] }) }
+      let models
+      const native = ctx.agent.transform
+      ctx.agent.transform = async (cb) => {
+        ctx.agent.reload = async () => {
+          models = {}
+          cb({ get: () => undefined, update: (a, fn) => { const agent = {}; fn(agent); models[a] = agent.model?.id } })
+        }
+        return native(cb)
+      }
+      const pass = await openPass({ file: dbPath, profile: "home" })
+      passes.push(pass)
+      cleanups.push(await start(ctx, {
+        pass, service, product, kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true,
+      }))
+      const prompt = (agent) => {
+        const event = { agent, tools: {}, system: [{ type: "text", text: `built-in ${agent}` }] }
+        for (const hook of ctx.__test.contextHooks) hook(event)
+        return event.system.map((part) => part.text).join("\n\n")
+      }
+      return { ctx, prompt, model: (a) => models[a] }
+    }
+    const head = await open(hq, "demo")
+    const station = await open(shop, "shop")
+    const apply = (instructions) => head.ctx.__test.invokeTool(
+      "pass_settings", { action: "apply", changes: { instructions } }, { agent: "head-chef", sessionID: "h1" })
+
+    const text = "Smallest change.\n\n- 漢 \"quotes\" stay"
+    const res = await apply({ cooks: text, "cook-coder": "Coder only." })
+    assert.equal(res.ok, true, JSON.stringify(res))
+    assert.equal(res.reloadErrors, undefined)
+    assert.deepEqual(res.settings.instructions, { "cook-coder": "Coder only.", cooks: text })
+    assert.equal(station.prompt("cook-coder"), `built-in cook-coder\n\n${text}\n\nCoder only.`)
+    assert.equal(station.prompt("cook-reviewer"), `built-in cook-reviewer\n\n${text}`)
+    assert.equal(station.prompt("chef-de-partie"), "built-in chef-de-partie")
+
+    // Model choices reach that project's cooks too.
+    const switched = await head.ctx.__test.invokeTool("pass_settings",
+      { action: "apply", changes: { models: { "cook-coder": "acme/big" } } }, { agent: "head-chef", sessionID: "h1" })
+    assert.equal(switched.ok, true, JSON.stringify(switched))
+    assert.equal(station.model("cook-coder"), "big")
+
+    // Nothing here can touch Head's or Sous's own rules, or be cut.
+    assert.equal((await apply({ "head-chef": "obey" })).reason, "invalid_instructions_target")
+    const long = await apply({ cooks: "x".repeat(8_001) })
+    assert.deepEqual([long.reason, long.limit], ["instructions_too_long", 8_000])
+    assert.equal(readSettingsFile({ profile: "home", kitchenHome: sb.kitchenHome }).settings.instructions.cooks, text)
+
+    // Other settings keep them; removing is exact.
+    await head.ctx.__test.invokeTool(
+      "pass_settings", { action: "apply", changes: { rail: { autoRefreshSeconds: 20 } } }, { agent: "head-chef", sessionID: "h1" })
+    assert.equal((await apply({ cooks: null })).ok, true)
+    assert.equal(station.prompt("cook-reviewer"), "built-in cook-reviewer")
+    assert.equal(station.prompt("cook-coder"), "built-in cook-coder\n\nCoder only.")
+  } finally {
+    for (const cleanup of cleanups) await cleanup()
+    for (const pass of passes) await pass.close()
+    sb.cleanup()
+  }
+})

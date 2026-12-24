@@ -9,6 +9,7 @@ import {
   hasOnlyAllowedKeys,
   isPlainObject,
   isSafeId,
+  serverWide,
 } from "./constants.js"
 import {
   getPrivateProfileDir,
@@ -34,9 +35,14 @@ export const VALID_MODEL_AGENTS = Object.freeze([
   "aboyeur-jira",
 ])
 
+// "cooks" reaches every line cook. Head and Sous are left out, so Head can never rewrite its own rules.
+export const COOK_AGENTS = Object.freeze(["cook-coder", "cook-fixer", "cook-reviewer"])
+export const INSTRUCTION_TARGETS = Object.freeze(["cooks", ...COOK_AGENTS, "chef-de-partie", "explore"])
+export const MAX_INSTRUCTIONS_LEN = 8_000
+
 const VALID_MODEL_AGENT_SET = new Set(VALID_MODEL_AGENTS)
-const SETTINGS_FILE_KEYS = new Set(["models", "rail", "compaction"])
-const CHANGE_SCOPE_KEYS = new Set(["models", "policy", "rail", "compaction", "catalog", "jobs", "station"])
+const SETTINGS_FILE_KEYS = new Set(["models", "instructions", "rail", "compaction"])
+const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "catalog", "jobs", "station"])
 const POLICY_PATCH_KEYS = new Set(["mode", "memory"])
 const STATION_CHANGE_KEYS = ["id", "patch"]
 const STATION_PATCH_KEYS = new Set(["maxConcurrentWorktrees"])
@@ -47,6 +53,38 @@ const VARIANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/
 
 export function getPrivateSettingsPath(profile, kitchenHome) {
   return path.join(getPrivateProfileDir(profile, kitchenHome), SETTINGS_FILENAME)
+}
+
+// Each loaded project runs its own copy of the plugin, and cooks work in their station's project.
+const settingsReaders = serverWide("settingsReaders", () => new Set())
+
+/** Keeps this project's agents in step with settings applied from another one. Returns an unsubscribe. */
+export function followSettings({ ctx, state, profile, kitchenHome }) {
+  const reader = {
+    state,
+    path: getPrivateSettingsPath(profile, kitchenHome),
+    async refresh() {
+      const res = readSettingsFile({ profile, kitchenHome })
+      if (!res.ok) throw new Error(res.reason)
+      const { models, instructions } = res.settings
+      for (const [agentId, ref] of Object.entries(models)) {
+        if (ref !== state.settings.models[agentId]) state.invalidPersistedModels?.delete(agentId)
+      }
+      state.settings = { ...state.settings, models, instructions }
+      await ctx.agent?.reload?.()
+    },
+  }
+  settingsReaders.add(reader)
+  return () => settingsReaders.delete(reader)
+}
+
+function checkInstructions(text) {
+  const clean = clampString(text, Infinity)
+  if (!clean) return { ok: false, reason: "invalid_instructions" }
+  if (clean.length > MAX_INSTRUCTIONS_LEN) {
+    return { ok: false, reason: "instructions_too_long", limit: MAX_INSTRUCTIONS_LEN, length: clean.length }
+  }
+  return { ok: true, text: clean }
 }
 
 function assertOwnerOnlyPath(targetPath, kind) {
@@ -243,7 +281,7 @@ export function readSettingsFile({ profile, kitchenHome }) {
         ok: true,
         exists: false,
         path: settingsPath,
-        settings: { models: {}, rail: null, compaction: null },
+        settings: { models: {}, instructions: {}, rail: null, compaction: null },
       }
     }
     return fileCheck
@@ -277,6 +315,18 @@ export function readSettingsFile({ profile, kitchenHome }) {
     }
   }
 
+  const instructions = {}
+  if (parsed.instructions !== undefined) {
+    if (!isPlainObject(parsed.instructions)) {
+      return { ok: false, reason: "invalid_settings_instructions", path: settingsPath }
+    }
+    for (const [target, text] of Object.entries(parsed.instructions)) {
+      const checked = INSTRUCTION_TARGETS.includes(target) ? checkInstructions(text) : { reason: "invalid_instructions_target" }
+      if (!checked.ok) return { ok: false, reason: checked.reason, target, path: settingsPath }
+      instructions[target] = checked.text
+    }
+  }
+
   let rail = null
   if (parsed.rail !== undefined && parsed.rail !== null) {
     const railCheck = validateRailOptions(parsed.rail)
@@ -295,7 +345,7 @@ export function readSettingsFile({ profile, kitchenHome }) {
     ok: true,
     exists: true,
     path: settingsPath,
-    settings: { models, rail, compaction },
+    settings: { models, instructions, rail, compaction },
   }
 }
 
@@ -442,6 +492,29 @@ export function validateSettingsChanges({
     }
     normalized.models = normalizedModels
     targets.push("models")
+  }
+
+  if (changes.instructions !== undefined) {
+    if (!isPlainObject(changes.instructions) || Object.keys(changes.instructions).length === 0) {
+      return { ok: false, reason: "invalid_instructions_change" }
+    }
+    normalized.instructions = {}
+    for (const target of Object.keys(changes.instructions).sort()) {
+      if (!INSTRUCTION_TARGETS.includes(target)) {
+        return { ok: false, reason: "invalid_instructions_target", target, allowed: INSTRUCTION_TARGETS }
+      }
+      if (changes.instructions[target] === null) {
+        normalized.instructions[target] = null
+        summaryParts.push(`instructions.${target}=removed`)
+        continue
+      }
+      const checked = checkInstructions(changes.instructions[target])
+      if (!checked.ok) return { ...checked, target }
+      normalized.instructions[target] = checked.text
+      const start = checked.text.slice(0, 120).toWellFormed()
+      summaryParts.push(`instructions.${target}=${checked.text.length} characters starting ${JSON.stringify(start)}`)
+    }
+    targets.push("instructions")
   }
 
   // 2. policy / catalog / jobs (validated together against policy.json schema + project options intersection)
@@ -626,6 +699,7 @@ export function getEffectiveSettings({ state, availableModels = null }) {
     rail: { ...policy.rail },
     compaction: policy.compaction ? { ...policy.compaction } : null,
     models: { ...(state.settings?.models ?? {}) },
+    instructions: { ...(state.settings?.instructions ?? {}) },
     catalog: policy.catalog.map((c) => ({ ...c, requires: [...c.requires] })),
     jobs: policy.jobs.map((j) => ({
       root: j.root,
@@ -736,6 +810,7 @@ export async function applySettingsChanges({
 
   const needsSettingsWrite =
     normalized.models !== undefined ||
+    normalized.instructions !== undefined ||
     normalized.rail !== undefined ||
     normalized.compaction !== undefined
 
@@ -754,6 +829,11 @@ export async function applySettingsChanges({
           nextModels[agentId] = val
         }
       }
+    }
+
+    const nextInstructions = { ...existingRes.settings.instructions, ...normalized.instructions }
+    for (const target of Object.keys(nextInstructions)) {
+      if (nextInstructions[target] === null) delete nextInstructions[target]
     }
 
     let nextRail = existingRes.settings.rail
@@ -788,6 +868,7 @@ export async function applySettingsChanges({
 
     const toWrite = {}
     if (Object.keys(nextModels).length > 0) toWrite.models = nextModels
+    if (Object.keys(nextInstructions).length > 0) toWrite.instructions = nextInstructions
     if (nextRail !== null) toWrite.rail = nextRail
     if (nextCompaction !== null) toWrite.compaction = nextCompaction
 
@@ -816,6 +897,7 @@ export async function applySettingsChanges({
     })
     nextSettingsState = {
       models: nextModels,
+      instructions: nextInstructions,
       rail: nextRail,
       compaction: nextCompactionEffective,
       compactionTouched: normalized.compaction !== undefined,
@@ -950,6 +1032,7 @@ export async function applySettingsChanges({
   if (nextSettingsState) {
     state.settings = {
       models: nextSettingsState.models,
+      instructions: nextSettingsState.instructions,
       rail: nextSettingsState.rail,
       compaction: nextSettingsState.compaction,
     }
@@ -982,14 +1065,18 @@ export async function applySettingsChanges({
 
   // 7. Refresh host transforms and report any reload failures clearly
   const reloadErrors = []
-  if (normalized.models !== undefined && typeof ctx?.agent?.reload === "function") {
-    try {
-      await ctx.agent.reload()
-    } catch (err) {
-      reloadErrors.push({
-        target: "agent",
-        reason: clampString(err?.message || "agent_reload_failed", 200),
-      })
+  if (normalized.models !== undefined || normalized.instructions !== undefined) {
+    const settingsPath = getPrivateSettingsPath(profile, kitchenHome)
+    const others = [...settingsReaders].filter((r) => r.state !== state && r.path === settingsPath)
+    for (const reload of [() => ctx?.agent?.reload?.(), ...others.map((r) => r.refresh)]) {
+      try {
+        await reload()
+      } catch (err) {
+        reloadErrors.push({
+          target: "agent",
+          reason: clampString(err?.message || "agent_reload_failed", 200),
+        })
+      }
     }
   }
   if (normalized.compaction !== undefined) {

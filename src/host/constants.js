@@ -147,6 +147,11 @@ export function digestObject(value) {
   return sha256Hex(canonicalJson(value))
 }
 
+/** One value for the whole server: OpenCode loads a separate copy of these modules for every project. */
+export function serverWide(name, make) {
+  return (globalThis[Symbol.for(`escoffier.${name}`)] ??= make())
+}
+
 export function clampString(value, maxLen) {
   if (typeof value !== "string") return ""
   const cleaned = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "").trim()

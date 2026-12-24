@@ -125,7 +125,7 @@ It follows the same rule as dispatch: no separate prompt by default, and indepen
 
 ## Manage kitchen settings
 
-**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, and `station` (`{id, patch: {maxConcurrentWorktrees}}`). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent.
+**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `instructions` (extra standing instructions of up to 8,000 characters, added after the built-in prompt of `cooks`, `cook-coder`, `cook-fixer`, `cook-reviewer`, `chef-de-partie` or `explore`; `null` removes them; Head and Sous cannot be changed), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, and `station` (`{id, patch: {maxConcurrentWorktrees}}`). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent. Model and instruction changes also reach every project already loaded in this server, without a restart.
 
 ## Report to the station or Head
 

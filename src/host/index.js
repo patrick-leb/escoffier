@@ -10,7 +10,7 @@ import { registerCompactionModelTransform } from "./compaction.js"
 import { loadAndIntersectPolicy, resolveKitchenHome } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { registerRailRpc } from "./rail.js"
-import { mergePersistedSettingsIntoPolicy, readSettingsFile } from "./settings.js"
+import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile } from "./settings.js"
 import { registerTools } from "./tools.js"
 import { createWorker } from "./worker.js"
 
@@ -126,7 +126,7 @@ export async function start(ctx, deps = {}) {
     }
   }
 
-  let persistedSettings = { models: {}, rail: null, compaction: null }
+  let persistedSettings = { models: {}, instructions: {}, rail: null, compaction: null }
   let settingsError = null
   if (policy.ok) {
     const settingsRes = readSettingsFile({ profile: policy.profile, kitchenHome })
@@ -175,6 +175,11 @@ export async function start(ctx, deps = {}) {
   registrations.push(...agentResult.registrations)
   state.enabledAgents = agentResult.enabledAgents
   state.verificationErrors = agentResult.verificationErrors
+
+  if (policy.ok) {
+    const unfollow = followSettings({ ctx, state, profile: policy.profile, kitchenHome })
+    registrations.push({ dispose: async () => unfollow() })
+  }
 
   // Register opt-in HQ compaction model window cap (no-op unless compaction is enabled)
   const compactionRegs = await registerCompactionModelTransform({ ctx, policy, state, registrations })

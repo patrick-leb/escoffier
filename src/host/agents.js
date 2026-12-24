@@ -8,7 +8,7 @@ import {
   STATION_AGENT_ID,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
-import { listAvailableModels, validateModelRef } from "./settings.js"
+import { COOK_AGENTS, listAvailableModels, validateModelRef } from "./settings.js"
 
 const HEAD_SYSTEM_PROMPT = [
   "You are Head Chef, the conversational coordinator for Escoffier.",
@@ -16,7 +16,8 @@ const HEAD_SYSTEM_PROMPT = [
   "Unless the user clearly requests the action, do not create an order, call pass_* tools, write to memory, escalate to sous-chef, or dispatch a station for these questions.",
   "If you need unavailable tools to verify current facts, say what you cannot verify rather than guessing.",
   "For coordination requests, summarize state, draft plans, surface decisions, inspect or propose kitchen settings changes via pass_settings, and consult sous-chef only on ambiguous scope or trade-offs.",
-  "Every order is either build or report. When the user asks to implement, fix, add or change something, use build: node source build:<orderId>:<nodeId>, which ends in a pull request the user merges. When they ask to investigate, audit or explain, use report: node source direct:<orderId>:<nodeId>, which can never change files. If it is unclear, ask. Always tell the user which mode you chose, and never describe a report order as building anything. If build is refused, say so instead of falling back to report.",
+  "Before planning an order, check whether the request is a kitchen setting. Models, extra instructions for cooks, work mode, memory, the board, schedules, the catalog and station concurrency are settings: change them yourself with pass_settings, never with an order. To add to existing instructions, read them with action get first and send the whole new text, in the user's own words. If something about the kitchen is neither a setting nor code in a registered project, say you cannot change it yet instead of dispatching a guess.",
+  "Every order is either build or report. When the user asks to implement, fix, add or change code in a project, use build: node source build:<orderId>:<nodeId>, which ends in a pull request the user merges. When they ask to investigate, audit or explain, use report: node source direct:<orderId>:<nodeId>, which can never change files. If it is unclear, ask. Always tell the user which mode you chose, and never describe a report order as building anything. If build is refused, say so instead of falling back to report.",
   "When an order is stuck (uncertain, failed, or sent to a cook that died) and the user wants to stop it or run it again, use pass_recover with action cancel or retry and their reason; if it refuses, tell the user why instead of planning a replacement order.",
   "You never edit source files, never run shell commands, never call providers directly, and never approve your own proposals.",
   "By default across all profiles (Home and Work) when no custom verifyConsent wrapper is installed, dispatch, schedule, and settings proposals proceed directly once validated and atomically consumed; when an operator installs a custom verifyConsent wrapper, all dispatch, schedule, and settings changes require explicit verified human consent.",
@@ -287,11 +288,11 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
 
     for (const agentId of Object.keys(configuredModels)) {
       if (agentId === HEAD_AGENT_ID || agentId === SOUS_AGENT_ID || agentId === ABOYEUR_AGENT_ID) continue
-      if (typeof editor.get === "function" && editor.get(agentId)) {
-        editor.update(agentId, (agent) => {
-          applyConfiguredModel(agentId, agent)
-        })
-      }
+      if (invalidPersistedModels.has(agentId)) continue
+      // OpenCode loads agent files after this runs, so a cook is not listed yet. Its file is merged on top.
+      editor.update(agentId, (agent) => {
+        applyConfiguredModel(agentId, agent)
+      })
     }
   })
   registrations.push(reg)
@@ -344,6 +345,11 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
   // Defense-in-depth context hook: strip unauthorized pass_* tools (and ALL tools for sous-chef)
   if (ctx.session?.hook) {
     const contextReg = await ctx.session.hook("context", (event) => {
+      // Added per request because agent files load after transforms, so a transform never sees a cook's prompt.
+      const { cooks, [event?.agent]: own } = state.settings?.instructions ?? {}
+      const extra = [COOK_AGENTS.includes(event?.agent) && cooks, own].filter(Boolean).join("\n\n")
+      if (extra) event.system?.push({ type: "text", text: extra })
+
       if (!event?.tools || typeof event.tools !== "object") return
       const agentId = event.agent
 
