@@ -6,6 +6,7 @@ import { openPass } from "../../src/pass/index.js"
 import * as service from "../../src/service/index.js"
 import * as product from "../../src/product/index.js"
 import { start } from "../../src/host/index.js"
+import { freezeProposal, requestAndVerifyConsent } from "../../src/host/consent.js"
 import {
   createDemoManifest,
   createFakeCtx,
@@ -798,5 +799,216 @@ test("Home pass_schedule without verifyConsent succeeds via native interactive A
       if (pass) await pass.close()
       sb.cleanup()
     }
+  }
+})
+
+test("Home auto-dispatch concurrent fixed-clock attempts: exactly one succeeds and the other fails CAS", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  try {
+    const { dbPath } = setupHomeRepo(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const fixedNow = () => 1_700_000_000_000
+
+    const frozen = await freezeProposal({
+      pass,
+      now: fixedNow,
+      proposalId: "prop-race-1",
+      profile: "home",
+      actor: "head-chef",
+      sessionID: "head-race",
+      action: "dispatch_order",
+      targets: ["demo"],
+      payload: {
+        order: {
+          id: "race-1",
+          nodes: [{ id: "n1", station: "demo", source: "direct:race-1:n1", after: [], brief: "Race" }],
+        },
+      },
+      policyRev: "rev-1",
+      summary: "Concurrent Home auto-dispatch race test",
+    })
+    assert.equal(frozen.ok, true)
+
+    // Synchronize both callers on pass.read() so both observe version 1 concurrently
+    let arrived = 0
+    let releaseReads
+    const barrier = new Promise((resolve) => {
+      releaseReads = resolve
+    })
+    const racingPass = {
+      async read() {
+        const snap = await pass.read()
+        arrived += 1
+        if (arrived === 2) releaseReads()
+        await barrier
+        return snap
+      },
+      apply(cmd) {
+        return pass.apply(cmd)
+      },
+    }
+
+    const args = {
+      ctx: {},
+      pass: racingPass,
+      state: { policy: { profile: "home" } },
+      now: fixedNow,
+      proposalId: frozen.proposalId,
+      sessionID: "head-race",
+      actor: "head-chef",
+      currentPolicyRev: "rev-1",
+      verifyConsent: null,
+    }
+
+    const [r1, r2] = await Promise.all([requestAndVerifyConsent(args), requestAndVerifyConsent(args)])
+    const winners = [r1, r2].filter((r) => r.ok)
+    const losers = [r1, r2].filter((r) => !r.ok)
+    assert.equal(winners.length, 1, "exactly one concurrent auto-dispatch must win CAS")
+    assert.equal(losers.length, 1, "exactly one concurrent auto-dispatch must lose CAS")
+    assert.equal(losers[0].code, "stale")
+    assert.equal(losers[0].reason, "decision_consume_conflict")
+  } finally {
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Missing or mismatched proposal.profile / state.policy.profile never activates permissive Home auto-dispatch", async () => {
+  const cases = [
+    { name: "missing proposal.profile with home policy", proposalProfile: null, policyProfile: "home" },
+    { name: "home proposal.profile with missing policy.profile", proposalProfile: "home", policyProfile: undefined },
+    { name: "home proposal.profile with work policy.profile", proposalProfile: "home", policyProfile: "work" },
+  ]
+
+  for (const tc of cases) {
+    const sb = makeTempSandbox()
+    let pass = null
+    try {
+      const { dbPath } = setupHomeRepo(sb)
+      pass = await openPass({ file: dbPath, profile: "home" })
+      const now = () => 1_700_000_000_000
+
+      const frozen = await freezeProposal({
+        pass,
+        now,
+        proposalId: `prop-profile-${cases.indexOf(tc)}`,
+        profile: tc.proposalProfile,
+        actor: "head-chef",
+        sessionID: "head-prof",
+        action: "dispatch_order",
+        targets: ["demo"],
+        payload: { order: { id: "p1", nodes: [] } },
+        policyRev: "rev-1",
+        summary: tc.name,
+      })
+      assert.equal(frozen.ok, true, tc.name)
+
+      const ctx = createFakeCtx({ directory: sb.base, formBehavior: "auto-approve", permissionBehavior: "once" })
+      const res = await requestAndVerifyConsent({
+        ctx,
+        pass,
+        state: tc.policyProfile === undefined ? { policy: {} } : { policy: { profile: tc.policyProfile } },
+        now,
+        proposalId: frozen.proposalId,
+        sessionID: "head-prof",
+        actor: "head-chef",
+        currentPolicyRev: "rev-1",
+        verifyConsent: null,
+      })
+      assert.equal(res.ok, false, tc.name)
+      assert.equal(res.reason, "trusted_consent_unavailable", tc.name)
+
+      const rec = (await pass.read()).records.find((r) => r.space === "decision" && r.key === frozen.proposalId)
+      assert.equal(rec?.data?.status, "pending", `${tc.name}: decision must remain unconsumed`)
+    } finally {
+      if (pass) await pass.close()
+      sb.cleanup()
+    }
+  }
+})
+
+test("Work without verifyConsent returns trusted_consent_unavailable even when forms and interactive permission are unavailable", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const repoPath = path.join(sb.base, "demo")
+    const { repo, dbPath } = setupRepo(sb, {
+      profile: "work",
+      jobs: [
+        {
+          root: repoPath,
+          stations: ["demo"],
+          job: {
+            id: "work-daily",
+            kind: "deterministic",
+            cron: "0 9 * * *",
+            zone: "UTC",
+            paused: false,
+            catchupMs: 600_000,
+          },
+        },
+      ],
+    })
+    pass = await openPass({ file: dbPath, profile: "work" })
+    let t = 1_700_000_000_000
+    const now = () => (t += 10)
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "work", stations: [".opencode/stations/demo.json"] },
+      disableForm: true,
+      disablePermission: true,
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const plan = await ctx.__test.invokeTool(
+      "pass_plan",
+      {
+        order: {
+          id: "work-noform-1",
+          nodes: [{ id: "n1", station: "demo", source: "direct:work-noform-1:n1", after: [], brief: "Work order" }],
+        },
+      },
+      { agent: "head-chef", sessionID: "head-work-noform" },
+    )
+    assert.equal(plan.ok, true)
+
+    const disp = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: plan.proposalId },
+      { agent: "head-chef", sessionID: "head-work-noform" },
+    )
+    assert.equal(disp.ok, false)
+    assert.equal(disp.reason, "trusted_consent_unavailable")
+
+    const settingsRes = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { rail: { autoRefreshSeconds: 25 } } },
+      { agent: "head-chef", sessionID: "head-work-noform" },
+    )
+    assert.equal(settingsRes.ok, false)
+    assert.equal(settingsRes.reason, "trusted_consent_unavailable")
+
+    const schedRes = await ctx.__test.invokeTool(
+      "pass_schedule",
+      { jobId: "work-daily", action: "pause" },
+      { agent: "head-chef", sessionID: "head-work-noform" },
+    )
+    assert.equal(schedRes.ok, false)
+    assert.equal(schedRes.reason, "trusted_consent_unavailable")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
   }
 })

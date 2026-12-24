@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import { CONSENT_ACTION } from "./agents.js"
 import { DEFAULT_CONSENT_TTL_MS, digestObject, isPlainObject } from "./constants.js"
 
@@ -278,12 +279,19 @@ export async function requestAndVerifyConsent({
 
   const snap = await pass.read()
   const existing = findRecord(snap, "decision", proposalId)
-  const proposalProfile = existing?.data?.proposal?.profile ?? state?.policy?.profile ?? null
+  const proposalProfile = existing?.data?.proposal?.profile ?? null
+  const policyProfile = state?.policy?.profile ?? null
   const proposalAction = existing?.data?.proposal?.action ?? null
+  const isWorkProfile = policyProfile === "work" || proposalProfile === "work"
+
+  if (signal?.aborted || (isWorkProfile && !hasVerifier)) {
+    return { ok: false, code: "denied", reason: "trusted_consent_unavailable" }
+  }
+
   const isHomeNoVerifier =
     !hasVerifier &&
     proposalProfile === "home" &&
-    (state?.policy?.profile == null || state.policy.profile === "home")
+    policyProfile === "home"
   const allowHomeAutoDispatch = isHomeNoVerifier && proposalAction === "dispatch_order"
   const allowHomeInteractiveOnly = isHomeNoVerifier && HOME_INTERACTIVE_ACTIONS.has(proposalAction)
 
@@ -297,7 +305,7 @@ export async function requestAndVerifyConsent({
     }
   }
 
-  if (signal?.aborted || (!hasVerifier && !allowHomeAutoDispatch && !allowHomeInteractiveOnly)) {
+  if (!hasVerifier && !allowHomeAutoDispatch && !allowHomeInteractiveOnly) {
     return { ok: false, code: "denied", reason: "trusted_consent_unavailable" }
   }
 
@@ -339,7 +347,7 @@ export async function requestAndVerifyConsent({
     }
     const consumeRes = await pass.apply({
       type: "put",
-      id: `decision:consume:${proposalId}:auto`,
+      id: `decision:consume:${proposalId}:auto:${randomUUID()}`,
       now: consumedAt,
       space: "decision",
       key: proposalId,
