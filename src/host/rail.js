@@ -1,6 +1,7 @@
 import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
 import { bindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
+import { onRailChanged } from "./worker.js"
 import {
   FORGE_REPO_RE,
   GITHUB_SOURCE_RE,
@@ -120,12 +121,104 @@ const AUTOMATION_COUNT_KEYS = ["runs", "agents", "skips"]
 const AUTOMATION_CONTROL_KEYS = ["available", "mode", "reason"]
 const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9:._-]{1,160}$/
+const SAFE_DECISION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const SECRET_TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)\b/gi
+const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorization|credential|private[_-]?key)\s*[:=]\s*\S+/gi
+const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
+const SUPERVISOR_KEYS = [
+  "status",
+  "lastSeenAt",
+  "lastEventAt",
+  "estimatedTokens",
+  "compactions",
+  "lastError",
+  "knowledgePending",
+]
+const DECISION_KEYS = ["id", "stationId", "orderId", "question", "options", "createdAt", "reason"]
+const DECISION_OPTION_KEYS = ["id", "label"]
+const MAX_DECISIONS = 50
+const MAX_DECISION_OPTIONS = 8
 const SAFE_GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)$/i
+
+function isSecretLike(value) {
+  SECRET_TOKEN_RE.lastIndex = 0
+  SECRET_ASSIGN_RE.lastIndex = 0
+  return SECRET_TOKEN_RE.test(value) || SECRET_ASSIGN_RE.test(value)
+}
 
 function redactCode(value) {
   if (value === null || value === undefined) return null
   if (typeof value !== "string" || value.length === 0) return null
-  return SAFE_REASON_CODE_RE.test(value) ? value : "redacted_error"
+  return SAFE_REASON_CODE_RE.test(value) && !isSecretLike(value) ? value : "redacted_error"
+}
+
+function sanitizeHoldReason(raw) {
+  if (raw === null) return null
+  if (typeof raw !== "string") return undefined
+  if (raw.length === 0) return null
+  return SAFE_REASON_CODE_RE.test(raw) && !isSecretLike(raw) ? raw : "redacted_reason"
+}
+
+function sanitizeSupervisor(raw) {
+  if (!hasExactKeys(raw, SUPERVISOR_KEYS)) return null
+  if (typeof raw.status !== "string" || raw.status.length === 0 || raw.status.length > 32) return null
+  if (!isNullableFiniteNumber(raw.lastSeenAt) || !isNullableFiniteNumber(raw.lastEventAt)) return null
+  if (!isNullableNonNegativeInt(raw.estimatedTokens)) return null
+  if (!isNonNegativeInt(raw.compactions) || !isNonNegativeInt(raw.knowledgePending)) return null
+  if (raw.lastError !== null && typeof raw.lastError !== "string") return null
+  const status = SAFE_REASON_CODE_RE.test(raw.status) && !isSecretLike(raw.status) ? raw.status : "unknown"
+  return {
+    status,
+    lastSeenAt: raw.lastSeenAt,
+    lastEventAt: raw.lastEventAt,
+    estimatedTokens: raw.estimatedTokens,
+    compactions: raw.compactions,
+    lastError: redactCode(raw.lastError),
+    knowledgePending: raw.knowledgePending,
+  }
+}
+
+function sanitizeDecisionText(value, maxLen) {
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()
+  const redacted = cleaned
+    .replace(SECRET_TOKEN_RE, "[redacted]")
+    .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
+    .replace(ABS_PATH_RE, "$1[path]")
+  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+}
+
+function sanitizeDecisions(raw) {
+  if (!Array.isArray(raw) || raw.length > MAX_DECISIONS) return null
+  const out = []
+  for (const item of raw) {
+    if (!hasExactKeys(item, DECISION_KEYS)) return null
+    if (typeof item.id !== "string" || !SAFE_DECISION_ID_RE.test(item.id)) return null
+    if (item.stationId !== null && (typeof item.stationId !== "string" || !isSafeId(item.stationId))) return null
+    if (item.orderId !== null && (typeof item.orderId !== "string" || !isSafeId(item.orderId))) return null
+    if (typeof item.question !== "string" || item.question.length > 200) return null
+    if (!Array.isArray(item.options) || item.options.length > MAX_DECISION_OPTIONS) return null
+    if (!isNullableFiniteNumber(item.createdAt)) return null
+    if (item.reason !== null && typeof item.reason !== "string") return null
+
+    const options = []
+    for (const opt of item.options) {
+      if (!hasExactKeys(opt, DECISION_OPTION_KEYS)) return null
+      if (typeof opt.id !== "string" || !isSafeId(opt.id)) return null
+      if (typeof opt.label !== "string" || opt.label.length > 80) return null
+      options.push({ id: opt.id, label: sanitizeDecisionText(opt.label, 80) })
+    }
+
+    out.push({
+      id: item.id,
+      stationId: item.stationId,
+      orderId: item.orderId,
+      question: sanitizeDecisionText(item.question, 200),
+      options,
+      createdAt: item.createdAt,
+      reason: item.reason === null ? null : redactCode(item.reason),
+    })
+  }
+  return out
 }
 
 function sanitizeOrderId(value) {
@@ -514,7 +607,7 @@ export function validateSnapshotInput(input) {
 }
 
 export function sanitizeSnapshotOutput(raw) {
-  const { automations: rawAutomations, ...rawRest } = isPlainObject(raw) ? raw : {}
+  const { automations: rawAutomations, decisions: rawDecisions, ...rawRest } = isPlainObject(raw) ? raw : {}
   if (!hasExactKeys(rawRest, OUTPUT_KEYS)) {
     return { ok: false, reason: "invalid_output_shape" }
   }
@@ -523,6 +616,13 @@ export function sanitizeSnapshotOutput(raw) {
     automations = sanitizeAutomations(rawAutomations)
     if (automations === null) {
       return { ok: false, reason: "invalid_output_automations" }
+    }
+  }
+  let decisions
+  if (rawDecisions !== undefined) {
+    decisions = sanitizeDecisions(rawDecisions)
+    if (decisions === null) {
+      return { ok: false, reason: "invalid_output_decisions" }
     }
   }
   if (typeof raw.asOf !== "number" || !Number.isFinite(raw.asOf)) {
@@ -556,9 +656,13 @@ export function sanitizeSnapshotOutput(raw) {
 
   const cards = []
   for (const card of raw.cards) {
-    const { startedAt, ...cardRest } = isPlainObject(card) ? card : {}
+    const { startedAt, holdReason: rawCardHoldReason, ...cardRest } = isPlainObject(card) ? card : {}
     if (!hasExactKeys(cardRest, CARD_KEYS)) {
       return { ok: false, reason: "invalid_output_card_shape" }
+    }
+    const cardHoldReason = rawCardHoldReason === undefined ? undefined : sanitizeHoldReason(rawCardHoldReason)
+    if (rawCardHoldReason !== undefined && cardHoldReason === undefined) {
+      return { ok: false, reason: "invalid_output_card_hold_reason" }
     }
     if (typeof card.id !== "string") return { ok: false, reason: "invalid_output_card_id" }
     if (!VALID_COLUMNS.has(card.column)) return { ok: false, reason: "invalid_output_card_column" }
@@ -583,9 +687,13 @@ export function sanitizeSnapshotOutput(raw) {
     }
     const nodes = []
     for (const node of card.nodes) {
-      const { progress, lane, phase, nodeStage, dependsOn, waitingOn, dismissed, ...nodeRest } = isPlainObject(node) ? node : {}
+      const { progress, lane, phase, nodeStage, dependsOn, waitingOn, dismissed, holdReason: rawNodeHoldReason, ...nodeRest } = isPlainObject(node) ? node : {}
       if (!hasExactKeys(nodeRest, NODE_KEYS)) {
         return { ok: false, reason: "invalid_output_node_shape" }
+      }
+      const nodeHoldReason = rawNodeHoldReason === undefined ? undefined : sanitizeHoldReason(rawNodeHoldReason)
+      if (rawNodeHoldReason !== undefined && nodeHoldReason === undefined) {
+        return { ok: false, reason: "invalid_output_node_hold_reason" }
       }
       if (
         typeof node.id !== "string" ||
@@ -618,6 +726,7 @@ export function sanitizeSnapshotOutput(raw) {
         id: node.id,
         station: node.station,
         state: node.state,
+        ...(nodeHoldReason === undefined ? {} : { holdReason: nodeHoldReason }),
         ...(safeProgress ? { progress: safeProgress } : {}),
         ...(lane === undefined ? {} : { lane }),
         ...(phase === undefined ? {} : { phase }),
@@ -635,6 +744,7 @@ export function sanitizeSnapshotOutput(raw) {
       agent: showAgent ? card.agent : null,
       createdAt: card.createdAt,
       updatedAt: card.updatedAt,
+      ...(cardHoldReason === undefined ? {} : { holdReason: cardHoldReason }),
       ...(startedAt === undefined ? {} : { startedAt }),
       needsApproval: card.needsApproval,
       blocked: card.blocked,
@@ -648,8 +758,16 @@ export function sanitizeSnapshotOutput(raw) {
 
   const stations = []
   for (const station of raw.stations) {
-    if (!hasExactKeys(station, STATION_KEYS)) {
+    const { supervisor: rawSupervisor, ...stationRest } = isPlainObject(station) ? station : {}
+    if (!hasExactKeys(stationRest, STATION_KEYS)) {
       return { ok: false, reason: "invalid_output_station_shape" }
+    }
+    let supervisor
+    if (rawSupervisor !== undefined) {
+      supervisor = sanitizeSupervisor(rawSupervisor)
+      if (supervisor === null) {
+        return { ok: false, reason: "invalid_output_station_supervisor" }
+      }
     }
     if (typeof station.id !== "string" || station.id.length === 0) {
       return { ok: false, reason: "invalid_output_station_id" }
@@ -722,6 +840,7 @@ export function sanitizeSnapshotOutput(raw) {
       needsApproval: station.needsApproval,
       blocked: station.blocked,
       active,
+      ...(supervisor === undefined ? {} : { supervisor }),
     })
   }
 
@@ -739,6 +858,7 @@ export function sanitizeSnapshotOutput(raw) {
       cards,
       stations,
       ...(automations === undefined ? {} : { automations }),
+      ...(decisions === undefined ? {} : { decisions }),
     },
   }
 }
@@ -1137,6 +1257,7 @@ export async function registerRailRpc({
           query: inputCheck.query,
           offset: inputCheck.offset,
           stations: Object.freeze(registeredStations),
+          profile: expectedProfile,
         })
         const automations = collectRailAutomations({ snap, policy: recheck, state })
         if (isPlainObject(raw)) {
@@ -1164,10 +1285,32 @@ export async function registerRailRpc({
     },
   })
 
+  const unsubscribeRailChanged = onRailChanged((info) => {
+    if (disposed) return
+    if (info?.profile !== undefined && info.profile !== null && info.profile !== expectedProfile) return
+    const payload = {
+      profile: expectedProfile,
+      rev: isNonNegativeInt(info?.rev) ? info.rev : null,
+    }
+    try {
+      const maybePromise = reg?.events?.emit?.("changed", payload)
+      if (maybePromise && typeof maybePromise.catch === "function") {
+        maybePromise.catch(() => {})
+      }
+    } catch {
+      // Older hosts may not support RPC events; polling fallback still works.
+    }
+  })
+
   return [
     {
       async dispose() {
         disposed = true
+        try {
+          unsubscribeRailChanged()
+        } catch {
+          // Ignore listener cleanup errors during teardown.
+        }
         if (reg && typeof reg.dispose === "function") {
           await reg.dispose()
         }

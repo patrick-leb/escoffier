@@ -1,13 +1,15 @@
 import { attemptKey, bindingKey } from "../pass/validate.js"
 import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
-import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isSafeId } from "./constants.js"
+import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
+import { SUPERVISOR_RECIPIENT, enqueueNotifyEvent } from "./notifications.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
 const IDLE_WAIT_MS = 1_500
 // Pass refuses longer cancel and retry reasons.
 const MAX_REASON_LEN = 1_000
 const ACTIONS = { cancel: ["waiting", "reserved"], retry: ["reserved", "failed"], dismiss: ["failed"] }
+const ALL_ACTIONS = [...Object.keys(ACTIONS), "answer"]
 const IN_FLIGHT = new Set(["leased", "sent", "uncertain"])
 
 const refuse = (reason, nextAction, extra = {}) => ({ ok: false, code: "blocked", reason, ...extra, nextAction })
@@ -111,9 +113,7 @@ async function bindingNeedsReset(ctx, snap, stationReg, orderId) {
   return { ok: true, rebind: true }
 }
 
-export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }) {
-  let proposalSeq = 0
-
+function createRecoverRunner({ ctx, pass, state, worker, now }) {
   /** Checks that change nothing. They run before consent and again after it. */
   async function inspect(snap, { orderId, nodeId, action }) {
     const order = snap.orders.find((o) => o.id === orderId)
@@ -144,6 +144,17 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
     return { ok: true, order, node, task, taskId }
   }
 
+  function inspectDecision(snap, decisionId) {
+    const rec = findRecord(snap, "decision", decisionId)
+    if (!rec || !isPlainObject(rec.data)) return { ok: false, code: "missing", reason: "decision_not_found" }
+    const data = rec.data
+    if (data.kind !== "human_decision") return { ok: false, code: "conflict", reason: "decision_not_human_decision" }
+    if (data.status !== "pending") return { ok: false, code: "conflict", reason: "decision_already_settled", status: data.status }
+    const profile = data.proposal?.profile ?? data.origin?.profile ?? null
+    if (profile && profile !== state.policy.profile) return { ok: false, code: "denied", reason: "profile_mismatch" }
+    return { ok: true, record: rec }
+  }
+
   async function revise(type, { orderId, nodeId, reason }, proposalId, snap, rebind) {
     const res = await pass.apply({
       type, id: `${type}:${proposalId}`, now: now(), orderId, nodeId, rev: snap.rev, rebind, reason,
@@ -162,7 +173,59 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
     return res.ok ? { ok: true, orderId, action: "dismiss" } : { ...res, reason: "kitchen_changed", nextAction: "Check pass_status, then ask again." }
   }
 
+  async function answerDecision({ decisionId, answer }, proposalId) {
+    const snap = await pass.read()
+    const seen = inspectDecision(snap, decisionId)
+    if (!seen.ok) return seen
+    const ts = now()
+    const res = await pass.apply({
+      type: "put",
+      id: `decision:answer:${proposalId}`,
+      now: ts,
+      space: "decision",
+      key: decisionId,
+      version: seen.record.version,
+      data: {
+        ...seen.record.data,
+        answer,
+        status: "consumed",
+        consumedAt: ts,
+        settledAt: ts,
+      },
+    })
+    if (!res.ok) {
+      return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status, then ask again." }
+    }
+    const { orderId = null, nodeId = null, taskId = null, stationId = null } = seen.record.data
+    if (stationId) {
+      await enqueueNotifyEvent({
+        pass,
+        now,
+        eventKey: `supervisor:decision:${decisionId}:answered`,
+        orderId,
+        nodeId,
+        taskId,
+        stationId,
+        kind: "human_decision_answered",
+        reason: "answered",
+        recipient: SUPERVISOR_RECIPIENT,
+      }).catch(() => {})
+    }
+    return {
+      ok: true,
+      action: "answer",
+      decisionId,
+      status: "consumed",
+      answer,
+      consumedAt: ts,
+      settledAt: ts,
+    }
+  }
+
   async function recover(args, proposalId, approvedTaskId) {
+    if (typeof approvedTaskId !== "string" || !approvedTaskId) {
+      return { ok: false, code: "invalid", reason: "missing_approved_task_id" }
+    }
     const { orderId, nodeId, action } = args
     let snap = await pass.read()
     const seen = await inspect(snap, args)
@@ -205,19 +268,69 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
     }
   }
 
+  return { inspect, inspectDecision, answerDecision, recover }
+}
+
+/** Shared recovery executor used by both `pass_recover` and autonomous supervisor follow-through. */
+export async function executeRecoverAction({ ctx, pass, state, worker, now, orderId, nodeId, action, reason, proposalId, approvedTaskId }) {
+  const runner = createRecoverRunner({ ctx, pass, state, worker, now })
+  return runner.recover({ orderId, nodeId, action, reason: clampString(reason, MAX_REASON_LEN) }, proposalId, approvedTaskId)
+}
+
+export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }) {
+  let proposalSeq = 0
+  const runner = createRecoverRunner({ ctx, pass, state, worker, now })
+
+  async function freezeAndVerifyConsent(context, { action, targets, payload, summary }) {
+    const frozen = await freezeProposal({
+      pass,
+      now,
+      proposalId: `prop-recover-${now()}-${++proposalSeq}`,
+      profile: state.policy.profile,
+      actor: context.agent,
+      sessionID: context.sessionID,
+      action,
+      targets,
+      payload,
+      policyRev: state.policy.policyRev,
+      summary,
+      ttlMs: deps.consentTtlMs,
+    })
+    if (!frozen.ok) return frozen
+    const consent = await requestAndVerifyConsent({
+      ctx,
+      pass,
+      state,
+      now,
+      proposalId: frozen.proposalId,
+      sessionID: context.sessionID,
+      actor: context.agent,
+      currentPolicyRev: state.policy.policyRev,
+      source: context.messageID && context.id
+        ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
+        : null,
+      verifyConsent: deps.verifyConsent ?? null,
+      signal: context.signal,
+    })
+    if (!consent.ok) return { ok: false, code: consent.code, reason: consent.reason }
+    return { ok: true, proposalId: frozen.proposalId, proposal: consent.proposal }
+  }
+
   return {
     name: "pass_recover",
     description:
-      "End (cancel) or run again (retry) one stuck order node, or clear a failed order off the board (dismiss). Cancel works on waiting or in-flight nodes; retry on in-flight or failed nodes. Dismiss takes any failed node and hides its whole order from the live board and briefings; nothing is deleted, and a retry brings it back. Cancel and retry stop the old cook first, never delete a worktree, and refuse with a reason when they cannot prove that the old work is stopped and clean.",
+      "End (cancel) or run again (retry) one stuck order node, clear a failed order off the board (dismiss), or record the Executive Chef's answer on a pending human_decision (answer). For cancel/retry/dismiss pass exact keys { orderId, nodeId, action, reason }. For answer pass exact keys { action: \"answer\", decisionId, answer }. Cancel works on waiting or in-flight nodes; retry on in-flight or failed nodes. Dismiss hides its whole order from the live board and briefings without deleting anything. Cancel and retry stop the old cook first, never delete a worktree, and refuse with a reason when they cannot prove that the old work is stopped and clean.",
     input: {
       type: "object",
       properties: {
         orderId: { type: "string" },
         nodeId: { type: "string" },
-        action: { type: "string", enum: Object.keys(ACTIONS) },
+        decisionId: { type: "string" },
+        answer: { type: "string" },
+        action: { type: "string", enum: ALL_ACTIONS },
         reason: { type: "string" },
       },
-      required: ["orderId", "nodeId", "action", "reason"],
+      required: ["action"],
       additionalProperties: false,
     },
     options: { permission: "pass_recover", codemode: false },
@@ -226,51 +339,47 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
       const auth = assertHeadCaller(context, state)
       if (!auth.ok) return content(auth)
 
+      if (input?.action === "answer") {
+        const answer = clampString(input?.answer, MAX_REASON_LEN)
+        if (!hasExactKeys(input, ["action", "decisionId", "answer"]) || !isSafeId(input.decisionId) || !answer) {
+          return content({ ok: false, code: "invalid", reason: "invalid_recover_args" })
+        }
+        const seen = runner.inspectDecision(await pass.read(), input.decisionId)
+        if (!seen.ok) return content(seen)
+
+        const targetStation = seen.record.data.stationId
+        const questionSummary = clampString(seen.record.data.summary ?? seen.record.data.reason ?? "", 200)
+        const consent = await freezeAndVerifyConsent(context, {
+          action: "answer_decision",
+          targets: typeof targetStation === "string" && targetStation ? [targetStation] : [state.policy.profile],
+          payload: { action: "answer", decisionId: input.decisionId, answer },
+          summary: `Answer human_decision ${input.decisionId}${questionSummary ? ` (${questionSummary})` : ""}: ${answer}`,
+        })
+        if (!consent.ok) return content(consent)
+
+        return content(await runner.answerDecision(consent.proposal.payload, consent.proposalId))
+      }
+
       const reason = clampString(input?.reason, MAX_REASON_LEN)
       if (!hasExactKeys(input, ["orderId", "nodeId", "action", "reason"]) || !isSafeId(input.orderId) ||
           !isSafeId(input.nodeId) || !Object.hasOwn(ACTIONS, input.action) || !reason) {
         return content({ ok: false, code: "invalid", reason: "invalid_recover_args" })
       }
       const args = { orderId: input.orderId, nodeId: input.nodeId, action: input.action, reason }
-      const seen = await inspect(await pass.read(), args)
+      const seen = await runner.inspect(await pass.read(), args)
       if (!seen.ok) return content(seen)
 
-      const frozen = await freezeProposal({
-        pass,
-        now,
-        proposalId: `prop-recover-${now()}-${++proposalSeq}`,
-        profile: state.policy.profile,
-        actor: context.agent,
-        sessionID: context.sessionID,
+      const consent = await freezeAndVerifyConsent(context, {
         action: `${args.action}_node`,
         targets: [seen.node.station],
         payload: { ...args, taskId: seen.taskId },
-        policyRev: state.policy.policyRev,
         summary: `${args.action[0].toUpperCase()}${args.action.slice(1)} node ${args.nodeId} of order ${args.orderId} on station ${seen.node.station}: ${reason}`,
-        ttlMs: deps.consentTtlMs,
       })
-      if (!frozen.ok) return content(frozen)
-
-      const consent = await requestAndVerifyConsent({
-        ctx,
-        pass,
-        state,
-        now,
-        proposalId: frozen.proposalId,
-        sessionID: context.sessionID,
-        actor: context.agent,
-        currentPolicyRev: state.policy.policyRev,
-        source: context.messageID && context.id
-          ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
-          : null,
-        verifyConsent: deps.verifyConsent ?? null,
-        signal: context.signal,
-      })
-      if (!consent.ok) return content({ ok: false, code: consent.code, reason: consent.reason })
+      if (!consent.ok) return content(consent)
 
       const { taskId, ...approved } = consent.proposal.payload
       try {
-        return content(await recover(approved, frozen.proposalId, taskId))
+        return content(await runner.recover(approved, consent.proposalId, taskId))
       } catch (err) {
         return content(refuse("station_evidence_unreadable", "OpenCode could not show whether the old cook stopped. Check pass_status, then ask again.", {
           error: clampString(String(err?.message ?? err), 200),

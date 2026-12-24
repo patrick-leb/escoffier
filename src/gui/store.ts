@@ -84,6 +84,7 @@ export interface RailStoreDeps {
 
 const MAX_LOCATIONS_DEFAULT = 16
 const SEARCH_DEBOUNCE_SECONDS = 0.25
+const INVALIDATION_DEBOUNCE_SECONDS = 0.15
 
 function createLocationState(server: string | null, directory: string | null): LocationState {
   return {
@@ -135,6 +136,8 @@ export function createRailStore(deps: RailStoreDeps) {
   let activeKey: string | null = null
   let pollHandle: unknown = null
   let debounceHandle: unknown = null
+  let invalidationHandle: unknown = null
+  let refetchAfterCurrent = false
   let focused = true
   let disposed = false
 
@@ -150,6 +153,14 @@ export function createRailStore(deps: RailStoreDeps) {
       deps.cancelTask(debounceHandle)
       debounceHandle = null
     }
+  }
+
+  function cancelInvalidation() {
+    if (invalidationHandle !== null) {
+      deps.cancelTask(invalidationHandle)
+      invalidationHandle = null
+    }
+    refetchAfterCurrent = false
   }
 
   function touchLocation(state: LocationState) {
@@ -216,6 +227,14 @@ export function createRailStore(deps: RailStoreDeps) {
     })
   }
 
+  function settle(state: LocationState, targetKey: string) {
+    scheduleNextPoll(state)
+    if (refetchAfterCurrent && activeKey === targetKey && focused && state.directory) {
+      refetchAfterCurrent = false
+      notifyChanged()
+    }
+  }
+
   async function fetchLocation(state: LocationState): Promise<void> {
     if (disposed || !state.directory) return
 
@@ -265,7 +284,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.lastErrorAt = now()
       state.hasFetched = true
       deps.onChanged()
-      scheduleNextPoll(state)
+      settle(state, targetKey)
       return
     }
 
@@ -286,7 +305,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.error = res.error || `Request failed (${res.status || "network"})`
       state.lastErrorAt = now()
       deps.onChanged()
-      scheduleNextPoll(state)
+      settle(state, targetKey)
       return
     }
 
@@ -299,7 +318,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.error = normalized.error
       state.lastErrorAt = now()
       deps.onChanged()
-      scheduleNextPoll(state)
+      settle(state, targetKey)
       return
     }
 
@@ -320,7 +339,7 @@ export function createRailStore(deps: RailStoreDeps) {
     state.error = null
     state.lastErrorAt = null
     deps.onChanged()
-    scheduleNextPoll(state)
+    settle(state, targetKey)
   }
 
   function selectLocation(target: LocationTarget): LocationState | null {
@@ -333,6 +352,7 @@ export function createRailStore(deps: RailStoreDeps) {
         activeKey = null
         cancelPoll()
         cancelDebounce()
+        cancelInvalidation()
         deps.onChanged()
       }
       return null
@@ -348,6 +368,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.compactDetailOpen = false
       cancelPoll()
       cancelDebounce()
+      cancelInvalidation()
       deps.onChanged()
     }
 
@@ -374,7 +395,31 @@ export function createRailStore(deps: RailStoreDeps) {
     const state = getActiveState()
     if (!state || !state.directory) return Promise.resolve()
     cancelDebounce()
+    cancelInvalidation()
     return fetchLocation(state)
+  }
+
+  function notifyChanged(_event?: { profile?: string; rev?: number | null }) {
+    if (disposed || !focused) return
+    const state = getActiveState()
+    if (!state || !state.directory) return
+    if (state.loading) {
+      refetchAfterCurrent = true
+      return
+    }
+    if (invalidationHandle !== null) return
+    const targetKey = state.key
+    invalidationHandle = deps.scheduleDelay(INVALIDATION_DEBOUNCE_SECONDS, () => {
+      invalidationHandle = null
+      if (disposed || !focused || activeKey !== targetKey) return
+      const current = locations.get(targetKey)
+      if (!current || !current.directory) return
+      if (current.loading) {
+        refetchAfterCurrent = true
+        return
+      }
+      void fetchLocation(current)
+    })
   }
 
   function setQuery(query: string, opts?: { immediate?: boolean }) {
@@ -603,10 +648,12 @@ export function createRailStore(deps: RailStoreDeps) {
 
   function setFocused(isFocused: boolean) {
     if (disposed) return
+    const wasFocused = focused
     focused = isFocused
     const state = getActiveState()
     if (!focused) {
       cancelPoll()
+      cancelInvalidation()
       if (state) scheduleStaleRedraw(state)
       return
     }
@@ -614,6 +661,7 @@ export function createRailStore(deps: RailStoreDeps) {
     const autoRefresh =
       state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds
     if (
+      (!wasFocused && !state.loading) ||
       !state.hasFetched ||
       hasPendingQuery(state) ||
       state.error !== null ||
@@ -642,6 +690,7 @@ export function createRailStore(deps: RailStoreDeps) {
     disposed = true
     cancelPoll()
     cancelDebounce()
+    cancelInvalidation()
     locations.clear()
     activeKey = null
   }
@@ -651,6 +700,7 @@ export function createRailStore(deps: RailStoreDeps) {
     getActiveState,
     getStateFor,
     refreshActive,
+    notifyChanged,
     setQuery,
     setMode,
     goToOffset,

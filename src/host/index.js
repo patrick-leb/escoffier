@@ -8,7 +8,8 @@ import * as service from "../service/index.js"
 import * as product from "../product/index.js"
 import { runAdminForge } from "./admin.js"
 import { registerAndVerifyAgents } from "./agents.js"
-import { registerCompactionModelTransform } from "./compaction.js"
+import { registerCompactionModelTransform, registerPreCompactionHook } from "./compaction.js"
+import { handleCompactionEvent } from "./knowledge.js"
 import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { reportProblem } from "./problems.js"
@@ -181,7 +182,11 @@ export async function start(ctx, deps = {}) {
   let pass = policy.ok ? deps.pass ?? null : null
   if (policy.ok && deps.openPass) {
     try {
-      pass = await deps.openPass({ file: policy.dbPath, profile: policy.profile })
+      pass = await deps.openPass({
+        file: policy.dbPath,
+        profile: policy.profile,
+        onWrite: (cmd, info) => wakeScope(policy.profile, ctx.location?.directory, { cmd, rev: info?.rev }),
+      })
     } catch (error) {
       pass = null
       await reportProblem({ pass, policy, kitchenHome, now, where: "open-pass", error })
@@ -217,6 +222,22 @@ export async function start(ctx, deps = {}) {
   const compactionRegs = await registerCompactionModelTransform({ ctx, policy, state, registrations })
   registrations.push(...compactionRegs)
 
+  // Register pre-compaction knowledge consolidation hook (never blocks compaction)
+  if (policy.ok && pass) {
+    const preCompactionRegs = await registerPreCompactionHook({
+      ctx,
+      pass,
+      stationIdForSession: async (sessionID) => {
+        const snap = await pass.read().catch(() => null)
+        const binding = snap?.records?.find((r) => r.space === "binding" && r.data?.sessionID === sessionID)
+        return binding?.data?.stationId ?? null
+      },
+      now,
+      onError: (err) => { void reportProblem({ pass, policy, kitchenHome, now, where: "pre-compaction", error: err }) },
+    })
+    registrations.push(...preCompactionRegs)
+  }
+
   if (pass && deps.providers) {
     const jobHandlers = bindProviders({ ctx, state, providers, backlogGh: deps.backlogGh })
     // An unconfigured location must not lease another installation's jobs.
@@ -240,7 +261,10 @@ export async function start(ctx, deps = {}) {
     now,
     kitchenHome,
     workerId,
-    deps,
+    deps: {
+      ...deps,
+      enableSupervisors: deps.enableSupervisors ?? (deps.disableTimer !== true),
+    },
   })
 
   // Register scoped tools (pass_status remains available to Head to inspect disabled/degraded state)
@@ -307,8 +331,23 @@ export async function start(ctx, deps = {}) {
               void worker.wake().catch(() => {})
               continue
             }
-            const hasBinding = snap.records?.some((r) => r.space === "binding" && r.data?.sessionID === sid)
-            if (!hasBinding) continue
+            const binding = snap.records?.find((r) => r.space === "binding" && r.data?.sessionID === sid)
+            if (!binding) continue
+            if (ev?.type === "session.compaction.ended" || ev?.type === "session.compaction.failed") {
+              const stationId = binding.data?.stationId ?? null
+              if (stationId) {
+                try {
+                  await handleCompactionEvent({
+                    pass,
+                    ev,
+                    sessionID: sid,
+                    stationId,
+                    now,
+                    memoryWriter: deps.memoryWriter ?? null,
+                  })
+                } catch {}
+              }
+            }
             if (typeof deps.onSessionEvent === "function") {
               try { await deps.onSessionEvent(ev, sid) } catch {}
             }

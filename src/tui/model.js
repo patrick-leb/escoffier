@@ -279,11 +279,13 @@ export function normalizeNode(raw) {
   const dependsOn = Array.isArray(raw.dependsOn) ? raw.dependsOn.filter((d) => typeof d === "string") : undefined
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d) => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
+  const holdReason = normalizeHoldReason(raw.holdReason)
   return {
     id: asString(raw.id, "unknown"),
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
     progress: normalizeProgress(raw.progress),
+    ...(holdReason !== undefined ? { holdReason } : {}),
     ...(lane !== undefined ? { lane } : {}),
     ...(phase !== undefined ? { phase } : {}),
     ...(nodeStage !== undefined ? { nodeStage } : {}),
@@ -304,6 +306,7 @@ export function normalizeCard(raw) {
   const nodes = Array.isArray(raw.nodes)
     ? raw.nodes.map(normalizeNode).filter((n) => n !== null)
     : []
+  const holdReason = normalizeHoldReason(raw.holdReason)
   return {
     id,
     column,
@@ -315,6 +318,7 @@ export function normalizeCard(raw) {
     updatedAt: asFiniteNumberOrNull(raw.updatedAt),
     needsApproval: Boolean(raw.needsApproval),
     blocked: Boolean(raw.blocked),
+    ...(holdReason !== undefined ? { holdReason } : {}),
     nodes,
   }
 }
@@ -353,6 +357,7 @@ export function normalizeStation(raw) {
       ? raw.capacity
       : null
   const agent = typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null
+  const supervisor = normalizeSupervisor(raw.supervisor)
   return {
     id,
     status,
@@ -363,6 +368,7 @@ export function normalizeStation(raw) {
     needsApproval: Boolean(raw.needsApproval),
     blocked: typeof raw.blocked === "boolean" ? raw.blocked : status === "blocked",
     active,
+    ...(supervisor !== undefined ? { supervisor } : {}),
   }
 }
 
@@ -370,6 +376,103 @@ const GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/[a-z0-9][a-z0-9._-]{0,99}\/
 const GITHUB_SOURCE_RE = /^github:([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})#([1-9][0-9]*)$/i
 const SAFE_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const SAFE_DECISION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const SECRET_TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)\b/gi
+const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorization|credential|private[_-]?key)\s*[:=]\s*\S+/gi
+const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
+const HOLD_REASON_LABELS = Object.freeze({
+  worktree_dirty: "Worktree dirty",
+  dirty: "Worktree dirty",
+  sensitive_path: "Sensitive path",
+  external_pr_open: "External PR open",
+  pr_open: "External PR open",
+  waiting_recovery: "Waiting recovery",
+  unverified_release: "Release unverified",
+  slot_held: "Slot held",
+  escalated: "Escalated",
+  uncertain: "Waiting recovery",
+  head_not_pushed: "Commits not pushed",
+  redacted_reason: "Hold reason redacted",
+})
+
+function isSecretLike(value) {
+  SECRET_TOKEN_RE.lastIndex = 0
+  SECRET_ASSIGN_RE.lastIndex = 0
+  return SECRET_TOKEN_RE.test(value) || SECRET_ASSIGN_RE.test(value)
+}
+
+function sanitizeDecisionText(value, maxLen, fallback = "") {
+  if (typeof value !== "string") return fallback
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()
+  if (!cleaned) return fallback
+  const redacted = cleaned
+    .replace(SECRET_TOKEN_RE, "[redacted]")
+    .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
+    .replace(ABS_PATH_RE, "$1[path]")
+  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+}
+
+export function normalizeHoldReason(raw) {
+  if (typeof raw !== "string" || raw.length === 0) return undefined
+  return SAFE_CODE_RE.test(raw) && !isSecretLike(raw) ? raw : "redacted_reason"
+}
+
+export function formatHoldReason(reason) {
+  if (!reason) return ""
+  return HOLD_REASON_LABELS[reason] ?? String(reason).replaceAll("_", " ")
+}
+
+export function normalizeSupervisor(raw) {
+  if (!isPlainObject(raw)) return undefined
+  const rawStatus = asString(raw.status)
+  const status = rawStatus && rawStatus.length <= 32 && SAFE_CODE_RE.test(rawStatus) && !isSecretLike(rawStatus)
+    ? rawStatus
+    : "unknown"
+  return {
+    status,
+    lastSeenAt: asFiniteNumberOrNull(raw.lastSeenAt),
+    lastEventAt: asFiniteNumberOrNull(raw.lastEventAt),
+    estimatedTokens: asNullableNonNegativeInt(raw.estimatedTokens),
+    compactions: asNonNegativeInt(raw.compactions, 0),
+    lastError: asSafeCode(raw.lastError),
+    knowledgePending: asNonNegativeInt(raw.knowledgePending, 0),
+  }
+}
+
+export function isSupervisorAttentionNeeded(sup) {
+  if (!sup) return false
+  if (sup.lastError !== null) return true
+  const s = String(sup.status).toLowerCase()
+  return s === "error" || s === "degraded" || s === "blocked" || s === "stopped"
+}
+
+export function normalizeDecision(raw) {
+  if (!isPlainObject(raw)) return null
+  const id = asString(raw.id).trim()
+  if (!id || !SAFE_DECISION_ID_RE.test(id)) return null
+  const stationId = typeof raw.stationId === "string" && SAFE_ID_RE.test(raw.stationId) ? raw.stationId : null
+  const orderId = typeof raw.orderId === "string" && SAFE_ID_RE.test(raw.orderId) ? raw.orderId : null
+  const options = []
+  if (Array.isArray(raw.options)) {
+    for (const opt of raw.options) {
+      if (options.length >= 8) break
+      if (!isPlainObject(opt) || typeof opt.id !== "string" || !SAFE_ID_RE.test(opt.id)) continue
+      options.push({
+        id: opt.id,
+        label: sanitizeDecisionText(opt.label, 80, opt.id),
+      })
+    }
+  }
+  return {
+    id,
+    stationId,
+    orderId,
+    question: sanitizeDecisionText(raw.question, 200, "Decision needed"),
+    options,
+    createdAt: asFiniteNumberOrNull(raw.createdAt),
+    reason: asSafeCode(raw.reason),
+  }
+}
 
 export function isSafeGitHubIssueUrl(url) {
   return typeof url === "string" && url.length <= 300 && GITHUB_ISSUE_URL_RE.test(url)
@@ -381,7 +484,7 @@ function asNullableNonNegativeInt(value) {
 
 function asSafeCode(value) {
   if (typeof value !== "string" || value.length === 0) return null
-  return SAFE_CODE_RE.test(value) ? value : "redacted_error"
+  return SAFE_CODE_RE.test(value) && !isSecretLike(value) ? value : "redacted_error"
 }
 
 function deriveIssueUrlFromSource(source) {
@@ -593,6 +696,9 @@ export function normalizeSnapshot(raw) {
   if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
     throw new Error("Invalid rail snapshot: invalid automations field")
   }
+  if (raw.decisions !== undefined && !Array.isArray(raw.decisions)) {
+    throw new Error("Invalid rail snapshot: invalid decisions field")
+  }
   const cards = raw.cards.map(normalizeCard).filter((c) => c !== null)
   const stations =
     raw.stations === undefined
@@ -602,6 +708,10 @@ export function normalizeSnapshot(raw) {
     raw.automations === undefined
       ? null
       : raw.automations.map(normalizeAutomation).filter((a) => a !== null)
+  const decisions =
+    raw.decisions === undefined
+      ? null
+      : raw.decisions.map(normalizeDecision).filter((d) => d !== null).slice(0, 50)
   const rawCounts = isPlainObject(raw.counts) ? raw.counts : {}
   const fallbackCounts = { orders: 0, cooking: 0, served: 0 }
   for (const card of cards) {
@@ -619,6 +729,7 @@ export function normalizeSnapshot(raw) {
     cards,
     stations,
     automations,
+    decisions,
   }
 }
 

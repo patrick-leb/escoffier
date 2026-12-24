@@ -20,6 +20,14 @@ import { drainHeadNotifications } from "./notifications.js"
 import { reportProblem } from "./problems.js"
 import { STALL_MS, UNCERTAIN_MS, orderKitchenFixes } from "./sous-chef.js"
 import {
+  checkExternalMerges,
+  ensureSupervisorBinding,
+  followThroughTick,
+  nextExternalMergeDeadline,
+  nextFollowThroughDeadline,
+} from "./supervisor.js"
+import { pumpKnowledgeTasks } from "./knowledge.js"
+import {
   MAX_RETRY_AFTER_MS,
   extractRetryAfterMs,
   isGitHubRateLimitError,
@@ -128,6 +136,9 @@ export function nextDeadline(snap, policy, at) {
       if (Number.isFinite(nextAt) && nextAt > at) consider(nextAt)
     }
   }
+
+  consider(nextFollowThroughDeadline(snap, at))
+  consider(nextExternalMergeDeadline(snap, at))
 
   return Number.isFinite(earliest) ? earliest : null
 }
@@ -276,6 +287,23 @@ export function createWorker({
     const snap = await pass.read()
     const reconciled = []
     for (const task of snap.tasks) {
+      if (task.kind === "knowledge" && task.state === "uncertain") {
+        const res = await pass.apply({
+          type: "resolve",
+          id: `resolve:knowledge:${task.id}:${task.attempt ?? 0}:${now()}`,
+          now: now(),
+          taskId: task.id,
+          state: "pending",
+          result: null,
+        })
+        reconciled.push({
+          taskId: task.id,
+          ok: res.ok,
+          code: res.code ?? null,
+          reconciledFrom: "uncertain_knowledge_task",
+        })
+        continue
+      }
       if (task.kind !== "station") continue
       if (!policy.activeLocalStationIds.has(task.target)) continue
       const stationReg = policy.stationsById.get(task.target)
@@ -1587,8 +1615,24 @@ export function createWorker({
       const releases = await step("release", releaseVerifiedTerminalHolds)
       await step("job-locks", releaseBacklogLocks)
       const fixes = await step("sous-chef", () => orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps, report }))
+      if (deps.enableSupervisors === true && policy.mode !== "observe") {
+        if (typeof ctx?.session?.create === "function" && policy.activeLocalStationIds?.size > 0) {
+          await step("supervisors", async () => {
+            for (const stationId of policy.activeLocalStationIds) {
+              const stationReg = policy.stationsById.get(stationId)
+              if (!stationReg || stationReg.root !== policy.canonicalDir) continue
+              await ensureSupervisorBinding({ ctx, pass, stationReg, profile: policy.profile, policy, workerId, now })
+            }
+          })
+        }
+      }
       const admission = await step("admit", admitWaitingNodes)
       const dispatches = await step("dispatch", pumpStationDispatches)
+      if (deps.enableSupervisors === true) {
+        await step("follow-through", () => followThroughTick({ ctx, pass, state, worker: { releaseNode }, now, deps }))
+      }
+      await step("external-merges", () => checkExternalMerges({ pass, product, state, now, kitchenHome, deps, worker: { releaseNode } }))
+      await step("knowledge", () => pumpKnowledgeTasks({ pass, now, workerId, memoryWriter: deps.memoryWriter ?? null }))
       const notifications = await step("notify", () => drainHeadNotifications({ ctx, pass, state, now }))
       const schedules = await step("schedule", tickSchedules)
       const jobs = await step("jobs", pumpJobs)

@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto"
+import { watch } from "node:fs"
+import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
 import { attemptKey, bindingKey, envelope, isAdmin, valid } from "./validate.js"
 
@@ -248,9 +250,54 @@ const isTransientBusy = error =>
 export async function openPass({file, profile, onWrite = null}) {
   const db = connect(file, profile)
   let closed = false
+  let lastRev = (() => {
+    try { return db.prepare("SELECT max(rev) AS rev FROM events").get()?.rev ?? 0 } catch { return 0 }
+  })()
+  let watcher = null
+  let watchTimer = null
+  const emitWrite = (command, info) => {
+    if (typeof onWrite !== "function") return
+    try {
+      onWrite(command, info)
+    } catch {
+      // Observer errors must never fail committed writes.
+    }
+  }
+  if (typeof onWrite === "function") {
+    const dir = dirname(file)
+    const base = basename(file)
+    const watched = new Set([base, `${base}-wal`, `${base}-journal`])
+    try {
+      watcher = watch(dir, (_event, filename) => {
+        if (closed || (filename && !watched.has(filename))) return
+        if (watchTimer) return
+        watchTimer = setTimeout(() => {
+          watchTimer = null
+          if (closed) return
+          try {
+            const rev = db.prepare("SELECT max(rev) AS rev FROM events").get()?.rev ?? 0
+            if (rev > lastRev) {
+              lastRev = rev
+              emitWrite(null, {rev, external: true})
+            }
+          } catch {
+            // Ignore transient busy/read errors from external notifications.
+          }
+        }, 50)
+        if (typeof watchTimer.unref === "function") watchTimer.unref()
+      })
+      if (typeof watcher.unref === "function") watcher.unref()
+    } catch {
+      watcher = null
+    }
+  }
   function close() {
-    if (!closed) db.close()
-    closed = true
+    if (!closed) {
+      closed = true
+      if (watchTimer) { clearTimeout(watchTimer); watchTimer = null }
+      if (watcher) { try { watcher.close() } catch {} watcher = null }
+      db.close()
+    }
   }
   function run(write, fn) {
     if (closed) throw new Error("Pass closed")
@@ -270,12 +317,9 @@ export async function openPass({file, profile, onWrite = null}) {
       const command = envelope(input)
       if (!command) return fail("invalid")
       const outcome = run(true, () => apply(db, command))
-      if (outcome.rev !== null && typeof onWrite === "function") {
-        try {
-          onWrite(command, {rev: outcome.rev, value: outcome.result.value})
-        } catch {
-          // Observer errors must never fail committed writes.
-        }
+      if (outcome.rev !== null) {
+        if (outcome.rev > lastRev) lastRev = outcome.rev
+        emitWrite(command, {rev: outcome.rev, value: outcome.result.value})
       }
       return outcome.result
     },

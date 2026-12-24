@@ -151,3 +151,40 @@ test("SQLITE_BUSY fails one call without permanently closing the Pass handle", a
   })
   assert.equal(recovered.ok, true)
 })
+
+test("cross-process file watch fires onWrite when another handle advances rev", async (t) => {
+  const config = options(t)
+  const seen = []
+  let notify
+  const waited = new Promise((resolve) => { notify = resolve })
+  const reader = await openPass({
+    ...config,
+    onWrite: (cmd, info) => {
+      seen.push({ cmd, info })
+      notify()
+    },
+  })
+  const writer = await openPass(config)
+  t.after(async () => {
+    await writer.close()
+    await reader.close()
+  })
+
+  const res = await writer.apply({
+    type: "put",
+    id: "ext:1",
+    now: 10,
+    space: "health",
+    key: "h2",
+    version: 0,
+    data: { status: "ok" },
+  })
+  assert.equal(res.ok, true)
+
+  const timeout = new Promise((_, reject) => setTimeout(() => reject(new Error("watch timeout")), 2_000).unref())
+  await Promise.race([waited, timeout])
+  assert.equal(seen.length, 1)
+  assert.equal(seen[0].cmd, null)
+  assert.equal(seen[0].info.external, true)
+  assert.equal(seen[0].info.rev, 1)
+})

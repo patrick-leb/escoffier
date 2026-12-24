@@ -3,6 +3,7 @@ import { usePlugin } from "@opencode/plugin/tui"
 import {
   COLUMN_LABELS,
   formatElapsed,
+  formatHoldReason,
   formatPrStatusLabel,
   formatTimestamp,
   progressLines,
@@ -17,6 +18,7 @@ export interface OrderDetailProps {
   readonly asOf: number
   readonly stale: boolean
   readonly width: number
+  readonly decisions?: any[]
   readonly onClose: () => void
 }
 
@@ -58,6 +60,14 @@ export function OrderDetail(props: OrderDetailProps) {
     () => Boolean(props.settings?.highlightApprovals ?? true) && Boolean(props.card?.needsApproval ?? baseCard()?.needsApproval),
   )
   const contentWidth = createMemo(() => Math.max(30, props.width - 6))
+  const holdReason = createMemo(
+    () => focusedNode()?.holdReason ?? baseCard()?.holdReason ?? null,
+  )
+  const orderDecisions = createMemo(() =>
+    Array.isArray(props.decisions)
+      ? props.decisions.filter((d) => d && d.orderId === orderId())
+      : [],
+  )
   const isNodeCompleted = (node: any) =>
     node?.lane === "served" || node?.state === "done" || node?.state === "cancelled" || lane() === "served"
   const isChecklistCollapsed = (node: any) =>
@@ -146,6 +156,48 @@ export function OrderDetail(props: OrderDetailProps) {
           </box>
         </Show>
       </box>
+
+      <Show when={holdReason()}>
+        <box
+          flexDirection="column"
+          paddingLeft={1}
+          paddingRight={1}
+          border={true}
+          borderColor={colors().warning}
+          backgroundColor={colors().warningBg}
+        >
+          <text fg={colors().warning}>
+            {`Hold reason: ${formatHoldReason(holdReason())} · Read-only — ask Head Chef to inspect or recover.`}
+          </text>
+        </box>
+      </Show>
+
+      <Show when={orderDecisions().length > 0}>
+        <box flexDirection="column" gap={0}>
+          <For each={orderDecisions()}>
+            {(decision) => (
+              <box
+                flexDirection="column"
+                paddingLeft={1}
+                paddingRight={1}
+                border={true}
+                borderColor={colors().warning}
+                backgroundColor={colors().warningBg}
+              >
+                <text fg={colors().warning}>
+                  {`Decision needed${decision.reason ? ` (${formatHoldReason(decision.reason)})` : ""}: ${decision.question}`}
+                </text>
+                <Show when={Array.isArray(decision.options) && decision.options.length > 0}>
+                  <text fg={colors().textMuted}>
+                    {`Options: ${decision.options.map((o: any) => o.label).join(" · ")}`}
+                  </text>
+                </Show>
+                <text fg={colors().textFaint}>Read-only — answer through Head Chef.</text>
+              </box>
+            )}
+          </For>
+        </box>
+      </Show>
 
       <box flexDirection="column" flexGrow={1} gap={0}>
         <text fg={colors().textBase}>

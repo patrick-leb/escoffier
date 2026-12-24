@@ -33,6 +33,8 @@ import {
 } from "./registration-tool.js"
 import { createRecoverTool } from "./recover-tool.js"
 import { createProgressTool } from "./progress-tool.js"
+import { createEscalateTool } from "./supervisor.js"
+import { createKnowledgeTool } from "./knowledge.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
@@ -1210,8 +1212,14 @@ export async function registerTools({
     // 7. pass_register_project (Home HQ observe-mode metadata-only registration)
     editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
 
-    // pass_recover (Head Chef ONLY; ends or restarts one stuck node)
+    // pass_recover (Head Chef ONLY; ends or restarts one stuck node, or answers human decisions)
     editor.add(createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }))
+
+    // pass_knowledge (Head Chef ONLY; list/correct/forget capped per-station knowledge)
+    editor.add(createKnowledgeTool({ pass, state, now, assertHeadCaller }))
+
+    // pass_escalate (bound station/supervisor or Head Chef; opens pending human_decision)
+    editor.add(createEscalateTool({ pass, state, now }))
 
     // 8. pass_intake_report (Work aboyeur-jira ONLY)
     editor.add({

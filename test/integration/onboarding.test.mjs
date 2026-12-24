@@ -356,6 +356,7 @@ export default Plugin.define({
       assert.deepEqual(headPerms.allowed, [
         "pass_briefing:*",
         "pass_dispatch:*",
+        "pass_knowledge:*",
         "pass_plan:*",
         "pass_recover:*",
         "pass_register_project:*",

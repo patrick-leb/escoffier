@@ -910,6 +910,7 @@ export function RailBoard(props: RailBoardProps) {
             asOf={snapshot()?.asOf ?? Date.now()}
             stale={stale().stale}
             width={termWidth()}
+            decisions={snapshot()?.decisions ?? []}
             onClose={() => props.controller.navigate("closeDetail")}
           />
         }

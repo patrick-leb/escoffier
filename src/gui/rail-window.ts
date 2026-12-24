@@ -1,4 +1,4 @@
-import { formatFreshness, locationKey } from "./contract.ts"
+import { RAIL_RPC_ID, formatFreshness, locationKey } from "./contract.ts"
 import { createRailStore } from "./store.ts"
 import type { LocationTarget } from "./store.ts"
 import { renderKanbanPanel, renderSidebarSummary } from "./views.ts"
@@ -131,6 +131,18 @@ export function setupRailWindow(
       }
     }),
   )
+
+  if (typeof Server.OnRpcEvent === "function") {
+    const sub = Server.OnRpcEvent(RAIL_RPC_ID, "changed", (data: any) => {
+      if (disposed) return
+      store.notifyChanged(data)
+    })
+    if (typeof sub === "function") {
+      connections.push({ Disconnect: sub })
+    } else if (sub && typeof sub.Disconnect === "function") {
+      connections.push(sub)
+    }
+  }
 
   if (ctx.FocusChanged && typeof ctx.FocusChanged.Connect === "function") {
     connections.push(

@@ -2,6 +2,7 @@ import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
+  RAIL_QUIET_MS,
   clampPollIntervalSeconds,
   deriveAutomationStatus,
   filterStations,
@@ -9,30 +10,33 @@ import {
   formatCadence,
   formatElapsed,
   formatFreshness,
+  formatHoldReason,
   formatOrderUpdated,
   formatPrStatusLabel,
   formatSkipBreakdown,
   formatTimestampLabel,
   isQuietAssignment,
   isSafeGitHubIssueUrl,
+  isSupervisorAttentionNeeded,
   summarizeAutomations,
   summarizeStations,
   workspaceLabel,
 } from "./contract.ts"
 import type {
   RailAssignmentStatus,
-  RailAssignmentStatus,
   RailAutomation,
   RailAutomationAction,
   RailAutomationStatus,
   RailCard,
   RailColumn,
+  RailDecision,
   RailOrderSummary,
   RailProgress,
   RailSettings,
   RailStation,
   RailStationAssignment,
   RailStationStatus,
+  RailSupervisor,
   RailTaskItem,
 } from "./contract.ts"
 import { deriveMode, hasPendingQuery } from "./store.ts"
@@ -917,11 +921,15 @@ function renderPanelBody(
     orderedVisible[0] ??
     null
 
+  const allDecisions = snapshot.decisions ?? []
+  const listDecisions = isCompact
+    ? allDecisions
+    : allDecisions.filter((d) => !d.orderId || d.orderId !== selected?.card.id)
   const totalWorking = orders.reduce((sum, o) => sum + o.activeAgents, 0)
   const listWidth = Math.max(240, Math.min(310, Math.round((width > 0 ? width : 780) * 0.37)))
 
-  const listPane = renderTriageList(input, byBucket, selected, totalWorking, settings, isCompact ? undefined : listWidth)
-  const inspectorPane = selected ? renderInspector(input, selected, settings, isCompact) : null
+  const listPane = renderTriageList(input, byBucket, selected, totalWorking, settings, isCompact ? undefined : listWidth, listDecisions)
+  const inspectorPane = selected ? renderInspector(input, selected, settings, isCompact, allDecisions) : null
 
   if (isCompact) {
     if (state.compactDetailOpen && inspectorPane) {
@@ -1105,6 +1113,44 @@ function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSett
   })
 }
 
+function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: string): any {
+  const optionsText = decision.options.length > 0
+    ? `Options: ${decision.options.map((o) => o.label).join(" · ")}`
+    : null
+  const reasonText = decision.reason ? formatHoldReason(decision.reason) : null
+  const scopeParts: string[] = []
+  if (decision.orderId) scopeParts.push(decision.orderId)
+  if (decision.stationId) scopeParts.push(decision.stationId)
+  const scopeText = scopeParts.join(" · ")
+  return ui.frame(
+    {
+      key: `${keyPrefix}-${decision.id}`,
+      direction: "col",
+      w: "full",
+      px: 10,
+      py: 8,
+      gap: 4,
+      radius: 7,
+      fill: "status-warning-bg",
+      border: "status-warning",
+      borderWidth: 1,
+      label: `Open decision ${decision.id}`,
+    },
+    [
+      ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
+        ui.icon("warning", { size: 12, color: "status-warning" }),
+        ui.text("Decision needed", { size: 11, weight: "semibold", color: "text-strong" }),
+        reasonText ? ui.badge({ text: reasonText, variant: "warning" }) : null,
+        ui.spacer(),
+        scopeText ? ui.text(scopeText, { size: 11, mono: true, color: "text-weak" }) : null,
+      ]),
+      ui.text(decision.question, { size: 12, color: "text-strong", wrap: true }),
+      optionsText ? ui.text(optionsText, { size: 11, color: "text-weak", wrap: true }) : null,
+      ui.text("Read-only — answer through Head Chef.", { size: 11, color: "text-weaker" }),
+    ],
+  )
+}
+
 function renderTriageList(
   input: PanelViewInput,
   byBucket: Record<TriageBucket, OrderViewModel[]>,
@@ -1112,9 +1158,22 @@ function renderTriageList(
   totalWorking: number,
   settings: RailSettings,
   width: number | undefined,
+  globalDecisions: RailDecision[] = [],
 ): any {
   const { ui, view, nowMs } = input
   const sections: any[] = []
+
+  if (globalDecisions.length > 0) {
+    sections.push(
+      ui.col({ key: "rail-open-decisions", w: "full", gap: 4 }, [
+        ui.row({ w: "full", px: 6, py: 2, align: "center", gap: 6 }, [
+          ui.text("Open Decisions", { size: 11, weight: "semibold", color: "status-warning", grow: 1 }),
+          ui.text(String(globalDecisions.length), { size: 11, color: "status-warning", mono: true, tabular: true }),
+        ]),
+        ...globalDecisions.map((d) => renderOpenDecisionNotice(ui, d, "rail-global-decision")),
+      ]),
+    )
+  }
 
   for (const bucket of TRIAGE_BUCKETS) {
     const bucketOrders = byBucket[bucket]
@@ -1188,12 +1247,17 @@ function renderTriageList(
               : null,
           ]),
           ui.row({ w: "full", pl: 18 }, [
-            ui.text(order.listSubtitle, {
-              size: 11,
-              color: order.quietState ? "status-warning" : "text-weak",
-              truncate: true,
-              grow: 1,
-            }),
+            ui.text(
+              order.card.holdReason
+                ? `${order.listSubtitle} · ${formatHoldReason(order.card.holdReason)}`
+                : order.listSubtitle,
+              {
+                size: 11,
+                color: order.quietState || order.card.holdReason ? "status-warning" : "text-weak",
+                truncate: true,
+                grow: 1,
+              },
+            ),
           ]),
         ],
       )
@@ -1265,6 +1329,7 @@ function renderInspector(
   order: OrderViewModel,
   settings: RailSettings,
   isCompact: boolean,
+  decisions: RailDecision[] = [],
 ): any {
   const { ui, view, state, nowMs } = input
   const { card, tasks, summary } = order
@@ -1339,6 +1404,36 @@ function renderInspector(
   )
 
   const bodyChildren: any[] = []
+  const orderDecisions = decisions.filter((d) => d.orderId === card.id)
+  if (card.holdReason) {
+    bodyChildren.push(
+      ui.frame(
+        {
+          key: `rail-hold-reason-${card.id}`,
+          direction: "row",
+          w: "full",
+          px: 10,
+          py: 7,
+          gap: 6,
+          align: "center",
+          radius: 7,
+          fill: "status-warning-bg",
+          border: "status-warning",
+          borderWidth: 1,
+        },
+        [
+          ui.icon("warning", { size: 12, color: "status-warning" }),
+          ui.text(
+            `Hold reason: ${formatHoldReason(card.holdReason)} · Read-only — ask Head Chef to inspect or recover.`,
+            { size: 11, color: "text-strong", grow: 1, wrap: true },
+          ),
+        ],
+      ),
+    )
+  }
+  for (const decision of orderDecisions) {
+    bodyChildren.push(renderOpenDecisionNotice(ui, decision, "rail-order-decision"))
+  }
   const anyClaimed = tasks.some((t) => Boolean(t.progress?.claimed))
   const allServed = tasks.every((t) => t.lane === "served")
 
@@ -2193,6 +2288,50 @@ function renderCapacityIndicator(ui: any, station: RailStation): any {
   )
 }
 
+function formatTokens(tokens: number): string {
+  if (tokens < 1000) return `${tokens} tok`
+  return `${(tokens / 1000).toFixed(tokens < 10_000 ? 1 : 0)}k tok`
+}
+
+function renderSupervisorLine(ui: any, stationId: string, supervisor: RailSupervisor, asOfMs: number): any {
+  const isStale = supervisor.lastSeenAt !== null && asOfMs - supervisor.lastSeenAt >= RAIL_QUIET_MS
+  const needsAttention = isSupervisorAttentionNeeded(supervisor) || isStale
+  const parts: string[] = [`Supervisor: ${supervisor.status}`]
+  if (isStale && supervisor.lastSeenAt !== null) {
+    parts.push(`last seen ${formatElapsed(supervisor.lastSeenAt, asOfMs)} ago`)
+  }
+  if (supervisor.knowledgePending > 0) {
+    parts.push(`${supervisor.knowledgePending} knowledge pending`)
+  }
+  if (supervisor.compactions > 0) {
+    parts.push(`${supervisor.compactions} compact`)
+  }
+  if (supervisor.estimatedTokens !== null && supervisor.estimatedTokens > 0 && (needsAttention || supervisor.knowledgePending > 0 || supervisor.compactions > 0)) {
+    parts.push(formatTokens(supervisor.estimatedTokens))
+  }
+
+  const children: any[] = [
+    ui.text(parts.join(" · "), {
+      size: 11,
+      color: needsAttention ? "status-warning" : supervisor.knowledgePending > 0 || supervisor.compactions > 0 ? "text-weak" : "text-weaker",
+      wrap: true,
+    }),
+  ]
+  if (supervisor.lastError) {
+    children.push(
+      ui.badge({
+        text: supervisor.lastError,
+        variant: "danger",
+        mono: true,
+      }),
+    )
+  }
+  if (needsAttention) {
+    children.push(ui.text("Check with Head Chef", { size: 11, color: "text-weaker" }))
+  }
+  return ui.row({ ...ROW_WRAP, key: `rail-station-supervisor-${stationId}`, w: "full", gap: 6 }, children)
+}
+
 function renderStationCard(
   input: PanelViewInput,
   station: RailStation,
@@ -2347,6 +2486,10 @@ function renderStationCard(
 
   if (metaChips.length > 0) {
     children.push(ui.row(ROW_WRAP, metaChips))
+  }
+
+  if (station.supervisor) {
+    children.push(renderSupervisorLine(ui, station.id, station.supervisor, input.state?.snapshot?.asOf ?? input.nowMs))
   }
 
   children.push(ui.divider({ my: 1 }))

@@ -11,6 +11,7 @@ import {
   formatElapsed,
   formatStationCount,
   isQuietAssignment,
+  isSupervisorAttentionNeeded,
   resolveRailTheme,
   scrollContainerToItem,
   summarizeStations,
@@ -317,6 +318,29 @@ export function StationsView(props: StationsViewProps) {
                           </text>
                         </Show>
                       </box>
+
+                      <Show when={station.supervisor}>
+                        {(() => {
+                          const sup = station.supervisor
+                          const needsAttention = isSupervisorAttentionNeeded(sup)
+                          const parts = [`Supervisor: ${sup.status}`]
+                          if (sup.knowledgePending > 0) parts.push(`${sup.knowledgePending} knowledge pending`)
+                          if (sup.compactions > 0) parts.push(`${sup.compactions} compact`)
+                          if (sup.estimatedTokens !== null && sup.estimatedTokens > 0) {
+                            parts.push(
+                              sup.estimatedTokens < 1000
+                                ? `${sup.estimatedTokens} tok`
+                                : `${(sup.estimatedTokens / 1000).toFixed(sup.estimatedTokens < 10_000 ? 1 : 0)}k tok`,
+                            )
+                          }
+                          if (sup.lastError) parts.push(sup.lastError)
+                          return (
+                            <text fg={needsAttention ? colors().warning : colors().textFaint}>
+                              {parts.join(" · ")}
+                            </text>
+                          )
+                        })()}
+                      </Show>
 
                       {/* Active Pass reservations */}
                       <Show
