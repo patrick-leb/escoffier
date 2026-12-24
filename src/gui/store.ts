@@ -39,6 +39,7 @@ export interface LocationState {
   compactColumn: CompactColumnFilter
   activeTab: RailPanelTab
   stationFilter: StationFilter
+  isolatedOrderId: string | null
   hasFetched: boolean
 }
 
@@ -86,6 +87,7 @@ function createLocationState(server: string | null, directory: string | null): L
     compactColumn: "all",
     activeTab: "board",
     stationFilter: "all",
+    isolatedOrderId: null,
     hasFetched: false,
   }
 }
@@ -319,6 +321,7 @@ export function createRailStore(deps: RailStoreDeps) {
     activeKey = nextKey
 
     if (changedLocation) {
+      state.isolatedOrderId = null
       cancelPoll()
       cancelDebounce()
       deps.onChanged()
@@ -449,6 +452,24 @@ export function createRailStore(deps: RailStoreDeps) {
     deps.onChanged()
   }
 
+  function setIsolatedOrder(orderId: string | null) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    const next = typeof orderId === "string" && orderId.length > 0 ? orderId : null
+    if (state.isolatedOrderId === next) return
+    state.isolatedOrderId = next
+    deps.onChanged()
+  }
+
+  function toggleIsolatedOrder(orderId: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    const next = state.isolatedOrderId === orderId ? null : orderId
+    setIsolatedOrder(next)
+  }
+
   function setFocused(isFocused: boolean) {
     if (disposed) return
     focused = isFocused
@@ -508,6 +529,8 @@ export function createRailStore(deps: RailStoreDeps) {
     setCompactColumn,
     setActiveTab,
     setStationFilter,
+    setIsolatedOrder,
+    toggleIsolatedOrder,
     setFocused,
     isStale,
     dispose,

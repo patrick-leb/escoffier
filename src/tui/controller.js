@@ -6,9 +6,12 @@ import {
   clampSelection,
   clampStationIndex,
   createInitialSelection,
+  flattenCardsToTaskItems,
   formatRpcError,
   getPaginationInfo,
-  groupCardsByColumn,
+  getQueryMode,
+  getSelectedCard,
+  groupItemsByLane,
   moveSelection,
   moveStationIndex,
   normalizeSnapshot,
@@ -43,11 +46,21 @@ export function createRailController({
     lastSuccessAt: null,
     query: "",
     offset: 0,
+    isolatedOrderId: null,
     view: "board",
     stationFilter: "all",
     stationIndex: 0,
     selection: createInitialSelection(),
     disposed: false,
+  }
+
+  function groupedForState(snapshot, query, isolatedOrderId) {
+    const flattened = flattenCardsToTaskItems(snapshot?.cards ?? [])
+    const visible = getQueryMode(query) !== "live" ? flattened.items : flattened.items.filter((item) => !item.dismissed)
+    const displayed = isolatedOrderId
+      ? visible.filter((item) => item.orderId === isolatedOrderId)
+      : visible
+    return groupItemsByLane(displayed)
   }
 
   function emit() {
@@ -146,7 +159,7 @@ export function createRailController({
       }
       activeAbort = null
       const snapshot = normalizeSnapshot(raw)
-      const grouped = groupCardsByColumn(snapshot.cards)
+      const grouped = groupedForState(snapshot, state.query, state.isolatedOrderId)
       const nextSelection = clampSelection(grouped, state.selection)
       const nextStationIndex = clampStationIndex(
         snapshot.stations ?? [],
@@ -211,10 +224,41 @@ export function createRailController({
     },
 
     clearQuery() {
+      if (state.isolatedOrderId) {
+        this.clearIsolatedOrder()
+        return Promise.resolve(state.snapshot)
+      }
       if (state.query === "" && state.offset === 0) {
         return this.refresh()
       }
       return this.setQuery("")
+    },
+
+    setIsolatedOrder(orderId) {
+      if (state.disposed) return state.isolatedOrderId
+      const next = typeof orderId === "string" && orderId.length > 0 ? orderId : null
+      if (next === state.isolatedOrderId) return state.isolatedOrderId
+      const grouped = groupedForState(state.snapshot, state.query, next)
+      const nextSelection = clampSelection(grouped, { ...state.selection, index: 0 })
+      updateState({ isolatedOrderId: next, selection: nextSelection })
+      return next
+    },
+
+    toggleIsolatedOrder(orderId) {
+      const next = state.isolatedOrderId === orderId ? null : orderId
+      return this.setIsolatedOrder(next)
+    },
+
+    toggleIsolateSelected() {
+      const grouped = groupedForState(state.snapshot, state.query, state.isolatedOrderId)
+      const selected = getSelectedCard(grouped, state.selection)
+      const targetId = selected?.orderId ?? state.isolatedOrderId
+      if (!targetId) return null
+      return this.toggleIsolatedOrder(targetId)
+    },
+
+    clearIsolatedOrder() {
+      return this.setIsolatedOrder(null)
     },
 
     setOffset(nextOffset) {
@@ -255,7 +299,7 @@ export function createRailController({
 
     navigate(action) {
       if (state.disposed) return state.selection
-      const grouped = groupCardsByColumn(state.snapshot?.cards ?? [])
+      const grouped = groupedForState(state.snapshot, state.query, state.isolatedOrderId)
       const nextSelection = moveSelection(grouped, state.selection, action)
       if (
         nextSelection.column !== state.selection.column ||
@@ -269,7 +313,7 @@ export function createRailController({
 
     selectCard(cardId, options = {}) {
       if (state.disposed) return state.selection
-      const grouped = groupCardsByColumn(state.snapshot?.cards ?? [])
+      const grouped = groupedForState(state.snapshot, state.query, state.isolatedOrderId)
       const nextSelection = selectCardById(grouped, state.selection, cardId, options)
       if (
         nextSelection.column !== state.selection.column ||

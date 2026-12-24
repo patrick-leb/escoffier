@@ -253,6 +253,12 @@ export function setupRailWindow(
           onToggleCard: (cardId) => {
             store.toggleCard(cardId)
           },
+          onToggleIsolateOrder: (orderId) => {
+            store.toggleIsolatedOrder(orderId)
+          },
+          onClearIsolatedOrder: () => {
+            store.setIsolatedOrder(null)
+          },
           onSelectCompactColumn: (col) => {
             store.setCompactColumn(col)
           },

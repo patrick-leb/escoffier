@@ -153,42 +153,32 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
   assert.ok(findByKey(panelTree, "rail-col-served"))
 
   const panelTexts = collectText(panelTree)
-  assert.ok(panelTexts.includes("ORD-1"))
-  assert.ok(panelTexts.includes("proposed"))
-  assert.ok(panelTexts.includes("Approval"))
-  assert.ok(panelTexts.includes("ORD-2"))
-  assert.ok(panelTexts.includes("implementing"))
-  assert.ok(panelTexts.includes("Blocked"))
-  assert.ok(panelTexts.includes("ORD-3"))
-  assert.ok(panelTexts.includes("merged"))
+  const hasText = (needle) => panelTexts.some((t) => t.includes(needle))
+  assert.ok(hasText("ORD-1"))
+  assert.ok(hasText("awaiting approval"))
+  assert.ok(hasText("Approval"))
+  assert.ok(hasText("ORD-2"))
+  assert.ok(hasText("blocked-ci"))
+  assert.ok(hasText("ORD-3"))
+  assert.ok(hasText("served"))
 
   // Approval card uses warning border highlight
-  const approvalCard = findByKey(panelTree, "rail-card-ORD-1")
+  const approvalCard = findByKey(panelTree, "rail-card-ORD-1::n1")
   assert.equal(approvalCard.props.border, "status-warning")
 
-  // Nodes are collapsed initially, then expand on header press
-  assert.equal(findByKey(panelTree, "rail-card-nodes-ORD-2"), null)
-  const ord2Header = findByKey(panelTree, "rail-card-header-ORD-2")
-  ord2Header.props.onPress({})
-
-  const expandedTree = panelSpec.render(view, {
-    sessionId: "s1",
-    directory: "/work/orchard",
-    active: true,
-    placement: "side",
-    width: 900,
-    height: 720,
-  })
-  const nodesBox = findByKey(expandedTree, "rail-card-nodes-ORD-2")
-  assert.ok(nodesBox)
-  const nodeTexts = collectText(nodesBox)
-  assert.ok(nodeTexts.includes("n1"))
-  assert.ok(nodeTexts.includes("done"))
-  assert.ok(nodeTexts.includes("n2"))
-  assert.ok(nodeTexts.includes("blocked-ci"))
+  // Each node renders independently in its own lane: ORD-2/n1 (done) in served, ORD-2/n2 (blocked-ci) in orders
+  assert.ok(findByKey(findByKey(panelTree, "rail-col-served"), "rail-card-ORD-2::n1"))
+  assert.ok(findByKey(findByKey(panelTree, "rail-col-orders"), "rail-card-ORD-2::n2"))
+  const ord2n1Texts = collectText(findByKey(panelTree, "rail-card-ORD-2::n1"))
+  const ord2n2Texts = collectText(findByKey(panelTree, "rail-card-ORD-2::n2"))
+  assert.ok(ord2n1Texts.some((t) => t.includes("n1")))
+  assert.ok(ord2n1Texts.includes("served"))
+  assert.ok(ord2n2Texts.some((t) => t.includes("n2")))
+  assert.ok(ord2n2Texts.includes("blocked-ci"))
+  assert.ok(ord2n2Texts.includes("1/2 done · 1 blocked"))
 
   // Read-only guarantee: no Approve / Dispatch / Cancel / Reject buttons exist
-  const buttons = findAll(expandedTree, (n) => n.type === "button")
+  const buttons = findAll(panelTree, (n) => n.type === "button")
   for (const btn of buttons) {
     assert.doesNotMatch(
       String(btn.props.text ?? ""),
@@ -422,7 +412,7 @@ test("supports searchable history, 60/page pagination, and empty/error/stale sta
   await flushMicrotasks()
   const staleTree = renderPanel()
   assert.ok(findByKey(staleTree, "rail-status-banner"))
-  assert.ok(collectText(staleTree).includes("ORD-1"))
+  assert.ok(collectText(staleTree).some((t) => t.includes("ORD-1")))
 
   host.dispose()
 })
@@ -544,7 +534,7 @@ test("respects display settings, disables polling at autoRefreshSeconds=0, handl
   const texts = collectText(readyTree)
   assert.equal(texts.includes("Approval"), false)
   assert.equal(texts.some((t) => t.includes("head-chef")), false)
-  assert.equal(findByKey(readyTree, "rail-card-ORD-1").props.border, "border-weak")
+  assert.equal(findByKey(readyTree, "rail-card-ORD-1::n1").props.border, "border-weak")
 
   host.dispose()
 })
@@ -1661,9 +1651,9 @@ test("regression: unwraps { output } RPC envelope for valid snapshots and surfac
   assert.equal(findByKey(validTree, "rail-error"), null)
   assert.ok(findByKey(validTree, "rail-kanban-board"))
   const validTexts = collectText(validTree)
-  assert.ok(validTexts.includes("ORD-1"))
-  assert.ok(validTexts.includes("ORD-2"))
-  assert.ok(validTexts.includes("ORD-3"))
+  assert.ok(validTexts.some((t) => t.includes("ORD-1")))
+  assert.ok(validTexts.some((t) => t.includes("ORD-2")))
+  assert.ok(validTexts.some((t) => t.includes("ORD-3")))
 
   // Invalid wrapped response fails cleanly with validation error
   host.setRoutedSession({ id: "s2", serverId: "local", directory: "/work/invalid" })
@@ -1720,9 +1710,9 @@ test("shows unpicked work as waiting for a cook and silent work as having no new
     sessionId: "s1", directory: "/home/kit", active: true, placement: "side", width: 900, height: 700,
   })
 
-  const badges = findAll(findByKey(render(), "rail-card-ORD-QUIET"), (n) => n.type === "badge").map((n) => n.props)
+  const badges = findAll(findByKey(render(), "rail-card-ORD-QUIET::n1"), (n) => n.type === "badge").map((n) => n.props)
   assert.ok(badges.some((b) => b.text === quiet && b.variant === "warning"))
-  assert.ok(collectText(findByKey(render(), "rail-card-ORD-WAIT")).includes("waiting for a cook"))
+  assert.ok(collectText(findByKey(render(), "rail-card-ORD-WAIT::n1")).includes("waiting for a cook"))
 
   store.setActiveTab("stations")
   const row = (id) => collectText(findByKey(render(), `rail-station-assignment-core-${id}-n1`))

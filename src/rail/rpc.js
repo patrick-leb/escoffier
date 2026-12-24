@@ -34,32 +34,45 @@ const closed = (properties) => ({
   additionalProperties: false,
 })
 
-// Optional on the wire: older servers do not send it, and older clients ignore it.
-const PROGRESS_SCHEMA = closed({
-  claimed: { type: "boolean" },
-  steps: {
-    type: "array",
-    items: closed({
-      text: { type: "string" },
-      status: { type: "string", enum: ["pending", "in_progress", "completed", "stopped"] },
-      note: NULLABLE_STRING,
-    }),
-  },
-  facts: { type: "array", items: { type: "string" } },
-  title: NULLABLE_STRING,
-  pr: { anyOf: [closed({ number: { type: "integer", minimum: 1 }, url: NULLABLE_STRING }), { type: "null" }] },
-  activity: {
-    anyOf: [
-      closed({
-        state: { type: "string", enum: ["active", "idle", "unknown"] },
-        count: { type: "integer", minimum: 0 },
-        lastAt: NULLABLE_NUMBER,
-        agents: { type: "array", items: closed({ role: { type: "string" }, title: { type: "string" } }) },
-      }),
-      { type: "null" },
-    ],
-  },
+const PR_STATE_SCHEMA = closed({
+  state: { type: "string", enum: ["open", "merged", "closed", "unknown"] },
+  checkedAt: NULLABLE_NUMBER,
+  source: { type: "string", enum: ["forge", "cache", "unavailable"] },
+  stale: { type: "boolean" },
 })
+
+// Optional on the wire: older servers do not send it, and older clients ignore it.
+const PROGRESS_SCHEMA = {
+  type: "object",
+  properties: {
+    claimed: { type: "boolean" },
+    steps: {
+      type: "array",
+      items: closed({
+        text: { type: "string" },
+        status: { type: "string", enum: ["pending", "in_progress", "completed", "stopped"] },
+        note: NULLABLE_STRING,
+      }),
+    },
+    facts: { type: "array", items: { type: "string" } },
+    title: NULLABLE_STRING,
+    pr: { anyOf: [closed({ number: { type: "integer", minimum: 1 }, url: NULLABLE_STRING }), { type: "null" }] },
+    prState: PR_STATE_SCHEMA,
+    activity: {
+      anyOf: [
+        closed({
+          state: { type: "string", enum: ["active", "idle", "unknown"] },
+          count: { type: "integer", minimum: 0 },
+          lastAt: NULLABLE_NUMBER,
+          agents: { type: "array", items: closed({ role: { type: "string" }, title: { type: "string" } }) },
+        }),
+        { type: "null" },
+      ],
+    },
+  },
+  required: ["claimed", "steps", "facts", "title", "pr", "activity"],
+  additionalProperties: false,
+}
 
 // Optional on the wire: older servers do not send it, and older clients ignore it.
 const AUTOMATION_SKIPS_SCHEMA = closed({
@@ -201,6 +214,12 @@ export const RailRpc = Rpc.define({
                       station: { type: "string" },
                       state: { type: "string" },
                       progress: PROGRESS_SCHEMA,
+                      lane: { type: "string", enum: ["orders", "cooking", "served"] },
+                      phase: { type: "string" },
+                      nodeStage: { type: "string" },
+                      dependsOn: { type: "array", items: { type: "string" } },
+                      waitingOn: { type: "array", items: { type: "string" } },
+                      dismissed: { type: "boolean" },
                     },
                     required: ["id", "station", "state"],
                     additionalProperties: false,

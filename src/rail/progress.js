@@ -106,10 +106,25 @@ function reached({ report, started, state, board, outcome, pr }) {
  * @param summary the cook's report, or the recorded reason why the work stopped
  * @param board the station board entry, `outcome` the last delivery report, `cook` the cook's own steps
  */
-export function projectProgress({ report, build, started, state, quiet, summary, board, outcome, pr, cook, activity }) {
+export function projectProgress({ report, build, started, state, quiet, summary, board, outcome, pr, cook, activity, prState, landing }) {
   const at = reached({ report, started, state, board, outcome, pr })
-  const labels = report ? REPORT_STEPS : [...BUILD_STEPS, build ? "Ready for you to merge" : "Delivered"]
-  const delivered = at.step >= labels.length
+  const delivered = at.step >= (report ? REPORT_STEPS.length : BUILD_STEPS.length + 1)
+  const finalLabel = report
+    ? REPORT_STEPS.at(-1)
+    : prState?.state === "merged"
+      ? "Merged"
+      : prState?.state === "closed"
+        ? "PR closed"
+        : delivered && build
+          ? "Delivered"
+          : state === "done" && build
+            ? "Delivered"
+            : landing === "merge"
+              ? "Ready to land"
+              : build
+                ? "Ready for you to merge"
+                : "Delivered"
+  const labels = report ? [...REPORT_STEPS.slice(0, -1), finalLabel] : [...BUILD_STEPS, finalLabel]
   const running = state === "sent" || state === "leased"
   const stopped = state === "failed" || state === "cancelled" || state === "uncertain" || (running && at.stopped === true)
 
@@ -155,6 +170,7 @@ export function projectProgress({ report, build, started, state, quiet, summary,
     ].filter(Boolean),
     title: plainText(board?.title, 120) || null,
     pr,
+    ...(prState !== undefined ? { prState } : {}),
     activity: state === "sent" ? activity ?? { state: "unknown", count: 0, lastAt: null, agents: [] } : null,
   }
 }

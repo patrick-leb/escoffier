@@ -49,18 +49,20 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 Selecting a card opens a read-only detail view limited strictly to the Rail privacy contract:
 
 - **Card fields:** `id`, `column`, `stage`, `stations`, `agent` (nullable), `createdAt`, `startedAt` (when a cook started, optional), `updatedAt`, `needsApproval`, `blocked` and `nodes`.
-- **Node fields:** `{id, station, state}`, plus an optional `progress` checklist, described below.
-- **Omitted by privacy contract:** The Rail exposes **no sources, no task records, no dependency links, no slot holds and no agent or session bindings** (and no raw briefs, full reports or local paths of its own). Text written by agents is shown as they wrote it, so do not let cooks put secrets in it.
+- **Node fields:** `{id, station, state}`, plus an optional `progress` checklist and optional per-node task-lane fields (`lane`, `phase`, `nodeStage`, `dependsOn`, `waitingOn`, `dismissed`), described below.
+- **Omitted by privacy contract:** The Rail exposes **no sources, no task records, no slot holds and no agent or session bindings** (and no raw briefs, full reports or local paths of its own). Order node IDs listed in `dependsOn` / `waitingOn` describe task ordering within the same order without exposing raw internal ledger fields. Text written by agents is shown as they wrote it, so do not let cooks put secrets in it.
 
 Display options only control presentation of those fields: `showAgent` toggles the card's nullable `agent` value, `showElapsedTime` toggles elapsed duration from card timestamps, and `highlightApprovals` highlights cards with `needsApproval`. Detail views provide no mutation controls.
 
+**Per-node task lanes and order grouping.** Each order node renders once in its own lane (`orders`, `cooking` or `served`) based strictly on its own state and evidence—never a sibling's state. A `sent` node without verified active session activity or CI/review/merge evidence stays in `orders` as `awaiting pickup` rather than claiming to cook. Each task card carries a deterministic, collision-free order badge (non-color symbol + label) and shared order progress (`done/total done`, adding `· N blocked` when blocked). Click an order badge (Desktop) or press `o` (Terminal) to isolate that order across lanes; clear the filter with **Clear filter** (Desktop) or `c` / `Esc` (Terminal).
+
 ## Progress checklist
 
-Each started or stopped node shows its steps. Done steps are ticked, the current step stands out, and later steps are dimmed. Live and failed cards show the list at once; other cards show it when opened. In the Terminal, the card shows the current step and the detail view shows the list.
+Each started or stopped node shows its steps. Done steps are ticked, the current step stands out, and later steps are dimmed. Live active, blocked, and awaiting-pickup cards show the list at once; completed (`served`) nodes collapse recorded cook checklists by default and label them **Recorded cook checklist (not updated after completion)**. In the Terminal, active cards show the current step and the detail view shows the list.
 
-**Where the steps come from.** The cook posts its own plan with [`pass_progress`](tools.md#report-to-the-station-or-head) and updates it as it works. Its ticks are claims, so The Rail always adds a last step of its own (**Ready for you to merge**, **Delivered** or **Report delivered**) and ticks it only when The Pass has the evidence. Without a plan, The Rail shows fixed steps, based on The Pass and the station board: workspace, code, pull request, checks and review. The pull request number, the board's review verdict and check status are shown apart from the cook's steps.
+**Where the steps come from.** The cook posts its own plan with [`pass_progress`](tools.md#report-to-the-station-or-head) and updates it as it works. Its ticks are claims, so The Rail always adds a last step of its own (**Ready for you to merge**, **Ready to land**, **Merged**, **PR closed**, **Delivered** or **Report delivered**) and ticks it only when The Pass or read-only PR status reconciliation has the evidence. Without a plan, The Rail shows fixed steps, based on The Pass and the station board: workspace, code, pull request, checks and review. The pull request number, reconciled PR state (`prState`: `open`, `merged`, `closed`, or `unknown` with stale cache fallback via bounded read-only `gh api repos/<owner>/<repo>/pulls/<number>`), review verdict and check status are shown apart from the cook's steps.
 
-**Who is working.** While an agent really works on the order, the icon of the current step spins, with the number of agents and each agent's role and session title. This is read from OpenCode's session activity at each refresh, not from the stored state. Otherwise the icon is still, with **No agent working right now** or **Activity unknown**. It is unknown when the snapshot is stale, when OpenCode does not answer in time, or when several running orders share the station's session. Only the station's session and its direct helpers are counted. The Cooking header adds up the agents on the page. With reduced motion, the icon stays still and the step says “working”.
+**Who is working.** While an agent really works on the order, the icon of the current step spins, with the number of agents and each agent's role and session title. This is read from OpenCode's session activity at each refresh, not from the stored state. Otherwise the icon is still, with **No agent working right now** or **Activity unknown**. It is unknown when the snapshot is stale, when OpenCode does not answer in time, or when several running orders share the station's session. Only the station's session and its direct helpers are counted. The Cooking header counts only **verified active** agents (`N working`) and never counts `sent` tasks without verified active activity. With reduced motion, the icon stays still and the step says “working”.
 
 **Why it stopped.** A failed, cancelled or uncertain node shows the reason at the step where it stopped: the start of the cook's report, or the recorded reason. A delivered report-only order shows the start of its report.
 
@@ -79,11 +81,11 @@ The `escoffier.rail` snapshot also projects a read-only `stations` inventory see
 
 ## Live board, searchable history and pagination
 
-- **Live board (empty query):** Displays active cards, **failures** (which stay visible in `cooking`), and recently **served** (successfully completed) cards within `servedRetentionHours`, using balanced column ordering across `orders`, `cooking` and `served`.
+- **Live board (empty query):** Displays active tasks, **failures** (which stay visible in `orders` once unheld and no sibling nodes remain active; otherwise `cooking`), and recently **served** (successfully completed) cards within `servedRetentionHours`, using balanced column ordering across `orders`, `cooking` and `served`.
 - **Only successful completions are served; failures stay visible.** Failed orders are never placed in `served` and are never hidden by `servedRetentionHours`.
 - **Legacy retention (`updatedAt: null`):** Legacy served cards without a reliable `updatedAt` timestamp stay visible on the live board rather than being hidden by `servedRetentionHours`.
 - **Served retention only hides—it never purges.** `servedRetentionHours` is a display filter on the live board only. When a served card ages past the retention window, The Rail hides it from the live view; **no records are deleted, purged or compacted from `pass.sqlite`**. Older served cards remain durable in The Pass and accessible through history.
-- **Searchable history:** Enter `*` for full history across all columns regardless of `servedRetentionHours`, or enter a query (up to 256 characters) for case-insensitive substring matching on card `id`, `column`, `stage`, `agent`, `stations` and node `id`, `station` or `state`. **There is no source search**, because sources are not exposed by The Rail.
+- **Searchable history:** Enter `*` for full history across all columns regardless of `servedRetentionHours`, or enter a query (up to 256 characters) for case-insensitive substring matching on card `id`, `column`, `stage`, `agent`, `stations` and node `id`, `station`, `state`, `phase`, `nodeStage`, `progress.title` or PR number (`#6` / `pr #6`). **There is no source search**, because sources are not exposed by The Rail.
 - **Page size and page-local indicators:** Both live and history snapshots return at most **60 cards per page** (`offset` pagination). When results span multiple pages, approval and blocked indicator badges in both Desktop GUI and Terminal TUI reflect **page-local** counts for the currently loaded page.
 
 ## Terminal keyboard shortcuts (`/rail`)
@@ -96,13 +98,14 @@ The `escoffier.rail` snapshot also projects a read-only `stations` inventory see
 | `1`, `2`, `3` | Jump to `Orders`, `Cooking` or `Served` column (board view), or filter `All`, `In Pass` or `Pass idle` (`Stations` view) |
 | `down` / `j`, `up` / `k` | Next / previous card or station (scrolls viewport to keep the selected item visible) |
 | `g` / `Home`, `Shift+G` / `End` | First / last card in the current column, or first / last station in `Stations` view |
-| `Enter` / `Space` | Open or close the selected card detail view (board view) |
+| `Enter` / `Space` | Open or close the selected task detail view (board view) |
+| `o` | Toggle order isolation filter for the selected task's order across all lanes |
 | `/` | Open search prompt (switches to board view if in `Stations`) |
 | `Shift+H` | Toggle full history (`*`) vs live board (switches to board view if in `Stations`) |
-| `c` | Clear search and return to the live board, or reset the `Stations` filter to `All` |
+| `c` | Clear order isolation filter or search and return to the live board, or reset the `Stations` filter to `All` |
 | `[` / `PageUp`, `]` / `PageDown` | Previous / next page (60 cards per page, board view) |
 | `r` | Manual refresh |
-| `Esc` / `q` | Close detail view, or exit the Rail board |
+| `Esc` / `q` | Close detail view, clear order isolation filter, or exit the Rail board |
 
 ## Refresh, stale indicator and errors
 

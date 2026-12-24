@@ -529,3 +529,57 @@ test("controller: manages Stations view/filter/navigation, preserves board searc
     workCtrl.dispose()
   }
 })
+
+test("controller: isolates selected order across lanes and clears isolation before query", async () => {
+  const timers = createFakeTimers()
+  const ctrl = createRailController({
+    rpcClient: {
+      snapshot: async () =>
+        makeSnapshot({
+          cards: [
+            {
+              id: "ORD-A",
+              column: "orders",
+              stage: "queued",
+              stations: ["core"],
+              nodes: [
+                { id: "n1", station: "core", state: "waiting", lane: "orders", phase: "waiting", nodeStage: "waiting" },
+                { id: "n2", station: "core", state: "done", lane: "served", phase: "served", nodeStage: "merged" },
+              ],
+            },
+            {
+              id: "ORD-B",
+              column: "orders",
+              stage: "queued",
+              stations: ["web"],
+              nodes: [{ id: "n1", station: "web", state: "waiting", lane: "orders", phase: "waiting", nodeStage: "waiting" }],
+            },
+          ],
+        }),
+    },
+    location: { directory: "/repo/home" },
+    setTimeoutFn: timers.setTimeoutFn,
+    clearTimeoutFn: timers.clearTimeoutFn,
+  })
+
+  try {
+    await ctrl.refresh()
+    assert.equal(ctrl.getState().isolatedOrderId, null)
+
+    // Toggle isolates the selected order (ORD-A)
+    assert.equal(ctrl.toggleIsolateSelected(), "ORD-A")
+    assert.equal(ctrl.getState().isolatedOrderId, "ORD-A")
+
+    // Toggling same order clears it
+    assert.equal(ctrl.toggleIsolatedOrder("ORD-A"), null)
+    assert.equal(ctrl.getState().isolatedOrderId, null)
+
+    // clearQuery clears active isolation before clearing search query
+    ctrl.setIsolatedOrder("ORD-B")
+    assert.equal(ctrl.getState().isolatedOrderId, "ORD-B")
+    await ctrl.clearQuery()
+    assert.equal(ctrl.getState().isolatedOrderId, null)
+  } finally {
+    ctrl.dispose()
+  }
+})

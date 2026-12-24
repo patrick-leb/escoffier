@@ -51,6 +51,13 @@ export interface RailActivity {
   agents: { role: string; title: string }[]
 }
 
+export interface RailPrState {
+  state: "open" | "merged" | "closed" | "unknown"
+  checkedAt: number | null
+  source: "forge" | "cache" | "unavailable"
+  stale: boolean
+}
+
 export interface RailProgress {
   /** The cook wrote the steps, so their ticks are its word. */
   claimed: boolean
@@ -58,6 +65,7 @@ export interface RailProgress {
   facts: string[]
   title: string | null
   pr: { number: number; url: string | null } | null
+  prState?: RailPrState | null
   activity: RailActivity | null
 }
 
@@ -66,6 +74,12 @@ export interface RailNode {
   station: string
   state: string
   progress: RailProgress | null
+  lane?: RailColumn
+  phase?: string
+  nodeStage?: string
+  dependsOn?: string[]
+  waitingOn?: string[]
+  dismissed?: boolean
 }
 
 export interface RailCard {
@@ -172,6 +186,21 @@ function asString(value: unknown, fallback = ""): string {
 }
 
 const PR_URL_RE = /^https:\/\/(github|gitlab)\.com\/[\w./-]+\/\d+$/
+const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
+const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
+
+function normalizePrState(raw: unknown): RailPrState | undefined {
+  if (!isRecord(raw)) return undefined
+  const state = asString(raw.state)
+  const source = asString(raw.source)
+  if (!VALID_PR_STATES.has(state) || !VALID_PR_SOURCES.has(source)) return undefined
+  return {
+    state: state as RailPrState["state"],
+    checkedAt: asNullableNumber(raw.checkedAt),
+    source: source as RailPrState["source"],
+    stale: asBoolean(raw.stale, false),
+  }
+}
 
 /** Null when the server sent none (an older one) or sent something else than a checklist. */
 function normalizeProgress(raw: unknown): RailProgress | null {
@@ -183,6 +212,7 @@ function normalizeProgress(raw: unknown): RailProgress | null {
   }))
   if (steps.length === 0) return null
   const pr = isRecord(raw.pr) ? raw.pr : null
+  const prState = normalizePrState(raw.prState)
   const url = asString(pr?.url)
   const activity = isRecord(raw.activity) ? raw.activity : null
   const count = asNonNegativeInt(activity?.count, 0)
@@ -192,6 +222,7 @@ function normalizeProgress(raw: unknown): RailProgress | null {
     facts: Array.isArray(raw.facts) ? raw.facts.filter((f): f is string => typeof f === "string") : [],
     title: asString(raw.title) || null,
     pr: pr && typeof pr.number === "number" ? { number: pr.number, url: PR_URL_RE.test(url) ? url : null } : null,
+    ...(prState ? { prState } : {}),
     activity: activity && {
       state: activity.state === "active" && count > 0 ? "active" : activity.state === "idle" ? "idle" : "unknown",
       count,
@@ -207,11 +238,23 @@ function normalizeNode(raw: unknown): RailNode | null {
   if (!isRecord(raw)) return null
   const id = asString(raw.id).trim()
   if (!id) return null
+  const lane = asString(raw.lane)
+  const phase = typeof raw.phase === "string" && raw.phase.length > 0 ? raw.phase : undefined
+  const nodeStage = typeof raw.nodeStage === "string" && raw.nodeStage.length > 0 ? raw.nodeStage : undefined
+  const dependsOn = Array.isArray(raw.dependsOn) ? raw.dependsOn.filter((d): d is string => typeof d === "string") : undefined
+  const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d): d is string => typeof d === "string") : undefined
+  const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
   return {
     id,
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
     progress: normalizeProgress(raw.progress),
+    ...(VALID_COLUMNS.has(lane) ? { lane: lane as RailColumn } : {}),
+    ...(phase !== undefined ? { phase } : {}),
+    ...(nodeStage !== undefined ? { nodeStage } : {}),
+    ...(dependsOn !== undefined ? { dependsOn } : {}),
+    ...(waitingOn !== undefined ? { waitingOn } : {}),
+    ...(dismissed !== undefined ? { dismissed } : {}),
   }
 }
 
@@ -485,4 +528,529 @@ export function isSnapshotStale(
 export function clampPollIntervalSeconds(autoRefreshSeconds: number): number | null {
   if (!Number.isFinite(autoRefreshSeconds) || autoRefreshSeconds <= 0) return null
   return Math.max(5, Math.min(3600, Math.floor(autoRefreshSeconds)))
+}
+
+// Self-contained mirror of src/rail/grouping.js so OpenCode Desktop's /api/plugin/gui bundle stays standalone.
+// Parity is verified by test/pass/rail-grouping.test.mjs.
+export type RailOrderTone = "accent" | "neutral" | "warning" | "success" | "subtle"
+
+export interface RailOrderBadge {
+  label: string
+  symbol: string
+  tone: RailOrderTone
+}
+
+export interface RailNodeClassification {
+  lane: RailColumn
+  phase: string
+  stage: string
+  blocked: boolean
+  activeVerified: boolean
+  dismissed: boolean
+}
+
+export interface RailTaskItem {
+  key: string
+  orderId: string
+  nodeId: string
+  station: string
+  state: string
+  taskName: string
+  badge: RailOrderBadge
+  lane: RailColumn
+  phase: string
+  stage: string
+  blocked: boolean
+  activeVerified: boolean
+  activeCount: number
+  dismissed: boolean
+  needsApproval: boolean
+  dependsOn: string[]
+  waitingOn: string[]
+  agent: string | null
+  createdAt: number | null
+  updatedAt: number | null
+  startedAt: number | null
+  progress: RailProgress | null
+  card: RailCard
+  node: RailNode
+  synthetic: boolean
+}
+
+export interface RailOrderSummary {
+  orderId: string
+  badge: RailOrderBadge
+  total: number
+  done: number
+  cooking: number
+  orders: number
+  blocked: number
+  dismissed: number
+  activeAgents: number
+  progressLabel: string
+}
+
+export interface RailTaskCounts {
+  orders: number
+  cooking: number
+  served: number
+  verifiedActiveAgents: number
+  coding: number
+  waitingChecks: number
+  blocked: number
+}
+
+export interface RailFlattenedBoard {
+  items: RailTaskItem[]
+  counts: RailTaskCounts
+  orderSummaries: Map<string, RailOrderSummary>
+  badges: Map<string, RailOrderBadge>
+}
+
+export function formatPrStatusLabel(
+  pr: { number: number; url: string | null },
+  prState?: RailPrState | null,
+): string {
+  const prefix = `PR #${pr.number}`
+  if (!prState) return prefix
+  if (prState.stale && prState.state !== "unknown") {
+    return `${prefix} · Last known: ${prState.state} (stale)`
+  }
+  if (prState.state === "merged") return `${prefix} · Merged`
+  if (prState.state === "closed") return `${prefix} · Closed`
+  if (prState.state === "open") return `${prefix} · Open`
+  return `${prefix} · Status unavailable`
+}
+
+const ORDER_SYMBOLS = ["◆", "●", "▲", "■", "◇", "○", "★", "✚"] as const
+const ORDER_TONES: readonly RailOrderTone[] = ["accent", "neutral", "warning", "success", "subtle"]
+const MAX_BADGE_LABEL = 16
+const FNV_OFFSET = 2166136261
+const FNV_PRIME = 16777619
+const MOD_36_4 = 36 ** 4
+const WAIT_PHASES = new Set(["ci-wait", "review-wait", "merge-wait"])
+
+function fnv1a32(str: string): number {
+  let hash = FNV_OFFSET
+  for (let i = 0; i < str.length; i += 1) {
+    hash ^= str.charCodeAt(i)
+    hash = Math.imul(hash, FNV_PRIME)
+  }
+  return hash >>> 0
+}
+
+function hashSuffix(str: string): string {
+  return (fnv1a32(str) % MOD_36_4).toString(36).padStart(4, "0")
+}
+
+function tokenizeId(id: string): string[] {
+  return String(id).split(/[-_]+/).filter(Boolean)
+}
+
+function clampLabel(text: string, maxLen = MAX_BADGE_LABEL): string {
+  if (text.length <= maxLen) return text
+  return text.slice(0, maxLen).replace(/[-_]+$/, "")
+}
+
+function pickInitialLabel(tokens: string[], fullId: string): string {
+  if (tokens.length === 0) return hashSuffix(fullId)
+  if (tokens.length === 1) {
+    return tokens[0].length <= MAX_BADGE_LABEL
+      ? tokens[0]
+      : `${tokens[0].slice(0, MAX_BADGE_LABEL - 5)}-${hashSuffix(fullId)}`
+  }
+  const last = tokens[tokens.length - 1]
+  if (last.length <= 2) {
+    const joined = `${tokens[tokens.length - 2]}-${last}`
+    if (joined.length <= MAX_BADGE_LABEL) return joined
+  }
+  if (last.length <= MAX_BADGE_LABEL) return last
+  return `${last.slice(0, MAX_BADGE_LABEL - 5)}-${hashSuffix(fullId)}`
+}
+
+function findDifferingLabel(tokens: string[], allTokenLists: string[][], fullId: string): string {
+  const diffIndices: number[] = []
+  for (let i = 0; i < tokens.length; i += 1) {
+    const val = tokens[i]
+    if (allTokenLists.some((other) => other !== tokens && other[i] !== val)) {
+      diffIndices.push(i)
+    }
+  }
+  if (diffIndices.length > 0) {
+    const joined = diffIndices.map((i) => tokens[i]).join("-")
+    if (joined.length <= MAX_BADGE_LABEL) return joined
+    const tail = joined.slice(joined.length - MAX_BADGE_LABEL).replace(/^[-_]+/, "")
+    if (tail.length > 0) return tail
+  }
+  const suf = hashSuffix(fullId)
+  const stem = clampLabel(tokens[tokens.length - 1] ?? fullId, MAX_BADGE_LABEL - 5)
+  return stem ? `${stem}-${suf}` : suf
+}
+
+export function assignOrderBadges(orderIds: Iterable<string>): Map<string, RailOrderBadge> {
+  const unique = [...new Set([...orderIds].map(String))].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+  const tokenMap = new Map(unique.map((id) => [id, tokenizeId(id)]))
+  const labels = new Map<string, string>()
+
+  for (const id of unique) {
+    labels.set(id, pickInitialLabel(tokenMap.get(id) ?? [], id))
+  }
+
+  const findCollisions = () => {
+    const groups = new Map<string, string[]>()
+    for (const id of unique) {
+      const lbl = labels.get(id) ?? ""
+      const list = groups.get(lbl)
+      if (list) list.push(id)
+      else groups.set(lbl, [id])
+    }
+    return [...groups.values()].filter((g) => g.length > 1)
+  }
+
+  for (const group of findCollisions()) {
+    const groupTokens = group.map((id) => tokenMap.get(id) ?? [])
+    for (const id of group) {
+      labels.set(id, findDifferingLabel(tokenMap.get(id) ?? [], groupTokens, id))
+    }
+  }
+
+  for (const group of findCollisions()) {
+    for (const id of group) {
+      const current = labels.get(id) ?? ""
+      const suf = hashSuffix(id)
+      const stem = clampLabel(current, MAX_BADGE_LABEL - 5)
+      labels.set(id, stem ? `${stem}-${suf}` : suf)
+    }
+  }
+
+  const used = new Set<string>()
+  const result = new Map<string, RailOrderBadge>()
+  for (const id of unique) {
+    let label = labels.get(id) || hashSuffix(id)
+    if (used.has(label)) {
+      let n = 2
+      while (used.has(`${clampLabel(label, MAX_BADGE_LABEL - 3)}-${n}`)) n += 1
+      label = `${clampLabel(label, MAX_BADGE_LABEL - 3)}-${n}`
+    }
+    used.add(label)
+    const h = fnv1a32(id)
+    result.set(id, {
+      label,
+      symbol: ORDER_SYMBOLS[h % ORDER_SYMBOLS.length],
+      tone: ORDER_TONES[Math.floor(h / ORDER_SYMBOLS.length) % ORDER_TONES.length],
+    })
+  }
+  return result
+}
+
+function isActiveVerified(activity: RailActivity | null | undefined): boolean {
+  return Boolean(activity?.state === "active" && activity.count > 0)
+}
+
+function normalizeNodeState(nodeState: string | undefined): string {
+  const s = String(nodeState ?? "").toLowerCase().trim()
+  if (s === "waiting for a cook") return "reserved"
+  if (s.startsWith("running, no news") || s === "running") return "sent"
+  return s
+}
+
+export function classifyNodeLane(input: {
+  nodeState?: string
+  held?: boolean
+  needsApproval?: boolean
+  dismissed?: boolean
+  boardState?: string | null
+  outcome?: string | null
+  activity?: RailActivity | null
+  prState?: RailPrState | null
+  report?: boolean
+  waitingOn?: string[] | null
+} = {}): RailNodeClassification {
+  const {
+    nodeState,
+    held = false,
+    needsApproval = false,
+    dismissed = false,
+    boardState = null,
+    outcome = null,
+    activity = null,
+    prState = null,
+    report = false,
+    waitingOn = null,
+  } = input
+  const activeVerified = isActiveVerified(activity)
+  const state = normalizeNodeState(nodeState)
+  const board = typeof boardState === "string" ? boardState.toUpperCase() : null
+  const pr = prState?.state ?? null
+
+  if (dismissed) {
+    return { lane: "served", phase: "dismissed", stage: "dismissed", blocked: false, activeVerified: false, dismissed: true }
+  }
+  if (state === "done" && !held && !needsApproval) {
+    if (report) return { lane: "served", phase: "report-delivered", stage: "report delivered", blocked: false, activeVerified: false, dismissed: false }
+    if (pr === "merged") return { lane: "served", phase: "served", stage: "merged", blocked: false, activeVerified: false, dismissed: false }
+    if (pr === "closed") return { lane: "served", phase: "served", stage: "PR closed", blocked: false, activeVerified: false, dismissed: false }
+    return { lane: "served", phase: "served", stage: "served", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (state === "cancelled" && !held) {
+    return { lane: "served", phase: "cancelled", stage: "cancelled", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (state === "failed" || state === "uncertain" || board === "ESCALATED") {
+    const stage = board === "ESCALATED" ? "escalated, needs you" : state === "uncertain" ? "uncertain" : "failed, needs you"
+    return { lane: "orders", phase: "blocked", stage, blocked: true, activeVerified: false, dismissed: false }
+  }
+  if (needsApproval) {
+    return { lane: "orders", phase: "awaiting-approval", stage: "awaiting approval", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (state === "reserved") {
+    return { lane: "orders", phase: "reserved", stage: "waiting for a cook", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (state === "leased") {
+    return { lane: "orders", phase: "awaiting-pickup", stage: "leased", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (state === "waiting" || state === "queued") {
+    const hasPendingDeps = Array.isArray(waitingOn) && waitingOn.length > 0
+    const isWaiting = state === "waiting" && (waitingOn === null || hasPendingDeps)
+    return { lane: "orders", phase: isWaiting ? "waiting" : "queued", stage: isWaiting ? "waiting" : "queued", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (held) {
+    return {
+      lane: "cooking",
+      phase: "merge-wait",
+      stage: state === "cancelled" ? "cancelled · slot held" : "finishing · slot held",
+      blocked: false,
+      activeVerified,
+      dismissed: false,
+    }
+  }
+  if (state === "sent") {
+    if (board === "CANCELLED") {
+      return { lane: held ? "cooking" : "served", phase: "cancelled", stage: held ? "cancelled · slot held" : "cancelled", blocked: false, activeVerified, dismissed: false }
+    }
+    if (pr === "closed") {
+      return { lane: "orders", phase: "blocked", stage: "PR closed", blocked: true, activeVerified, dismissed: false }
+    }
+    if (pr === "merged") {
+      return { lane: "cooking", phase: "merge-wait", stage: "PR merged · awaiting Pass", blocked: false, activeVerified, dismissed: false }
+    }
+    if (board === "CI_RUNNING") return { lane: "cooking", phase: "ci-wait", stage: "CI wait", blocked: false, activeVerified, dismissed: false }
+    if (board === "WAITING_REVIEW") return { lane: "cooking", phase: "review-wait", stage: "review wait", blocked: false, activeVerified, dismissed: false }
+    if (board === "MERGE_CHECK" || board === "MERGED") return { lane: "cooking", phase: "merge-wait", stage: "merge wait", blocked: false, activeVerified, dismissed: false }
+    if (board === "PR_OPEN" || outcome === "pr-open") return { lane: "cooking", phase: "ci-wait", stage: "PR open · CI wait", blocked: false, activeVerified, dismissed: false }
+    if (activeVerified) {
+      const stage =
+        board === "ADDRESSING_CI"
+          ? "fixing checks"
+          : board === "ADDRESSING_REVIEW"
+            ? "addressing review"
+            : board === "INTERNAL_REVIEW"
+              ? "internal review"
+              : "coding"
+      return { lane: "cooking", phase: "coding", stage, blocked: false, activeVerified: true, dismissed: false }
+    }
+    return { lane: "orders", phase: "awaiting-pickup", stage: "awaiting pickup", blocked: false, activeVerified: false, dismissed: false }
+  }
+  return { lane: "orders", phase: "queued", stage: state || "queued", blocked: false, activeVerified: false, dismissed: false }
+}
+
+function inferBoardStateFromProgress(progress: RailProgress | null): string | null {
+  const facts = Array.isArray(progress?.facts) ? progress.facts : []
+  const notes = Array.isArray(progress?.steps) ? progress.steps.map((s) => s?.note).filter(Boolean) : []
+  const all = [...facts, ...notes].join(" ")
+  if (/Escalated/i.test(all)) return "ESCALATED"
+  if (/Cancelled/i.test(all)) return "CANCELLED"
+  if (/Checks running/i.test(all)) return "CI_RUNNING"
+  if (/Waiting for review/i.test(all)) return "WAITING_REVIEW"
+  if (/Final merge check|station says it is merged/i.test(all)) return "MERGE_CHECK"
+  if (/Fixing failed checks/i.test(all)) return "ADDRESSING_CI"
+  if (/Addressing review comments/i.test(all)) return "ADDRESSING_REVIEW"
+  if (/Internal review/i.test(all)) return "INTERNAL_REVIEW"
+  return null
+}
+
+function classifyFallbackNode(card: RailCard, node: RailNode): RailNodeClassification {
+  const state = String(node.state ?? "").toLowerCase().trim()
+  const dismissed = node.dismissed === true || card.stage === "dismissed"
+  const progress = node.progress ?? null
+  const prState = progress?.prState ?? null
+  const activity = progress?.activity ?? null
+
+  if (dismissed) return classifyNodeLane({ nodeState: state, dismissed: true })
+  if (state === "blocked-ci" || (state.includes("block") && !state.includes("unblock"))) {
+    return { lane: "orders", phase: "blocked", stage: node.state, blocked: true, activeVerified: false, dismissed: false }
+  }
+  if (state === "pending-approval" || state === "waiting_approval" || state === "awaiting-approval") {
+    return classifyNodeLane({ nodeState: "waiting", needsApproval: true })
+  }
+  if (
+    state === "done" || state === "held" || state === "failed" || state === "cancelled" ||
+    state === "uncertain" || state === "reserved" || state === "leased" || state === "waiting" ||
+    state === "queued" || state === "sent" || state === "waiting for a cook" || state.startsWith("running, no news")
+  ) {
+    const isHeld = state === "held"
+    const normalized = isHeld ? "done" : state
+    const boardState = inferBoardStateFromProgress(progress)
+    const report =
+      card.stage === "report delivered" ||
+      progress?.steps?.[progress.steps.length - 1]?.text === "Report delivered"
+    return classifyNodeLane({
+      nodeState: normalized,
+      held: isHeld,
+      needsApproval: Boolean(card.needsApproval && normalized !== "done" && normalized !== "cancelled"),
+      boardState,
+      activity,
+      prState,
+      report,
+      waitingOn: Array.isArray(node.waitingOn) ? node.waitingOn : null,
+    })
+  }
+  const col: RailColumn = VALID_COLUMNS.has(card.column) ? card.column : "orders"
+  const activeVerified = isActiveVerified(activity)
+  const blocked = Boolean(card.blocked && col !== "served")
+  if (col === "served") {
+    return { lane: "served", phase: "served", stage: card.stage || state || "served", blocked: false, activeVerified: false, dismissed: false }
+  }
+  if (col === "cooking") {
+    return { lane: "cooking", phase: blocked ? "blocked" : "coding", stage: card.stage || state || "coding", blocked, activeVerified, dismissed: false }
+  }
+  return {
+    lane: "orders",
+    phase: card.needsApproval ? "awaiting-approval" : blocked ? "blocked" : "queued",
+    stage: card.stage || state || "queued",
+    blocked,
+    activeVerified: false,
+    dismissed: false,
+  }
+}
+
+export function flattenCardsToTaskItems(cards: RailCard[]): RailFlattenedBoard {
+  const safeCards = Array.isArray(cards) ? cards : []
+  const badges = assignOrderBadges(safeCards.map((c) => c.id))
+  const items: RailTaskItem[] = []
+
+  for (const card of safeCards) {
+    const badge = badges.get(card.id)!
+    const rawNodes = Array.isArray(card.nodes) ? card.nodes : []
+    const nodeList = rawNodes.length > 0
+      ? rawNodes.map((n) => ({ node: n, synthetic: false }))
+      : [{ node: { id: "order", station: card.stations[0] ?? "unknown", state: card.stage, progress: null }, synthetic: true }]
+
+    for (const { node, synthetic } of nodeList) {
+      const hasServerLane =
+        Boolean(node.lane && VALID_COLUMNS.has(node.lane)) &&
+        typeof node.phase === "string" &&
+        typeof node.nodeStage === "string"
+
+      const progress = node.progress ?? null
+      const activity = progress?.activity ?? null
+      const activeVerified = isActiveVerified(activity)
+
+      const classified: RailNodeClassification = hasServerLane
+        ? {
+            lane: node.lane!,
+            phase: node.phase!,
+            stage: node.nodeStage!,
+            blocked: node.phase === "blocked",
+            activeVerified,
+            dismissed: node.dismissed === true || node.phase === "dismissed" || card.stage === "dismissed",
+          }
+        : classifyFallbackNode(card, node)
+
+      const dismissed = Boolean(classified.dismissed || node.dismissed === true || card.stage === "dismissed")
+      const lane: RailColumn = dismissed ? "served" : classified.lane
+      const dependsOn = Array.isArray(node.dependsOn) ? node.dependsOn : []
+      const waitingOn = Array.isArray(node.waitingOn) ? node.waitingOn : []
+      const taskName = progress?.title || (synthetic ? card.id : node.id)
+
+      items.push({
+        key: `${card.id}::${node.id}`,
+        orderId: card.id,
+        nodeId: node.id,
+        station: node.station,
+        state: node.state,
+        taskName,
+        badge,
+        lane,
+        phase: classified.phase,
+        stage: classified.stage,
+        blocked: classified.blocked && !dismissed,
+        activeVerified: classified.activeVerified,
+        activeCount: classified.activeVerified && activity ? activity.count : 0,
+        dismissed,
+        needsApproval: Boolean(card.needsApproval && lane !== "served" && !dismissed),
+        dependsOn,
+        waitingOn,
+        agent: card.agent ?? null,
+        createdAt: card.createdAt ?? null,
+        updatedAt: card.updatedAt ?? null,
+        startedAt: card.startedAt ?? null,
+        progress,
+        card,
+        node,
+        synthetic,
+      })
+    }
+  }
+
+  const orderSummaries = new Map<string, RailOrderSummary>()
+  const counts: RailTaskCounts = {
+    orders: 0,
+    cooking: 0,
+    served: 0,
+    verifiedActiveAgents: 0,
+    coding: 0,
+    waitingChecks: 0,
+    blocked: 0,
+  }
+
+  for (const item of items) {
+    if (item.lane === "orders") counts.orders += 1
+    else if (item.lane === "cooking") counts.cooking += 1
+    else counts.served += 1
+
+    if (item.activeVerified) counts.verifiedActiveAgents += item.activeCount
+    if (item.lane === "cooking" && item.phase === "coding" && item.activeVerified) counts.coding += 1
+    if (item.lane === "cooking" && WAIT_PHASES.has(item.phase)) counts.waitingChecks += 1
+    if (item.blocked) counts.blocked += 1
+
+    let summary = orderSummaries.get(item.orderId)
+    if (!summary) {
+      summary = {
+        orderId: item.orderId,
+        badge: item.badge,
+        total: 0,
+        done: 0,
+        cooking: 0,
+        orders: 0,
+        blocked: 0,
+        dismissed: 0,
+        activeAgents: 0,
+        progressLabel: "",
+      }
+      orderSummaries.set(item.orderId, summary)
+    }
+    if (item.dismissed) {
+      summary.dismissed += 1
+      continue
+    }
+    summary.total += 1
+    if (item.lane === "served") summary.done += 1
+    else if (item.lane === "cooking") summary.cooking += 1
+    else summary.orders += 1
+    if (item.blocked) summary.blocked += 1
+    if (item.activeVerified) summary.activeAgents += item.activeCount
+  }
+
+  for (const summary of orderSummaries.values()) {
+    if (summary.total === 0 && summary.dismissed > 0) {
+      summary.progressLabel = `${summary.dismissed} dismissed`
+    } else {
+      summary.progressLabel =
+        summary.blocked > 0
+          ? `${summary.done}/${summary.total} done · ${summary.blocked} blocked`
+          : `${summary.done}/${summary.total} done`
+    }
+  }
+
+  return { items, counts, orderSummaries, badges }
 }
