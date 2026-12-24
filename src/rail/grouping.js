@@ -246,7 +246,8 @@ export function classifyNodeLane({
     return { lane: "cooking", phase: "admin", stage: "admin · finishing", blocked: false, activeVerified, dismissed: false }
   }
 
-  if (held) {
+  // A running node always holds its slot, so only ended work reads "slot held".
+  if (held && state !== "sent") {
     return {
       lane: "cooking",
       phase: "merge-wait",

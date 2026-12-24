@@ -210,6 +210,9 @@ test("GUI contract grouping mirror matches src/rail/grouping.js exactly", () => 
     { nodeState: "done", held: true },
     { nodeState: "cancelled", held: true },
     { nodeState: "sent", held: true, activity: { state: "active", count: 1, lastAt: 1, agents: [] } },
+    { nodeState: "sent", held: true, boardState: "WAITING_REVIEW" },
+    { nodeState: "sent", held: true, boardState: "CANCELLED" },
+    { nodeState: "failed", held: true },
     { nodeState: "reserved", held: false },
     // report
     { nodeState: "done", report: true },
@@ -415,4 +418,39 @@ test("dismissed node is hidden on live board and visible in history", async () =
   assert.equal(hist.cards[0].nodes[0].dismissed, true)
   assert.equal(hist.cards[0].nodes[0].lane, "served")
   assert.equal(hist.cards[0].nodes[0].phase, "dismissed")
+})
+
+test("a running node that holds its slot shows its real stage; only ended work reads slot held", async () => {
+  const active = { state: "active", count: 1, lastAt: AS_OF, agents: [] }
+  const cases = [
+    ["coding", "reserved", "sent", { activity: active }, "coding"],
+    ["review", "reserved", "sent", { board: { state: "WAITING_REVIEW" } }, "review wait"],
+    ["checks", "reserved", "sent", { board: { state: "CI_RUNNING" } }, "CI wait"],
+    ["unverified", "reserved", "sent", {}, "awaiting pickup"],
+    ["finished", "done", "done", {}, "finishing · slot held"],
+    ["cancelled", "failed", "cancelled", {}, "cancelled · slot held"],
+    ["failed", "failed", "failed", {}, "failed, needs you"],
+  ]
+  const taskId = (id) => `dispatch:ord-held:${id}`
+  const snap = {
+    orders: [{
+      id: "ord-held",
+      createdAt: AS_OF - 5_000,
+      updatedAt: AS_OF - 1_000,
+      nodes: cases.map(([id, state]) => ({ id, station: "core", state, held: true, source: `build:${id}` })),
+    }],
+    tasks: cases.map(([id, , state]) => ({
+      id: taskId(id),
+      kind: "station",
+      state: state === "cancelled" ? "failed" : state,
+      payload: { orderId: "ord-held", nodeId: id },
+      due: AS_OF - 5_000,
+      result: { sentAt: AS_OF - 4_000, ...(state === "cancelled" ? { reason: "cancelled" } : {}) },
+    })),
+    records: [],
+    proposals: [],
+  }
+  const evidence = new Map(cases.map(([id, , , found]) => [taskId(id), { board: null, pr: null, activity: null, ...found }]))
+  const { cards } = await projectRail({ pass: { read: async () => snap }, query: "", offset: 0, now: AS_OF, evidence })
+  assert.deepEqual(cards[0].nodes.map((n) => [n.id, n.nodeStage]), cases.map((c) => [c[0], c[4]]))
 })
