@@ -3,6 +3,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { addToPolicy, checkStationRules, describeRules, planActivations, stationRules, withStationRules } from "./activation.js"
+import { checkBacklogSetting } from "./backlog.js"
 import { validateCompactionOptions } from "./compaction.js"
 import {
   clampString,
@@ -41,8 +42,8 @@ export const INSTRUCTION_TARGETS = Object.freeze(["cooks", ...COOK_AGENTS, "chef
 export const MAX_INSTRUCTIONS_LEN = 8_000
 
 const VALID_MODEL_AGENT_SET = new Set(VALID_MODEL_AGENTS)
-const SETTINGS_FILE_KEYS = new Set(["models", "instructions", "rail", "compaction", "sousChef"])
-const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "sousChef", "catalog", "jobs", "station", "activate"])
+const SETTINGS_FILE_KEYS = new Set(["models", "instructions", "rail", "compaction", "sousChef", "backlog"])
+const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "sousChef", "backlog", "catalog", "jobs", "station", "activate"])
 const POLICY_PATCH_KEYS = new Set(["mode", "memory"])
 const STATION_CHANGE_KEYS = ["id", "patch"]
 
@@ -68,11 +69,11 @@ export function followSettings({ ctx, state, profile, kitchenHome }) {
     async refresh() {
       const res = readSettingsFile({ profile, kitchenHome })
       if (!res.ok) throw new Error(res.reason)
-      const { models, instructions } = res.settings
+      const { models, instructions, backlog } = res.settings
       for (const [agentId, ref] of Object.entries(models)) {
         if (ref !== state.settings.models[agentId]) state.invalidPersistedModels?.delete(agentId)
       }
-      state.settings = { ...state.settings, models, instructions }
+      state.settings = { ...state.settings, models, instructions, backlog }
       await ctx.agent?.reload?.()
     },
   }
@@ -283,7 +284,7 @@ export function readSettingsFile({ profile, kitchenHome }) {
         ok: true,
         exists: false,
         path: settingsPath,
-        settings: { models: {}, instructions: {}, rail: null, compaction: null, sousChef: null },
+        settings: { models: {}, instructions: {}, rail: null, compaction: null, sousChef: null, backlog: {} },
       }
     }
     return fileCheck
@@ -349,11 +350,18 @@ export function readSettingsFile({ profile, kitchenHome }) {
     return { ok: false, reason: "invalid_settings_sous_chef", path: settingsPath }
   }
 
+  const backlog = parsed.backlog ?? {}
+  if (!isPlainObject(backlog)) return { ok: false, reason: "invalid_settings_backlog", path: settingsPath }
+  for (const [jobId, value] of Object.entries(backlog)) {
+    const reason = isSafeId(jobId) ? checkBacklogSetting(value) : "invalid_backlog_job"
+    if (reason) return { ok: false, reason, jobId, path: settingsPath }
+  }
+
   return {
     ok: true,
     exists: true,
     path: settingsPath,
-    settings: { models, instructions, rail, compaction, sousChef },
+    settings: { models, instructions, rail, compaction, sousChef, backlog },
   }
 }
 
@@ -669,6 +677,25 @@ export function validateSettingsChanges({
     summaryParts.push(changes.sousChef ? `sousChef=orders fixes for kitchen problems at station ${changes.sousChef} by itself` : "sousChef=off")
   }
 
+  if (changes.backlog !== undefined) {
+    if (!isPlainObject(changes.backlog) || Object.keys(changes.backlog).length === 0) return { ok: false, reason: "invalid_backlog_setting" }
+    if (state.policy.profile !== "home") return { ok: false, reason: "backlog_is_home_only" }
+    const jobs = normalized.jobs ?? state.policy.jobs
+    for (const [jobId, value] of Object.entries(changes.backlog)) {
+      if (value !== null) {
+        if (!jobs.some((j) => j.job.id === jobId && j.job.kind === "deterministic")) return { ok: false, reason: "unregistered_job", jobId }
+        const reason = checkBacklogSetting(value)
+        if (reason) return { ok: false, reason, jobId }
+      }
+      const skips = [...(value?.skipLabels ?? []).map((l) => `label ${l}`), ...(value?.holdFolder ? [`tickets with a file in ${value.holdFolder}`] : [])]
+      summaryParts.push(value
+        ? `backlog.${jobId}=${value.dryRun ? "only shows the ticket it would pick" : "takes tickets, closes obsolete ones and builds the others by itself"}${skips.length > 0 ? ` (skips ${skips.join(", ")})` : ""}`
+        : `backlog.${jobId}=off`)
+    }
+    normalized.backlog = structuredClone(changes.backlog)
+    targets.push("backlog")
+  }
+
   // 5. station
   if (changes.station !== undefined) {
     if (!hasExactKeys(changes.station, STATION_CHANGE_KEYS)) {
@@ -730,6 +757,7 @@ export function getEffectiveSettings({ state, availableModels = null }) {
     rail: { ...policy.rail },
     compaction: policy.compaction ? { ...policy.compaction } : null,
     sousChef: state.settings?.sousChef ?? null,
+    backlog: structuredClone(state.settings?.backlog ?? {}),
     models: { ...(state.settings?.models ?? {}) },
     instructions: { ...(state.settings?.instructions ?? {}) },
     catalog: policy.catalog.map((c) => ({ ...c, requires: [...c.requires] })),
@@ -846,7 +874,8 @@ export async function applySettingsChanges({
     normalized.instructions !== undefined ||
     normalized.rail !== undefined ||
     normalized.compaction !== undefined ||
-    normalized.sousChef !== undefined
+    normalized.sousChef !== undefined ||
+    normalized.backlog !== undefined
 
   if (needsSettingsWrite) {
     const existingRes = readSettingsFile({ profile, kitchenHome })
@@ -901,6 +930,9 @@ export async function applySettingsChanges({
     }
 
     const nextSousChef = normalized.sousChef !== undefined ? normalized.sousChef : existingRes.settings.sousChef
+    const nextBacklog = Object.fromEntries(
+      Object.entries({ ...existingRes.settings.backlog, ...normalized.backlog }).filter(([, value]) => value !== null),
+    )
 
     const toWrite = {}
     if (Object.keys(nextModels).length > 0) toWrite.models = nextModels
@@ -908,6 +940,7 @@ export async function applySettingsChanges({
     if (nextRail !== null) toWrite.rail = nextRail
     if (nextCompaction !== null) toWrite.compaction = nextCompaction
     if (nextSousChef !== null) toWrite.sousChef = nextSousChef
+    if (Object.keys(nextBacklog).length > 0) toWrite.backlog = nextBacklog
 
     let originalSettingsContent = null
     if (existingRes.exists) {
@@ -938,6 +971,7 @@ export async function applySettingsChanges({
       rail: nextRail,
       compaction: nextCompactionEffective,
       sousChef: nextSousChef,
+      backlog: nextBacklog,
       compactionTouched: normalized.compaction !== undefined,
     }
   }
@@ -1083,6 +1117,7 @@ export async function applySettingsChanges({
       rail: nextSettingsState.rail,
       compaction: nextSettingsState.compaction,
       sousChef: nextSettingsState.sousChef,
+      backlog: nextSettingsState.backlog,
     }
     if (normalized.models !== undefined && state.invalidPersistedModels instanceof Set) {
       for (const agentId of Object.keys(normalized.models)) {
@@ -1129,7 +1164,7 @@ export async function applySettingsChanges({
       reloadErrors.push({ target: `station:${station}`, reason: clampString(err?.message || "station_start_failed", 200) })
     }
   }
-  if (normalized.models !== undefined || normalized.instructions !== undefined) {
+  if (normalized.models !== undefined || normalized.instructions !== undefined || normalized.backlog !== undefined) {
     const settingsPath = getPrivateSettingsPath(profile, kitchenHome)
     const others = [...settingsReaders].filter((r) => r.state !== state && r.path === settingsPath)
     for (const reload of [() => ctx?.agent?.reload?.(), ...others.map((r) => r.refresh)]) {

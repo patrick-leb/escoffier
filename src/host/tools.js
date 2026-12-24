@@ -883,7 +883,7 @@ export async function registerTools({
     // 6. pass_settings (Head Chef ONLY; apply requires verified escoffier_consent)
     editor.add({
       name: "pass_settings",
-      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, sousChef, catalog, jobs, or one station's own rules (station), or turn observe-only stations on (activate), after explicit verified human consent (action='apply').",
+      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, sousChef, backlog, catalog, jobs, or one station's own rules (station), or turn observe-only stations on (activate), after explicit verified human consent (action='apply').",
       input: {
         type: "object",
         properties: {
@@ -936,6 +936,25 @@ export async function registerTools({
               sousChef: {
                 description: "Station that holds the kitchen's own code (Escoffier). The Sous Chef orders a fix with a regression test there, by itself, for every problem the kitchen runs into. The station must land its own changes and the user must be able to merge in its repository. null turns it off.",
                 anyOf: [{ type: "string" }, { type: "null" }],
+              },
+              backlog: {
+                type: "object",
+                description: "Per job id from jobs (kind deterministic): makes that job take GitHub tickets of its station older than 24 hours, one at a time, oldest first, without using a model to look. dryRun true only records which ticket it would take. skipLabels: tickets with these labels are left alone. holdFolder: folder in the repository whose file names start with the numbers of tickets to leave alone. null removes it. A job added now starts after the next restart; changes to one that runs apply at once.",
+                additionalProperties: {
+                  anyOf: [
+                    { type: "null" },
+                    {
+                      type: "object",
+                      properties: {
+                        dryRun: { type: "boolean" },
+                        skipLabels: { type: "array", items: { type: "string" } },
+                        holdFolder: { type: "string" },
+                      },
+                      required: ["dryRun"],
+                      additionalProperties: false,
+                    },
+                  ],
+                },
               },
               catalog: {
                 type: "array",

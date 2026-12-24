@@ -3,6 +3,24 @@
 Opt-in deterministic GitHub backlog intake with scoped, atomic Pass handoff for Home stations.
 This module does not modify live settings, GitHub issues, or deployments on its own.
 
+## Turn it on
+
+1. Add the job to `jobs` (see the policy snippet below).
+2. Add the setting `backlog` for that job, through Head Chef (`pass_settings`) or in the owner-only `settings.json`:
+
+```json
+{ "backlog": { "lazysail-backlog": { "dryRun": true, "skipLabels": ["wontfix"], "holdFolder": "docs/review_queue" } } }
+```
+
+3. Restart the server. A new job starts after a restart; later changes to its setting apply to the next run.
+4. Look at the runs in the Automations tab. `would_dispatch` names the ticket it would take. Set `dryRun` to `false` when you agree: from then on it closes obsolete tickets and builds the others by itself.
+
+- `dryRun` (required): `true` only records the ticket. It never submits an order.
+- `skipLabels`: tickets with these labels are left alone, on top of the default labels below.
+- `holdFolder`: a folder on the repository's default branch with one file per ticket that waits for a person. The number at the start of each file name is the ticket. Those tickets count as `suppressed`. If GitHub cannot list the folder (missing, or 1,000 files or more), the run fails and takes nothing. Keep one file in the folder, because Git drops empty folders.
+
+An installation wrapper is only needed to supply your own `gh` function; its binding wins over the setting.
+
 ## Verified `verify-lazysail-gh-precheck:n1` Fixes
 
 1. **Built-in allowlisted handler (`github-backlog`)** — `src/host/providers.js` now binds `"github-backlog"` alongside `["github", "forge", "drift", "briefing"]`. It fails closed unless `policy.profile === "home"` and `binding.gh` is a function.
@@ -135,6 +153,7 @@ console.log(report)
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/issues/<N>"]`
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/pulls?state=open&per_page=100&page=<1..10>"]`
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/issues/<N>/timeline?per_page=100&page=<1..10>"]`
+- `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/contents/<holdFolder>"]`
 
 `<owner/repo>` must match `FORGE_REPO_RE` and exact `station.reg.forgeRepo`. Non-`GET` methods, wrong hosts, shell strings, mismatched repos, and bad pagination are rejected.
 

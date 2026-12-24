@@ -4,6 +4,7 @@ import {
   GITHUB_SOURCE_RE,
   SAFE_ID_RE,
   clampString,
+  hasOnlyAllowedKeys,
   isAdminSource,
   isPlainObject,
   sha256Hex,
@@ -41,7 +42,26 @@ const ALLOWED_ENDPOINT_PATTERNS = Object.freeze([
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)$/i,
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/pulls\?state=open&per_page=100&page=([1-9]|10)$/i,
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)\/timeline\?per_page=100&page=([1-9]|10)$/i,
+  /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/contents\/(?!\.\.?(?:\/|$))[a-z0-9._-]+(?:\/(?!\.\.?(?:\/|$))[a-z0-9._-]+)*$/i,
 ])
+
+const HOLD_FOLDER_RE = /^(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+)*$/
+const MAX_FOLDER_ENTRIES = 1000 // GitHub returns no more than this for one folder, without saying so.
+
+/** The private setting `backlog.<jobId>`: null when valid, else the reason. */
+export function checkBacklogSetting(value) {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, new Set(["dryRun", "skipLabels", "holdFolder"])) || typeof value.dryRun !== "boolean") {
+    return "invalid_backlog_setting"
+  }
+  const { skipLabels = [], holdFolder = null } = value
+  if (!Array.isArray(skipLabels) || skipLabels.length > 50 || !skipLabels.every((l) => typeof l === "string" && l.trim().length > 0 && l.length <= 50)) {
+    return "invalid_backlog_skip_labels"
+  }
+  if (holdFolder !== null && (typeof holdFolder !== "string" || holdFolder.length > 200 || !HOLD_FOLDER_RE.test(holdFolder))) {
+    return "invalid_backlog_hold_folder"
+  }
+  return null
+}
 
 const REDACTED_ERROR_CODES = new Set([
   "auth_failure",
@@ -810,9 +830,19 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
   return { blocked: false, occupancy, stateRec }
 }
 
-async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, minAgeMs, extraExcludedLabels }) {
+async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, minAgeMs, extraExcludedLabels, holdFolder }) {
   const excludedLabels = buildExcludedLabels(station.manifest, extraExcludedLabels)
   const { tracked, suppressed } = collectTrackedAndSuppressedSources(snap, occupancy)
+
+  if (holdFolder) {
+    const { data } = await callGh(gh, makeGhGetArgs(`repos/${repo}/contents/${holdFolder}`), repo, nowMs)
+    if (!Array.isArray(data)) throw createBacklogError("malformed_response")
+    if (data.length >= MAX_FOLDER_ENTRIES) throw createBacklogError("incomplete_pagination")
+    for (const file of data) {
+      const number = /^\d+/.exec(file?.name ?? "")?.[0]
+      if (number) suppressed.add(`github:${repo}#${Number(number)}`)
+    }
+  }
 
   const issues = await fetchBacklogPages(
     gh,
@@ -896,6 +926,7 @@ export function createGitHubBacklogBinding({
   dryRun = false,
   minAgeMs = BACKLOG_MIN_AGE_MS,
   excludedLabels = null,
+  holdFolder = null,
 } = {}) {
   if (typeof gh !== "function") {
     throw new TypeError("createGitHubBacklogBinding requires an injected async `gh(args)` function")
@@ -914,6 +945,7 @@ export function createGitHubBacklogBinding({
     dryRun: Boolean(dryRun),
     minAgeMs,
     excludedLabels: Array.isArray(excludedLabels) ? Object.freeze([...excludedLabels]) : null,
+    holdFolder,
   })
 }
 
@@ -1155,22 +1187,20 @@ export async function runBacklogJob({
   const guard = checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard })
   if (guard.blocked) {
     const skips = emptySkips()
-    if (!binding.dryRun) {
-      await appendHistory({
-        pass,
-        jobId: job.id,
-        now,
-        entry: {
-          runId,
-          at: now(),
-          status: guard.status,
-          reason: guard.reason,
-          orderId: guard.orderId ?? null,
-          source: guard.source ?? null,
-          skips,
-        },
-      })
-    }
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: now(),
+        status: guard.status,
+        reason: guard.reason,
+        orderId: guard.orderId ?? null,
+        source: guard.source ?? null,
+        skips,
+      },
+    })
     return {
       ok: true,
       status: guard.status,
@@ -1191,60 +1221,55 @@ export async function runBacklogJob({
       nowMs: now(),
       minAgeMs,
       extraExcludedLabels: binding.excludedLabels,
+      holdFolder: binding.holdFolder,
     })
   } catch (error) {
     const safe = classifyBacklogError(error, { now: now() })
-    if (!binding.dryRun) {
-      await appendHistory({
-        pass,
-        jobId: job.id,
-        now,
-        entry: {
-          runId,
-          at: now(),
-          status: "error",
-          reason: safe.code,
-          skips: emptySkips(),
-        },
-      })
-    }
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: now(),
+        status: "error",
+        reason: safe.code,
+        skips: emptySkips(),
+      },
+    })
     throw safe
   }
 
   if (scan.status !== "selected") {
-    if (!binding.dryRun) {
-      await appendHistory({
-        pass,
-        jobId: job.id,
-        now,
-        entry: {
-          runId,
-          at: now(),
-          status: scan.status,
-          skips: scan.skips,
-        },
-      })
-    }
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: now(),
+        status: scan.status,
+        skips: scan.skips,
+      },
+    })
     return { ok: true, status: scan.status, skips: scan.skips }
   }
 
   const candidate = scan.candidate
   if (dryRun) {
-    if (!binding.dryRun) {
-      await appendHistory({
-        pass,
-        jobId: job.id,
-        now,
-        entry: {
-          runId,
-          at: now(),
-          status: "would_dispatch",
-          source: candidate.source,
-          issueNumber: candidate.issueNumber,
-          skips: scan.skips,
-        },
-      })
-    }
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: now(),
+        status: "would_dispatch",
+        source: candidate.source,
+        issueNumber: candidate.issueNumber,
+        skips: scan.skips,
+      },
+    })
     return {
       ok: true,
       status: "would_dispatch",
@@ -1263,22 +1288,20 @@ export async function runBacklogJob({
   }
   const latestGuard = checkBacklogGuards({ snap: latestSnap, policy, job, station, kitchenHome, readBoard })
   if (latestGuard.blocked) {
-    if (!binding.dryRun) {
-      await appendHistory({
-        pass,
-        jobId: job.id,
-        now,
-        entry: {
-          runId,
-          at: now(),
-          status: latestGuard.status,
-          reason: latestGuard.reason,
-          orderId: latestGuard.orderId ?? null,
-          source: latestGuard.source ?? null,
-          skips: scan.skips,
-        },
-      })
-    }
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: now(),
+        status: latestGuard.status,
+        reason: latestGuard.reason,
+        orderId: latestGuard.orderId ?? null,
+        source: latestGuard.source ?? null,
+        skips: scan.skips,
+      },
+    })
     return {
       ok: true,
       status: latestGuard.status,
@@ -1290,21 +1313,19 @@ export async function runBacklogJob({
   const latestSources = collectTrackedAndSuppressedSources(latestSnap, latestGuard.occupancy)
   if (latestSources.suppressed.has(candidate.source) || latestSources.tracked.has(candidate.source)) {
     const conflictStatus = latestSources.suppressed.has(candidate.source) ? "suppressed" : "already_tracked"
-    if (!binding.dryRun) {
-      await appendHistory({
-        pass,
-        jobId: job.id,
-        now,
-        entry: {
-          runId,
-          at: now(),
-          status: conflictStatus,
-          source: candidate.source,
-          issueNumber: candidate.issueNumber,
-          skips: scan.skips,
-        },
-      })
-    }
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: now(),
+        status: conflictStatus,
+        source: candidate.source,
+        issueNumber: candidate.issueNumber,
+        skips: scan.skips,
+      },
+    })
     return { ok: true, status: conflictStatus, skips: scan.skips }
   }
 
@@ -1647,6 +1668,7 @@ export async function preflightBacklogJob({
         nowMs: now(),
         minAgeMs,
         extraExcludedLabels: binding.excludedLabels,
+        holdFolder: binding.holdFolder,
       })
       skips = scan.skips
       if (scan.status === "selected") {
