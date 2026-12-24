@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Escoffier for OpenCode V2 — Coordinate Multi-Project AI Brigades Safely</title>
-  <meta name="description" content="Escoffier is an OpenCode V2 plugin that coordinates projects through a local SQLite ledger (The Pass), optional signed approvals, isolated worktrees, and a read-only Rail board with live Stations view.">
+  <meta name="description" content="Escoffier is an OpenCode V2 plugin that coordinates projects through an event-driven local SQLite ledger (The Pass), persistent station supervisors, optional signed approvals, host-owned worktree cleanup, and a read-only Rail board with Stations and Automations.">
   <link rel="canonical" href="https://patrick-leb.github.io/escoffier/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -67,13 +67,14 @@
             </span>
             <h1>A calm kitchen brigade for your OpenCode projects.</h1>
             <p class="lead">
-              Give one clear order in OpenCode. Each project keeps its own station lead, isolated git worktrees, and review rules—while a local SQLite ledger called <strong>The Pass</strong> tracks handoffs. Add a consent verifier if you want to approve every dispatch yourself.
+              Give one clear order in OpenCode. Each project keeps its own persistent <code>chef-de-partie</code> supervisor, isolated git worktrees with non-forcing host cleanup, pre-compaction knowledge consolidation, and review rules—while an event-driven local SQLite ledger called <strong>The Pass</strong> wakes stations via <code>onWrite</code> and a single deadline timer.
             </p>
             <div class="hero-actions">
               <a class="btn btn-primary" href="#example-order">Follow a Real Order</a>
               <a class="btn btn-secondary" href="#start">Try the 5-Min Offline Lab</a>
             </div>
             <div class="hero-meta" aria-label="Key facts">
+              <span class="hero-meta-item">Event-driven Pass &amp; Rail</span>
               <span class="hero-meta-item">Optional signed approvals</span>
               <span class="hero-meta-item">Zero provider accounts needed to test</span>
               <span class="hero-meta-item">Node 22.15+ / 24+ · MIT License</span>
@@ -496,9 +497,9 @@
                 <rect x="308" y="286" width="304" height="100" rx="16" fill="#F4E4CE" stroke="#241C18" stroke-width="2.4"/>
                 <rect x="308" y="286" width="304" height="18" rx="8" fill="#C99660" stroke="#241C18" stroke-width="2"/>
                 <text x="460" y="328" text-anchor="middle" font-family="Georgia, serif" font-size="17" font-weight="700" fill="#241C18">The Pass (pass.sqlite)</text>
-                <text x="460" y="348" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#594A40">Local SQLite ledger of orders &amp; slots</text>
+                <text x="460" y="348" text-anchor="middle" font-family="sans-serif" font-size="12" fill="#594A40">Event-driven onWrite · worktrees &amp; knowledge</text>
                 <rect x="350" y="357" width="220" height="20" rx="10" fill="#FFFDF9" stroke="#CBB89F" stroke-width="1.3"/>
-                <text x="460" y="370.5" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2C4E6E">Durable across restarts &amp; reloads</text>
+                <text x="460" y="370.5" text-anchor="middle" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2C4E6E">Single deadline timer · zero polling</text>
               </g>
 
               <!-- NODE 6: THE RAIL -->
@@ -516,8 +517,8 @@
                   <rect x="36" y="15" width="7" height="7" rx="1.5" fill="#3A7D5C"/>
                 </g>
                 <text x="748" y="324" font-family="Georgia, serif" font-size="15" font-weight="700" fill="#241C18">The Rail</text>
-                <text x="748" y="342" font-family="sans-serif" font-size="11.5" fill="#594A40">Board, Stations &amp; /rail</text>
-                <text x="748" y="360" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2C4E6E">Read-only · no actions</text>
+                <text x="748" y="342" font-family="sans-serif" font-size="11.5" fill="#594A40">Board, Stations &amp; Automations</text>
+                <text x="748" y="360" font-family="ui-monospace, Menlo, monospace" font-size="10.2" font-weight="700" fill="#2C4E6E">Read-only · push-updated</text>
               </g>
 
               <!-- NODE 7: STATIONS (CHEF DE PARTIE) -->
@@ -531,7 +532,7 @@
                 <circle cx="140" cy="476" r="1.7" fill="#241C18"/>
                 <path d="M133 482C134.5 484 137.5 484 139 482" stroke="#241C18" stroke-width="1.6" stroke-linecap="round"/>
                 <text x="164" y="468" font-family="Georgia, serif" font-size="15" font-weight="700" fill="#241C18">Station A · Chef de Partie</text>
-                <text x="164" y="487" font-family="sans-serif" font-size="11.5" fill="#594A40">Independent root · bounded slots</text>
+                <text x="164" y="487" font-family="sans-serif" font-size="11.5" fill="#594A40">Persistent supervisor · bounded slots</text>
 
                 <!-- Station B -->
                 <rect x="492" y="438" width="326" height="74" rx="14" fill="#FFFDF9" stroke="#241C18" stroke-width="2.2"/>
@@ -648,7 +649,7 @@
             <div>
               <div class="cast-role">Durable State</div>
               <h3>The Pass &amp; The Rail</h3>
-              <p>The Pass (<code>pass.sqlite</code>) stores orders, decisions, and slot reservations. The Rail displays them read-only in Desktop or Terminal <code>/rail</code>.</p>
+              <p>The Pass (<code>pass.sqlite</code>) stores orders, decisions, worktrees, and station knowledge, waking live workers via <code>onWrite</code>. The Rail displays calm master-detail views (Desktop) or 3-column Kanban (Terminal <code>/rail</code>), push-updated via <code>changed</code>.</p>
             </div>
           </article>
 
@@ -812,7 +813,7 @@
         <div class="delivery-strip">
           <h3>What about code-delivery orders (beyond report-only)?</h3>
           <p>
-            Direct sources like <code>direct:o1:n1</code> are report-only. A Home chat build (<code>build:o1:n1</code>) ends in a checked pull request that you merge, unless you let that station land its own changes. An admin order (<code>admin:o1:n1</code>) creates or updates GitHub issues and milestones, with no pull request. When a station handles a real tracker order (such as <code>github:owner/repo#42</code> or verified Work Jira), delivery follows a strict guarded chain—and failed checks loop back instead of silently shipping:
+            Specify typed <code>mode</code> (<code>"build"</code>, <code>"report"</code>, <code>"admin"</code>) and optional monotonic <code>landing</code> (<code>"pull-request"</code> / <code>"merge"</code>) on <code>pass_plan</code> (or explicit <code>direct:</code>, <code>build:</code>, <code>admin:</code> sources). A Home build ends in a checked PR or lands per station rules, timed external-merge checks (5→60 min backoff) detect merges made outside Escoffier, and host-owned cleanup removes clean worktrees without <code>--force</code> before releasing the slot:
           </p>
           <ol class="pipeline-chain">
             <li class="gate">Consent, if configured</li>
@@ -868,8 +869,22 @@
               <li>
                 <span class="check-icon" aria-hidden="true">✓</span>
                 <div>
-                  <strong>Limited Sous Chef &amp; read-only Rail:</strong>
-                  <span>Sous Chef is off by default, orders one fix at a time and keeps CI, review and sensitive-path stops. The Rail uses <code>server-rpc</code> only and cannot approve, dispatch, pause, or mutate ledger state.</span>
+                  <strong>Event-driven reactor &amp; typed plans:</strong>
+                  <span>Pass <code>onWrite</code> (with cross-process watch) and a single deadline timer replace 15s polling. <code>pass_plan</code> validates typed <code>mode</code> and monotonic <code>landing</code>, while terminal <code>pass_report</code> commits atomically via <code>batch</code>.</span>
+                </div>
+              </li>
+              <li>
+                <span class="check-icon" aria-hidden="true">✓</span>
+                <div>
+                  <strong>Persistent supervisors &amp; capped knowledge:</strong>
+                  <span>Non-observe stations keep one persistent <code>supervisor:&lt;stationId&gt;</code> session (zero WIP slots), consolidate knowledge on compaction into one secret-scrubbed record per station, and let Head Chef maintain it via <code>pass_knowledge</code>.</span>
+                </div>
+              </li>
+              <li>
+                <span class="check-icon" aria-hidden="true">✓</span>
+                <div>
+                  <strong>Read-only Desktop &amp; Terminal Rail:</strong>
+                  <span>Calm master-detail Desktop GUI (with <strong>Stations</strong> and <strong>Automations</strong> tabs), supervisor telemetry, open decisions, hold reasons, and <code>changed</code> push invalidation—using <code>server-rpc</code> only with zero mutation controls.</span>
                 </div>
               </li>
               <li>
@@ -912,8 +927,8 @@
               <li>
                 <span class="check-icon" aria-hidden="true">!</span>
                 <div>
-                  <strong>Sensitive-path merges:</strong>
-                  <span>Changes touching migrations, auth, security, CI workflows, Terraform, Dockerfiles, or <code>.env*</code> require your explicit approval for that exact change.</span>
+                  <strong>Escalations &amp; host-owned worktree cleanup:</strong>
+                  <span>Autonomous follow-through (<code>pass_escalate</code>) never sets <code>humanApproved</code> and fails closed to escalate-only when <code>verifyConsent</code> is installed or <code>mode !== "auto"</code>; Head Chef resolves decisions via <code>pass_recover(action: "answer")</code>. Host cleanup holds on <code>.env*</code> or sensitive paths and never runs <code>git worktree remove --force</code>.</span>
                 </div>
               </li>
               <li>
@@ -947,7 +962,7 @@
           <div class="honest-grid">
             <div class="honest-item">
               <strong>Verified offline &amp; native smoke</strong>
-              SQLite Pass ledger, service/product suites, simulated Rail orders &amp; live Stations harnesses, and native smoke tests on OpenCode 2.5.1 (activation, Head permissions, <code>pass.sqlite</code>) and OpenCode 2.6.7 (<code>escoffier.rail</code> RPC and GUI bundle delivery).
+              SQLite Pass ledger (atomic <code>batch</code>, <code>onWrite</code>, watch), persistent supervisors, pre-compaction knowledge, Pass <code>worktree</code> safe cleanup, simulated master-detail Rail + Automations harnesses, and native smoke tests on OpenCode 2.5.1 and 2.6.7 (<code>escoffier.rail</code> RPC and GUI bundle delivery).
             </div>
             <div class="honest-item">
               <strong>Not verified end to end yet</strong>
@@ -1081,7 +1096,7 @@ ESCOFFIER_PROFILE=home node --test test/integration/native-host.test.mjs</code><
           </div>
           <ul class="onboard-notes">
             <li>Launch <code>opencode --standalone</code> in your registered project root (use <code>/reload</code> after editing policy or station manifests). In Terminal, run <code>/rail</code> (aliases <code>/board</code>, <code>/orders</code>), press <code>/</code> to filter, or <code>Shift+H</code> for full history (<code>*</code>).</li>
-            <li>In OpenCode Desktop 2.6.7, verify the trust prompt requests <strong><code>server-rpc</code> only</strong> (never <code>server-write</code>), then click <strong>Stations</strong> in the sidebar (or run <strong>Escoffier: Open Stations</strong>) to inspect registered capacity, active Pass assignments (<code>running</code>, <code>leased</code>, <code>reserved</code>, <code>held</code>, <code>uncertain</code>, <code>failed</code>), and filter by <strong>All</strong>, <strong>In Pass</strong>, or <strong>Pass idle</strong>.</li>
+            <li>In OpenCode Desktop 2.6.7, verify the trust prompt requests <strong><code>server-rpc</code> only</strong> (never <code>server-write</code>), then open <strong>Escoffier Rail</strong> for the calm master-detail Board, <strong>Stations</strong> (with supervisor telemetry and pending knowledge counts), and <strong>Automations</strong> tabs—push-updated on <code>changed</code> events with <code>autoRefreshSeconds</code> fallback.</li>
             <li>Occupancy reflects Pass ledger reservations only—read-only with zero approve or dispatch controls. Read <a href="https://github.com/patrick-leb/escoffier/blob/main/docs/rail.md" target="_blank" rel="noopener noreferrer">The Rail &amp; Stations guide</a> and <a href="https://github.com/patrick-leb/escoffier/blob/main/docs/install.md" target="_blank" rel="noopener noreferrer">Local setup &amp; sandbox</a>.</li>
           </ul>
         </div>
@@ -1133,7 +1148,7 @@ ESCOFFIER_PROFILE=home node --test test/integration/native-host.test.mjs</code><
             <div>
               <span class="doc-tag">Escoffier 0.4</span>
               <h3>The Rail &amp; Live Stations</h3>
-              <p>Kanban columns, live Stations Pass occupancy, privacy contract, searchable history, and Terminal <code>/rail</code> shortcuts.</p>
+              <p>Calm master-detail Desktop GUI, <strong>Stations</strong>, <strong>Automations</strong>, supervisor observability, <code>changed</code> push events, and Terminal <code>/rail</code> shortcuts.</p>
             </div>
             <span class="doc-arrow">docs/rail.md →</span>
           </a>
@@ -1178,9 +1193,36 @@ ESCOFFIER_PROFILE=home node --test test/integration/native-host.test.mjs</code><
             <div>
               <span class="doc-tag">Reference</span>
               <h3>Conversation Tools</h3>
-              <p>Closed schemas for <code>pass_status</code>, <code>pass_briefing</code>, <code>pass_plan</code>, <code>pass_dispatch</code>, and <code>pass_schedule</code>.</p>
+              <p>All 14 closed-schema tools including typed <code>pass_plan</code>, <code>pass_knowledge</code>, <code>pass_escalate</code>, and <code>pass_recover</code> (<code>answer</code>).</p>
             </div>
             <span class="doc-arrow">docs/tools.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/patrick-leb/escoffier/blob/main/docs/notifications.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <span class="doc-tag">Event Wakeups</span>
+              <h3>Automatic Notifications</h3>
+              <p>Pass <code>onWrite</code> wakes, Head Chef origin delivery, and <code>recipient: "supervisor"</code> routing.</p>
+            </div>
+            <span class="doc-arrow">docs/notifications.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/patrick-leb/escoffier/blob/main/docs/sous-chef.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <span class="doc-tag">Self-Healing</span>
+              <h3>Sous Chef</h3>
+              <p>Opt-in regression-tested kitchen repair orders triggered on repeated errors, failures, or stalls.</p>
+            </div>
+            <span class="doc-arrow">docs/sous-chef.md →</span>
+          </a>
+
+          <a class="doc-card" href="https://github.com/patrick-leb/escoffier/blob/main/docs/backlog-scheduler.md" target="_blank" rel="noopener noreferrer">
+            <div>
+              <span class="doc-tag">Automation</span>
+              <h3>Backlog Scheduler</h3>
+              <p>Opt-in deterministic GitHub ticket pickup, atomic Pass handoff, and Automations tab visibility.</p>
+            </div>
+            <span class="doc-arrow">docs/backlog-scheduler.md →</span>
           </a>
         </div>
       </div>

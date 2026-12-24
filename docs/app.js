@@ -10,9 +10,9 @@
       summary:
         "You set priorities, review proposals, and approve sensitive-path merges. Install a consent verifier to also approve every dispatch and schedule change.",
       can: [
-        "Give plain-English orders and ask Head Chef for briefings or pass_status.",
-        "Review proposals and, with a verifier installed, sign consent (e.g., Ed25519 offline signer).",
-        "Approve sensitive-path merges and resolve circuit-breaker escalations."
+        "Give plain-English orders (typed mode and optional landing) and ask Head Chef for briefings or pass_status.",
+        "Review proposals and resolve escalated human_decision items via pass_recover (action: 'answer').",
+        "Approve sensitive-path merges and complete independent consent when verifyConsent is installed."
       ],
       cannot: [
         "With a verifier installed, a chat reply saying “approved” never authorizes dispatch.",
@@ -103,9 +103,9 @@
       summary:
         "The single durable local ledger living alongside your private policy. It records orders, dependency graphs, slot reservations, task leases, worktrees, station knowledge, and pending decisions, waking live workers via onWrite and a single deadline timer.",
       can: [
-        "Prevent double-booking: a station with two slots counts an active ticket once across board and Pass.",
-        "Preserve progress across restarts and /reload without replaying side effects.",
-        "Hold frozen proposals and consume each one once, after verified consent if configured."
+        "Commit terminal reports atomically with batch and wake live workers via onWrite + cross-process watch.",
+        "Prevent double-booking via Pass worktree occupancy (with read-only board.json fallback).",
+        "Run a single exact-deadline timer for schedules, retries, follow-through, and external-merge checks."
       ],
       cannot: [
         "Never grants permissions or exposes raw SQL commands to agents.",
@@ -150,9 +150,9 @@
       summary:
         "Each registered repository or monorepo project runs its own independent station with a bounded worktree slot limit, so one busy project never interrupts another. Station agents and permissions are set up separately at each target location.",
       can: [
-        "Accept queued handoffs for reserved slots and coordinate line cooks once separately installed.",
-        "Report structured checkpoints (claimed, worktree-ready, pr-open, done, failed) via pass_report.",
-        "Enforce circuit breakers and sensitive-path merge gates."
+        "Keep one persistent supervisor:<stationId> session (zero WIP slots) alongside per-order cook sessions.",
+        "Consolidate station knowledge on pre-compaction hooks into one capped, secret-scrubbed record.",
+        "Run cheapest-first autonomous follow-through (2 nudges → supervisor → 3 recovers → pass_escalate) and non-forcing cleanup."
       ],
       cannot: [
         "Not installed automatically by the Escoffier plugin—requires separate chef-de-partie setup and a reviewed permission model.",
@@ -263,7 +263,7 @@ export default createEscoffierPlugin({ profile: "home", verifyConsent })`,
       chipClass: "slate",
       heading: "3. The Pass admits the order, reserves a slot, and queues handoff",
       description:
-        "Once the proposal is consumed, The Pass transitions n1 from waiting to reserved on station demo and queues a single dispatch task. Reloading OpenCode will never submit a duplicate investigation.",
+        "Once the proposal is consumed, The Pass transitions n1 from waiting to reserved on station demo, fires onWrite to wake the worker immediately (zero polling), and queues a single dispatch task. Reloading OpenCode will never submit a duplicate investigation.",
       dialogue: [
         {
           speaker: "The Pass (pass.sqlite)",
@@ -283,7 +283,7 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
         orders: [{ id: "o1", node: "n1", stage: "waiting for a cook", station: "demo", approval: false }],
         cooking: [],
         served: [],
-        note: "Card o1 stays in Orders while its slot waits for a cook, and moves into Cooking when a cook picks it up. The Rail refreshes safely on its configured interval (default 10s)."
+        note: "Card o1 stays in Orders while its slot waits for a cook, and moves into Cooking when a cook picks it up. The Rail receives a changed push event on Pass writes alongside its configured fallback interval."
       }
     },
     {
