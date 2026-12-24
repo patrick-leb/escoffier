@@ -1,5 +1,6 @@
 import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
 import { stationRules } from "./activation.js"
+import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
 import { bindingKey } from "../pass/validate.js"
 
@@ -220,12 +221,15 @@ export async function ensureBoundRoot({
   return { ok: true, sessionID: created.id, binding: readyData, created: true }
 }
 
-export function buildStationDispatchPrompt({ task, stationReg, manifest }) {
+export function buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord }) {
   const { orderId, nodeId, source, brief } = task.payload
   const reportOnly = isDirectSource(source)
   const build = isBuildSource(source)
   const ticket = build ? buildTicket(orderId, nodeId) : null
-  const { requireCi, landing, notes } = stationRules(manifest)
+  const { requireCi, notes } = stationRules(manifest)
+  const landing = effectiveLanding === "merge" || effectiveLanding === "pull-request"
+    ? effectiveLanding
+    : computeEffectiveLanding({ manifest, brief, boundRecord: landingRecord }).landing
   const lines = [
     `[ESCOFFIER DISPATCH]`,
     `taskId: ${task.id}`,
@@ -317,7 +321,25 @@ export async function submitQueuedStationPrompt({
     if (!mapped.ok) return { ok: false, stage: "ticket", reason: "build_ticket_conflict" }
   }
 
-  const text = buildStationDispatchPrompt({ task, stationReg, manifest })
+  // Bind landing policy once (no-op if pass_dispatch already bound it); read back to intersect with current rules and brief.
+  const nodeLandingKey = landingKey(task.payload.orderId, task.payload.nodeId)
+  await recordNodeLanding({
+    pass,
+    now,
+    orderId: task.payload.orderId,
+    node: { id: task.payload.nodeId, station: stationReg.id, brief: task.payload.brief },
+    manifest,
+    reason: "prompt",
+  }).catch(() => {})
+  const landingSnap = await pass.read()
+  const landingRecord = findRecord(landingSnap, LANDING_SPACE, nodeLandingKey)
+  const { landing: effectiveLanding } = computeEffectiveLanding({
+    manifest,
+    brief: task.payload.brief,
+    boundRecord: landingRecord,
+  })
+
+  const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord })
   let receipt
   try {
     receipt = await ctx.session.prompt({

@@ -94,6 +94,19 @@ Was the change merged outside the kitchen? First [audit the receipt and check do
 
 Check for uncommitted, untracked or ignored files, active cooks, unexpected paths, a different branch or head, or incomplete tracker updates. Preserve anything uncertain. **Do not force-delete worktrees as a recovery shortcut.** Keep the slot held until supervised, non-forcing cleanup and board reconciliation are verified.
 
+### Reconcile an externally merged PR stuck behind `ESCALATED`
+
+If a pull request (including a squash merge where `mergeSha !== head`) was merged outside the station while its board entry is `ESCALATED`:
+
+1. Confirm the worktree is clean (no uncommitted, untracked, or ignored work you need to keep) and confirm on the forge that the exact reviewed PR commit is merged with a `mergeSha`.
+2. Clear `ESCALATED` on the station's `board.json` **before** running cleanup so the entry retains `internalReviewVerdict: "PASS"` and `headSha` (cleanup archives the entry and removes the live record).
+3. From the bound `chef-de-partie` session, call `pass_report` with `outcome: "done"` and the exact `{ forge, repo, number, base, head }` ref. An exact repeat of an already-accepted checkpoint or terminal report returns `{ ok: true, idempotent: true }`; any mismatched field is refused with `conflict`.
+4. After `pass_report` accepts `done`, run `worktree.mjs cleanup --final-state MERGED` (set `OPENCODE_KITCHEN_HOME` if using a non-default kitchen home). The next worker tick releases the slot once positive absence checks pass.
+
+Do not fabricate approvals or bypass verification: missing review, stale `headSha`, red CI (when required), unapproved sensitive paths, truncated forge evidence (`complete: false`), missing `mergeSha`, or `ESCALATED`/`CANCELLED` board state still refuse with `delivery_not_verified` and keep downstream `after` nodes waiting.
+
+Orders dispatched before write-once landing binding (`space: "landing"`) have no bound record and fail closed to `pull-request`, so `pass_report(done)` never returns `ready_to_land` for them.
+
 ## Pause or roll back
 
 Pause new work and overlapping watchers. Record outstanding provider effects and preserve local changes. Remove only the Escoffier plugin entry from trusted configuration at each location. OpenCode watches configuration; `/reload` forces a refresh. Confirm workers have stopped before restoring or moving state.
