@@ -72,4 +72,10 @@ An [admin order](tools.md#manage-issues-and-milestones) writes to GitHub with th
 
 **What this does not block:** a chef de partie has a shell for its normal work, and the same `gh` login. It is told to use only `pass_admin`; that is an instruction, not a technical block. A change made another way has no receipt, so it cannot complete the order.
 
+## Knowledge, escalations, and worktree cleanup
+
+- **Per-station knowledge (`pass_knowledge`):** Stores one capped, secret-scrubbed `knowledge` record per station (`space: "knowledge"`), rejects raw transcript dumps, preserves provenance, and locks `userDecision: true` entries against automatic pre-compaction overwrites.
+- **Autonomous follow-through & `pass_escalate`:** Follow-through never sets `humanApproved`, fails closed to escalate-only when `verifyConsent` is installed or `mode !== "auto"`, and leaves pending `human_decision` resolution exclusively to Head Chef (`pass_recover` `action: "answer"`, verified through `verifyConsent` when configured).
+- **Host-owned worktree cleanup (`space: "worktree"`):** Checks cleanliness via `evaluateCleanup`, allows deleting only pure disposable ignored directories (such as `node_modules`) after approval, holds on `.env*`, sensitive paths, or dirty tracked files, never runs `git worktree remove --force`, and refuses sensitive files or protected branches in `saveDirtyWorktreeBranch`.
+
 **Next:** [Recover without replaying an effect](recovery.md)

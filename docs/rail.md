@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Read-only board
 
-**The Rail** is a read-only Kanban and live **Stations** board over The Pass (`escoffier.rail` RPC). It displays **Orders**, **Cooking**, **Served** and **Stations** views in OpenCode Desktop (experimental GUI) and OpenCode Terminal (`/rail` plus sidebar). Viewing The Rail never approves proposals, dispatches work, changes schedules or edits ledger state.
+**The Rail** is a read-only board and live **Stations** view over The Pass (`escoffier.rail` RPC). In **OpenCode Desktop (experimental GUI)** it renders a calm master-detail triage list + Order Inspector (alongside **Stations** and **Automations** tabs); in **OpenCode Terminal** (`/rail` plus sidebar) it renders a 3-column Kanban board (`orders`, `cooking`, `served`) plus **Stations** and **Automations**. Viewing The Rail never approves proposals, dispatches work, changes schedules or edits ledger state.
 
 ## Where it runs
 

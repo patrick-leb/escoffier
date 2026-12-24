@@ -74,8 +74,10 @@ See [tool inputs, responses and consent limits](tools.md). These are not termina
 | Caller | Tools | Boundary |
 |---|---|---|
 | Head Chef | `pass_status`, `pass_briefing` | Scoped reads |
-| Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule` | Draft a proposal; dispatch and schedule changes need approval only when `verifyConsent` is installed |
-| Bound station | `pass_report`, `pass_progress` | Checkpoints, results and a display-only checklist for its own task only |
+| Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule`, `pass_settings`, `pass_recover` | Draft a proposal or resolve stuck nodes / pending `human_decision` escalations (`answer`); dispatch, schedule, settings, and recover require verified consent when `verifyConsent` is installed |
+| Head Chef | `pass_knowledge` | Inspect, correct, or forget capped, secret-scrubbed per-station knowledge (`list`, `correct`, `forget`) |
+| Head Chef (Home HQ) | `pass_register_project` | Observe-mode local repository registration requiring per-request approval (`escoffier_register_project`) |
+| Bound station / supervisor | `pass_report`, `pass_progress`, `pass_escalate` | Checkpoints, results, display-only checklist, and opening pending `human_decision` escalations for its own station/task only |
 | Bound station | `pass_admin` | Issues and milestones in the station's own repository, for its own admin order only |
 | Work discovery agent | `pass_intake_report` | Structured candidates for one pending Jira run, not a claim |
 | [Sous Chef](sous-chef.md) | None | A host check, not an agent: orders fixes for kitchen problems when turned on |
