@@ -21,14 +21,14 @@ export function briefing(snapshot, now) {
     entry.free = count(station.free)
   }
   const since = snapshot?.lastBriefing ?? 0
-  const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key,r.data?.completedAt]))
+  const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key,r.data?.reportedAt]))
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
   for (const order of list(snapshot?.orders)) {
     for (const node of list(order.nodes)) {
       const entry = group(node.station)
       const key = `${id(order.id)}:${id(node.id)}`
       if (node.state === "done") {
-        const at = completed.get(`dispatch:${key}`) ?? node.completedAt
+        const at = completed.get(`dispatch:${key}`)
         if (!Number.isSafeInteger(at) || at > now) entry.done.push(`${key} (time unknown)`)
         else if (at > since) entry.done.push(key)
       } else if (["reserved","sent","leased"].includes(node.state)) entry.active.push(key)
@@ -49,8 +49,9 @@ export function briefing(snapshot, now) {
     }
   }
   for (const {space,key,data} of records) {
-    if (space === "decision" && !["approved","denied","consumed"].includes(data?.state)) {
-      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
+    if (space === "decision") {
+      // A pending proposal past its expiry can no longer be approved.
+      if (data?.status === "pending" && !(data.proposal?.expiresAt <= now)) lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
     } else if (space === "schedule" || space === "health") {
       const stale = time(data?.lastSuccess) === "unknown" || data.lastSuccess > now ||
         data.lastAttempt > data.lastSuccess || data.error || data.lastError ||

@@ -103,9 +103,14 @@ test("briefing reaches Head only, groups stations, filters deliveries, redacts f
     lastBriefing:5,stations:[{id:"web",product:"Demo",free:1}],
     tasks:[{target:"web",state:"uncertain",result:"SECRET"}],
     orders:[{id:"o1",nodes:["done","done","reserved","waiting"].map((state,i) =>
-      ({station:"web",id:`n${i}`,state,completedAt:i*10,brief:"SECRET"}))}],
+      ({station:"web",id:`n${i}`,state,brief:"SECRET"}))}],
     records:[
-      {space:"decision",key:"pending",data:{owner:"Chef",state:"pending"}},
+      {space:"delivery",key:"dispatch:o1:n0",data:{outcome:"done",reportedAt:0}},
+      {space:"delivery",key:"dispatch:o1:n1",data:{outcome:"done",reportedAt:10}},
+      {space:"decision",key:"pending",data:{owner:"Chef",status:"pending"}},
+      {space:"decision",key:"live",data:{status:"pending",proposal:{expiresAt:26}}},
+      {space:"decision",key:"lapsed",data:{status:"pending",proposal:{expiresAt:25}}},
+      {space:"decision",key:"settled",data:{status:"consumed"}},
       {space:"schedule",key:"jira",data:{lastAttempt:20,lastSuccess:10,error:"SECRET",nextDue:50000,skipped:3}}
     ]
   }
@@ -113,7 +118,7 @@ test("briefing reaches Head only, groups stations, filters deliveries, redacts f
     {begin:() => true,head:t => t,snapshot:() => snapshot,now:() => 25})
   assert.equal(text,briefing(snapshot,25))
   for (const phrase of ["Demo / web","free slots: 1","o1:n1","In flight: o1:n2","o1:n3",
-    "reconcile before retry","Chef: review proposal","jira: stale","Next run: 1970","skipped: 3"]) assert.ok(text.includes(phrase))
-  assert.doesNotMatch(text,/SECRET|nothing pending|o1:n0/i)
+    "reconcile before retry","Chef: review proposal","Decision live","jira: stale","Next run: 1970","skipped: 3"]) assert.ok(text.includes(phrase))
+  assert.doesNotMatch(text,/SECRET|nothing pending|o1:n0|time unknown|lapsed|settled/i)
   assert.match(briefing({},25),/unavailable/)
 })
