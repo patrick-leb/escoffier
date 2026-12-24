@@ -116,6 +116,18 @@ test("TUI controller cycles views, navigates automations, builds consent-gated n
     assert.equal(ctrl.getState().view, "board")
     assert.equal(ctrl.getState().isolatedOrderId, "ord-1")
     assert.equal(calls, callsBefore, "automation actions and order jumps must never call RPC")
+
+    // With an active Board search query, openOrderFromAutomation clears query, resets offset, and refreshes
+    await ctrl.setQuery("unmatched-filter")
+    ctrl.setView("automations")
+    const callsBeforeQueryJump = calls
+    ctrl.openOrderFromAutomation("ord-1")
+    await Promise.resolve()
+    assert.equal(ctrl.getState().view, "board")
+    assert.equal(ctrl.getState().isolatedOrderId, "ord-1")
+    assert.equal(ctrl.getState().query, "")
+    assert.equal(ctrl.getState().offset, 0)
+    assert.equal(calls, callsBeforeQueryJump + 1)
   } finally {
     ctrl.dispose()
   }

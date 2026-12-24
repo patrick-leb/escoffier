@@ -1594,6 +1594,10 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
         stations: ["other"],
         job: { id: "job-foreign", kind: "deterministic", cron: "0 * * * *", zone: "UTC", paused: false, catchupMs: 0 },
       },
+      {
+        stations: ["demo"],
+        job: { id: "job-rootless", kind: "deterministic", cron: "0 * * * *", zone: "UTC", paused: false, catchupMs: 0 },
+      },
     ],
   }
   const snap = {
@@ -1704,4 +1708,43 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
     false,
     "mismatched controls.available and controls.mode must be rejected",
   )
+
+  const unsafeUrls = [
+    "https://github.com/example/demo/issues/42?redirect=https://evil.example",
+    "https://github.com/example/demo/issues/42#frag",
+    "https://github.com/example/demo/../other/issues/42",
+    "https://github.com/example/demo/issues/42/comments",
+    "https://github.com/example/demo/issues/42/",
+    "https://github.com@evil.com/example/demo/issues/42",
+    "https://github.com/example/demo/issues/0",
+    "https://github.com/example/demo/issues/01",
+  ]
+  for (const url of unsafeUrls) {
+    const res = sanitizeSnapshotOutput(
+      makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+        automations: [
+          {
+            ...scoped,
+            activeIssueUrl: url,
+            history: [{ ...scoped.history[0], issueUrl: url }],
+          },
+        ],
+      }),
+    )
+    assert.equal(res.ok, true, `expected snapshot valid with coerced url: ${url}`)
+    assert.equal(res.value.automations[0].activeIssueUrl, null, `activeIssueUrl must reject ${url}`)
+    assert.equal(res.value.automations[0].history[0].issueUrl, null, `history issueUrl must reject ${url}`)
+  }
+
+  for (const bad of [{ cron: "" }, { zone: "" }]) {
+    assert.equal(
+      sanitizeSnapshotOutput(
+        makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+          automations: [{ ...scoped, ...bad }],
+        }),
+      ).ok,
+      false,
+      `empty ${Object.keys(bad)[0]} must be rejected`,
+    )
+  }
 })

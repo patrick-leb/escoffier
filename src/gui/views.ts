@@ -2710,9 +2710,6 @@ function renderAutomationCard(
       variant: "outline",
       disabled: !controlsAvailable,
       label: `Request manual run for ${auto.jobId} via pass_schedule`,
-      help: controlsAvailable
-        ? "Shows consent-gated pass_schedule command (does not run directly)"
-        : disabledReason,
       onPress: view.Handler(() => input.onRequestAutomationAction?.(auto.jobId, "run")),
     }),
     ui.button({
@@ -2723,9 +2720,6 @@ function renderAutomationCard(
       variant: "outline",
       disabled: !controlsAvailable,
       label: `Request ${secondaryAction} for ${auto.jobId} via pass_schedule`,
-      help: controlsAvailable
-        ? "Shows consent-gated pass_schedule command (does not mutate directly)"
-        : disabledReason,
       onPress: view.Handler(() => input.onRequestAutomationAction?.(auto.jobId, secondaryAction)),
     }),
     !controlsAvailable

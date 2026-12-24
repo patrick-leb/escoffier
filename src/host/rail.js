@@ -255,11 +255,11 @@ function sanitizeAutomations(raw) {
       optional.stations = [...rawStations]
     }
     if (rawCron !== undefined) {
-      if (rawCron !== null && (typeof rawCron !== "string" || rawCron.length > 256)) return null
+      if (rawCron !== null && (typeof rawCron !== "string" || rawCron.length === 0 || rawCron.length > 256)) return null
       optional.cron = rawCron
     }
     if (rawZone !== undefined) {
-      if (rawZone !== null && (typeof rawZone !== "string" || rawZone.length > 100)) return null
+      if (rawZone !== null && (typeof rawZone !== "string" || rawZone.length === 0 || rawZone.length > 100)) return null
       optional.zone = rawZone
     }
     if (rawCatchupMs !== undefined) {
@@ -334,7 +334,7 @@ export function collectRailAutomations({ snap, policy, state }) {
   if (!Array.isArray(rawJobs) || rawJobs.length === 0) return []
   const scopedDir = typeof policy?.canonicalDir === "string" && policy.canonicalDir.length > 0 ? policy.canonicalDir : null
   const jobs = scopedDir
-    ? rawJobs.filter((entry) => !entry?.root || entry.root === scopedDir)
+    ? rawJobs.filter((entry) => entry?.root === scopedDir)
     : rawJobs
   if (jobs.length === 0) return []
   const records = new Map((snap?.records ?? []).map((r) => [`${r.space} ${r.key}`, r.data]))

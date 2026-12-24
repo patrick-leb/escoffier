@@ -274,6 +274,8 @@ export function setupRailWindow(
             store.clearAutomationNotice()
           },
           onOpenOrder: (orderId) => {
+            applyLocation(target)
+            syncEditorText("")
             store.openOrderFromAutomation(orderId)
           },
           onSelectCompactColumn: (col) => {

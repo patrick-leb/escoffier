@@ -286,7 +286,7 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.setStationFilter("all")
-          } else {
+          } else if (activeView() === "board") {
             props.controller.navigate("column:orders")
           }
         },
@@ -296,7 +296,7 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.setStationFilter("active")
-          } else {
+          } else if (activeView() === "board") {
             props.controller.navigate("column:cooking")
           }
         },
@@ -306,7 +306,7 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.setStationFilter("idle")
-          } else {
+          } else if (activeView() === "board") {
             props.controller.navigate("column:served")
           }
         },

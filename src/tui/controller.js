@@ -403,13 +403,18 @@ export function createRailController({
 
     openOrderFromAutomation(orderId) {
       if (state.disposed || typeof orderId !== "string" || orderId.length === 0) return null
-      const grouped = groupedForState(state.snapshot, state.query, orderId)
+      const clearSearch = state.query !== ""
+      const nextQuery = clearSearch ? "" : state.query
+      const grouped = groupedForState(state.snapshot, nextQuery, orderId)
       const nextSelection = clampSelection(grouped, { ...state.selection, index: 0, detailCardId: null })
       updateState({
         view: "board",
         isolatedOrderId: orderId,
         selection: nextSelection,
       })
+      if (clearSearch) {
+        void this.setQuery("")
+      }
       return orderId
     },
 

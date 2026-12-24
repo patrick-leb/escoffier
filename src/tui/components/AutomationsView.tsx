@@ -1,12 +1,14 @@
-import { For, Show, createMemo } from "solid-js"
+import { For, Show, createEffect, createMemo, onCleanup } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
+  buildScheduleGuidance,
   deriveAutomationStatus,
   formatAutomationCadence,
   formatSkipBreakdown,
   formatTimestamp,
   isSafeGitHubIssueUrl,
   resolveRailTheme,
+  scrollContainerToItem,
   summarizeAutomations,
   truncateText,
 } from "../model.js"
@@ -50,6 +52,42 @@ export function AutomationsView(props: AutomationsViewProps) {
   const summary = createMemo(() => summarizeAutomations(props.automations))
   const isNarrow = createMemo(() => props.width < 68)
   const innerW = createMemo(() => Math.max(24, props.width - 8))
+  let scrollRef: any = null
+  const rowRefs = new Map<string, any>()
+
+  createEffect(() => {
+    const list = props.automations ?? []
+    const idx = props.selectedIndex
+    if (list.length === 0) return
+    const clampedIdx = Math.max(0, Math.min(list.length - 1, idx))
+    const auto = list[clampedIdx]
+    if (!auto) return
+
+    let cancelled = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const syncScroll = () => {
+      if (cancelled) return
+      const rowEl = rowRefs.get(auto.jobId)
+      scrollContainerToItem(scrollRef, rowEl, {
+        isFirst: clampedIdx === 0,
+        isLast: clampedIdx === list.length - 1,
+      })
+    }
+
+    syncScroll()
+    queueMicrotask(syncScroll)
+    timer = setTimeout(syncScroll, 0)
+    if (timer && typeof (timer as any).unref === "function") {
+      ;(timer as any).unref()
+    }
+    onCleanup(() => {
+      cancelled = true
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+    })
+  })
 
   return (
     <Show
@@ -136,9 +174,19 @@ export function AutomationsView(props: AutomationsViewProps) {
             )}
           </Show>
 
-          <scrollbox flexGrow={1} flexDirection="column" gap={1}>
+          <scrollbox
+            ref={(el: any) => {
+              scrollRef = el
+            }}
+            flexGrow={1}
+            flexDirection="column"
+            gap={1}
+          >
             <For each={props.automations ?? []}>
               {(auto, idx) => {
+                onCleanup(() => {
+                  rowRefs.delete(auto.jobId)
+                })
                 const isSelected = () => idx() === props.selectedIndex
                 const status = () => deriveAutomationStatus(auto)
                 const hasSched = () => auto.counts?.skips !== null && auto.counts?.skips !== undefined
@@ -165,6 +213,10 @@ export function AutomationsView(props: AutomationsViewProps) {
 
                 return (
                   <box
+                    ref={(el: any) => {
+                      if (el) rowRefs.set(auto.jobId, el)
+                      else rowRefs.delete(auto.jobId)
+                    }}
                     flexDirection="column"
                     paddingLeft={1}
                     paddingRight={1}
@@ -208,9 +260,11 @@ export function AutomationsView(props: AutomationsViewProps) {
                       <text fg={colors().textMuted}>{`Agents: ${countStr(auto.counts?.agents)}`}</text>
                       <text fg={colors().textMuted}>{`Skips: ${countStr(auto.counts?.skips)}`}</text>
                       <Show when={latest()}>
-                        <text fg={colors().textFaint}>
-                          {`Latest: ${formatSkipBreakdown(latest().skips)}`}
-                        </text>
+                        {(entry) => (
+                          <text fg={colors().textFaint}>
+                            {`Latest: ${formatSkipBreakdown(entry().skips)}`}
+                          </text>
+                        )}
                       </Show>
                     </box>
 
@@ -237,24 +291,26 @@ export function AutomationsView(props: AutomationsViewProps) {
                       </box>
                     </Show>
 
-                    <box flexDirection="row" gap={2}>
+                    <box flexDirection="row" gap={2} flexWrap="wrap">
                       <text
                         fg={controlsOk() ? colors().accent : colors().textFaint}
-                        onMouseUp={() => props.onRequestAction(auto.jobId, "run")}
+                        onMouseUp={() => {
+                          if (controlsOk()) props.onRequestAction(auto.jobId, "run")
+                        }}
                       >
                         [Run now]
                       </text>
                       <text
                         fg={controlsOk() ? colors().accent : colors().textFaint}
-                        onMouseUp={() => props.onRequestAction(auto.jobId, secondaryAction())}
+                        onMouseUp={() => {
+                          if (controlsOk()) props.onRequestAction(auto.jobId, secondaryAction())
+                        }}
                       >
                         {auto.paused ? "[Resume]" : "[Pause]"}
                       </text>
                       <Show when={!controlsOk()}>
                         <text fg={colors().textFaint}>
-                          {auto.controls === null
-                            ? "controls unknown"
-                            : auto.controls.reason ?? "controls unavailable"}
+                          {buildScheduleGuidance(auto.jobId, "run", auto.controls).message}
                         </text>
                       </Show>
                     </box>

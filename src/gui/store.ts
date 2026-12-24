@@ -526,6 +526,14 @@ export function createRailStore(deps: RailStoreDeps) {
     if (!state || typeof orderId !== "string" || orderId.length === 0) return
     state.activeTab = "board"
     state.isolatedOrderId = orderId
+    if (state.query !== "") {
+      if (state.directory) {
+        setQuery("", { immediate: true })
+        return
+      }
+      state.query = ""
+      state.offset = 0
+    }
     deps.onChanged()
   }
 

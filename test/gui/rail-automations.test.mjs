@@ -83,9 +83,22 @@ function makeAutomation(overrides = {}) {
 
 test("contract helpers validate URLs, cadence, timestamps, nullable counts, and guidance", () => {
   assert.equal(isSafeGitHubIssueUrl("https://github.com/example/demo/issues/42"), true)
-  assert.equal(isSafeGitHubIssueUrl("http://github.com/example/demo/issues/42"), false)
-  assert.equal(isSafeGitHubIssueUrl("javascript:alert(1)"), false)
-  assert.equal(isSafeGitHubIssueUrl("https://github.com/example/demo/pull/42"), false)
+  const unsafeUrls = [
+    "http://github.com/example/demo/issues/42",
+    "javascript:alert(1)",
+    "https://github.com/example/demo/pull/42",
+    "https://github.com/example/demo/issues/42?redirect=https://evil.example",
+    "https://github.com/example/demo/issues/42#frag",
+    "https://github.com/example/demo/../other/issues/42",
+    "https://github.com/example/demo/issues/42/comments",
+    "https://github.com/example/demo/issues/42/",
+    "https://github.com@evil.com/example/demo/issues/42",
+    "https://github.com/example/demo/issues/0",
+    "https://github.com/example/demo/issues/01",
+  ]
+  for (const url of unsafeUrls) {
+    assert.equal(isSafeGitHubIssueUrl(url), false, `expected unsafe URL rejected: ${url}`)
+  }
 
   assert.equal(
     formatCadence(makeAutomation({ cron: "0 9 * * *", zone: "America/Toronto", catchupMs: 0 })),
@@ -179,7 +192,7 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
     },
   })
 
-  const { store } = setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => BASE_NOW })
+  const { store, searchEditor } = setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => BASE_NOW })
   await flushMicrotasks()
 
   const panel = host.contributions.panels.get("rail")
@@ -303,6 +316,45 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
   assert.equal(store.getActiveState().activeTab, "board")
   assert.equal(store.getActiveState().isolatedOrderId, "ord-backlog-9")
   assert.equal(rpcCalls, callsBeforeUi, "tab switching and order jumps must never call RPC or AI")
+
+  // requestAutomationAction when controls.available === false and controls === null -> safe notice, zero RPC calls
+  store.setActiveTab("automations")
+  store.requestAutomationAction("paused-job", "run")
+  assert.equal(store.getActiveState().automationNotice.allowed, false)
+  assert.equal(store.getActiveState().automationNotice.command, null)
+  assert.match(store.getActiveState().automationNotice.message, /not the Head Chef location/)
+  assert.equal(rpcCalls, callsBeforeUi)
+
+  nextSnap = makeSnapshot({
+    automations: [makeAutomation({ jobId: "legacy-job", controls: undefined })],
+  })
+  await store.refreshActive()
+  const callsAfterLegacy = rpcCalls
+  store.requestAutomationAction("legacy-job", "run")
+  assert.equal(store.getActiveState().automationNotice.allowed, false)
+  assert.equal(store.getActiveState().automationNotice.command, null)
+  assert.match(store.getActiveState().automationNotice.message, /unknown/i)
+  assert.equal(rpcCalls, callsAfterLegacy)
+
+  // Order jump clears active Board search query, resets offset, syncs searchEditor, and refreshes
+  nextSnap = makeSnapshot({
+    automations: [makeAutomation({ jobId: "intake-main", activeOrderId: "ord-backlog-9" })],
+  })
+  await store.refreshActive()
+  store.setQuery("unmatched-filter", { immediate: true })
+  await flushMicrotasks()
+  store.setActiveTab("automations")
+  searchEditor.SetText("unmatched-filter")
+  const callsBeforeOrderJump = rpcCalls
+  const jumpTree = panel.render(view, { server: "local", directory: "/work/demo", width: 900 })
+  findByKey(jumpTree, "rail-automation-order-intake-main").props.onPress()
+  await flushMicrotasks()
+  assert.equal(store.getActiveState().activeTab, "board")
+  assert.equal(store.getActiveState().isolatedOrderId, "ord-backlog-9")
+  assert.equal(store.getActiveState().query, "")
+  assert.equal(store.getActiveState().offset, 0)
+  assert.equal(searchEditor.Text(), "")
+  assert.equal(rpcCalls, callsBeforeOrderJump + 1)
 
   host.dispose()
 })
