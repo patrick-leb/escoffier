@@ -335,3 +335,215 @@ test("deterministic job completion unlocks jobrun atomically in batch without tr
     sb.cleanup()
   }
 })
+
+async function runObservedJob({ handler, orderId = null }) {
+  const sb = makeTempSandbox("escoffier-reactor-atomic-lock-")
+  const baseNow = 1_700_000_000_000
+  const jobId = "demo-job"
+  const jobEntry = {
+    job: { id: jobId, kind: "deterministic", cron: "0 0 * * *", zone: "UTC", paused: false },
+    root: sb.base,
+    stations: [],
+  }
+  const policy = makePolicy(sb.base, sb.kitchenHome, { jobs: [jobEntry], localJobs: [jobEntry] })
+  const observerPolicy = makePolicy(sb.base, sb.kitchenHome, { jobs: [], localJobs: [] })
+  const pass = await openPass({ file: policy.dbPath, profile: "home" })
+
+  const orphanedWrites = []
+  const appliedCmds = []
+  let observing = false
+
+  const observerWorker = createWorker({
+    ctx: { location: { directory: sb.base } },
+    pass,
+    service,
+    product: {},
+    policy: observerPolicy,
+    state: { policy: observerPolicy, settings: {}, enabledAgents: {}, verificationErrors: {} },
+    now: () => baseNow,
+    kitchenHome: sb.kitchenHome,
+    workerId: "w-observer",
+    deps: { disableTimer: true },
+  })
+
+  const observedPass = {
+    read: () => pass.read(),
+    close: () => pass.close(),
+    async apply(cmd) {
+      const res = await pass.apply(cmd)
+      if (!res.ok) return res
+      appliedCmds.push(cmd)
+      if (!observing) {
+        observing = true
+        try {
+          const snap = await pass.read()
+          for (const rec of snap.records) {
+            if (rec.space !== "jobrun" || rec.data?.active !== true || rec.data?.handedOffOrderId) continue
+            const task = snap.tasks.find((t) => t.id === rec.data.taskId)
+            if (task && (task.state === "done" || task.state === "failed")) {
+              orphanedWrites.push({
+                cmdId: cmd.id,
+                cmdType: cmd.type,
+                rev: snap.rev,
+                jobId: rec.key,
+                taskState: task.state,
+              })
+            }
+          }
+          await observerWorker.tick()
+        } finally {
+          observing = false
+        }
+      }
+      return res
+    },
+  }
+
+  try {
+    await pass.apply({
+      type: "put",
+      id: "sched:demo",
+      now: baseNow - 60_000,
+      space: "schedule",
+      key: jobId,
+      version: 0,
+      data: {
+        jobId,
+        paused: false,
+        cursor: baseNow - 60_000,
+        spec: "0 0 * * * UTC",
+        skipped: 0,
+        nextDue: baseNow + 3_600_000,
+        lastAttempt: null,
+        lastSuccess: null,
+        lag: 0,
+        lastError: null,
+      },
+    })
+    await pass.apply({
+      type: "enqueue",
+      id: "enq:demo",
+      now: baseNow,
+      taskId: "job:demo-run-1",
+      kind: "job",
+      target: jobId,
+      payload: { at: baseNow, runId: "demo-run-1", manual: true },
+      due: baseNow,
+    })
+
+    const worker = createWorker({
+      ctx: { location: { directory: sb.base } },
+      pass: observedPass,
+      service,
+      product: {},
+      policy,
+      state: { policy, settings: {}, enabledAgents: {}, verificationErrors: {} },
+      now: () => baseNow,
+      kitchenHome: sb.kitchenHome,
+      workerId: "w-demo",
+      deps: {
+        disableTimer: true,
+        jobHandlers: {
+          [jobId]: () => handler({ orderId }),
+        },
+      },
+    })
+
+    const runs = await worker.pumpJobs()
+    const snap = await pass.read()
+    const orphanProblems = snap.records.filter(
+      (r) => r.space === "problem" && r.data?.message === "active_lock_without_handoff",
+    )
+    const orphanHealth = snap.records.filter(
+      (r) => r.space === "health" && r.data?.status === "lock_orphaned",
+    )
+    const lockRecord = snap.records.find((r) => r.space === "jobrun" && r.key === jobId) ?? null
+    const taskRecord = snap.tasks.find((t) => t.id === "job:demo-run-1") ?? null
+
+    await worker.stop()
+    await observerWorker.stop()
+    return { runs, orphanedWrites, orphanProblems, orphanHealth, lockRecord, taskRecord, appliedCmds }
+  } finally {
+    await pass.close()
+    sb.cleanup()
+  }
+}
+
+test("deterministic job normal completion settles and unlocks jobrun atomically (no orphaned lock)", async () => {
+  const res = await runObservedJob({
+    handler: async () => ({ ok: true, count: 1 }),
+  })
+
+  assert.equal(res.taskRecord?.state, "done")
+  assert.equal(res.lockRecord?.data?.active, false)
+  assert.equal(res.lockRecord?.data?.status, "done")
+  assert.deepEqual(res.orphanedWrites, [])
+  assert.equal(res.orphanProblems.length, 0)
+  assert.equal(res.orphanHealth.length, 0)
+  assert.ok(
+    res.appliedCmds.some(
+      (c) =>
+        c.type === "batch" &&
+        c.commands.some((s) => s.type === "settle" && s.state === "done") &&
+        c.commands.some((s) => s.type === "put" && s.space === "jobrun" && s.data?.active === false),
+    ),
+    "expected atomic batch containing settle(done) and jobrun unlock",
+  )
+})
+
+test("deterministic job explicit ok:false settles and unlocks jobrun atomically (no orphaned lock)", async () => {
+  const res = await runObservedJob({
+    handler: async () => ({ ok: false, reason: "demo_failed" }),
+  })
+
+  assert.equal(res.taskRecord?.state, "failed")
+  assert.equal(res.lockRecord?.data?.active, false)
+  assert.equal(res.lockRecord?.data?.status, "failed")
+  assert.deepEqual(res.orphanedWrites, [])
+  assert.equal(res.orphanProblems.length, 0)
+  assert.equal(res.orphanHealth.length, 0)
+})
+
+test("deterministic job thrown non-transient error settles and unlocks jobrun atomically (no orphaned lock)", async () => {
+  const res = await runObservedJob({
+    handler: async () => {
+      throw new Error("demo_boom")
+    },
+  })
+
+  assert.equal(res.taskRecord?.state, "failed")
+  assert.equal(res.lockRecord?.data?.active, false)
+  assert.equal(res.lockRecord?.data?.status, "failed")
+  assert.deepEqual(res.orphanedWrites, [])
+  assert.equal(res.orphanProblems.length, 0)
+  assert.equal(res.orphanHealth.length, 0)
+})
+
+test("deterministic job keepLock handoff settles and writes handedOffOrderId atomically (no orphaned lock)", async () => {
+  const res = await runObservedJob({
+    orderId: "demo-order-1",
+    handler: async ({ orderId }) => ({ ok: true, keepLock: true, orderId, nodeId: "n1", source: "demo#1" }),
+  })
+
+  assert.equal(res.taskRecord?.state, "done")
+  assert.equal(res.lockRecord?.data?.active, true)
+  assert.equal(res.lockRecord?.data?.handedOffOrderId, "demo-order-1")
+  assert.deepEqual(res.orphanedWrites, [])
+  assert.equal(res.orphanProblems.length, 0)
+  assert.equal(res.orphanHealth.length, 0)
+  assert.ok(
+    res.appliedCmds.some(
+      (c) =>
+        c.type === "batch" &&
+        c.commands.some((s) => s.type === "settle" && s.state === "done") &&
+        c.commands.some(
+          (s) =>
+            s.type === "put" &&
+            s.space === "jobrun" &&
+            s.data?.active === true &&
+            s.data?.handedOffOrderId === "demo-order-1",
+        ),
+    ),
+    "expected atomic batch containing settle(done) and jobrun handoff",
+  )
+})

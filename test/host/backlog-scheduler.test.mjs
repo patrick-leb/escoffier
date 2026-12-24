@@ -824,7 +824,8 @@ test("jobrun:handoff failure records health and releaseBacklogLocks recovers orp
   const flakyPass = {
     read: () => pass.read(),
     async apply(cmd) {
-      if (cmd.type === "put" && cmd.space === "jobrun" && String(cmd.id).startsWith("jobrun:handoff:")) {
+      const isHandoff = (c) => c.type === "put" && c.space === "jobrun" && String(c.id).startsWith("jobrun:handoff:")
+      if (isHandoff(cmd) || (cmd.type === "batch" && cmd.commands.some(isHandoff))) {
         return { ok: false, code: "stale" }
       }
       return pass.apply(cmd)

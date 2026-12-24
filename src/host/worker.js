@@ -668,18 +668,14 @@ export function createWorker({
     }
   }
 
-  async function clearActiveJobLock(activeLockRecord, finalStatus, errorText = null) {
-    await pass.apply(buildUnlockJobCommand(activeLockRecord, finalStatus, errorText, now()))
-  }
-
   async function settleAndUnlockJob(activeLockRecord, settleCmd, finalStatus, errorText = null) {
     const ts = settleCmd.now ?? now()
-    await pass.apply({
+    return pass.apply({
       type: "batch",
       id: `jobrun:settle-unlock:${settleCmd.id}`,
       now: ts,
       commands: [
-        settleCmd,
+        { ...settleCmd, now: ts },
         buildUnlockJobCommand(activeLockRecord, finalStatus, errorText, ts),
       ],
     })
@@ -792,19 +788,23 @@ export function createWorker({
       // Work Jira MCP agent intake ONLY: require explicit trusted verifyJiraScope BEFORE root/prompt
       const scopeCheck = await verifyTrustedJiraScope(jobEntry, runId)
       if (!scopeCheck.ok) {
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:fail:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "failed",
-          due: null,
-          result: { reason: scopeCheck.reason },
-        })
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:fail:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "failed",
+            due: null,
+            result: { reason: scopeCheck.reason },
+          },
+          "failed",
+          scopeCheck.reason,
+        )
         await updateScheduleStats(job.id, { lastError: scopeCheck.reason })
         await recordHealth(`job:${job.id}`, "blocked_unverified_jira_scope", scopeCheck.reason)
-        await clearActiveJobLock(activeLockRecord, "failed", scopeCheck.reason)
         return { ok: false, reason: scopeCheck.reason }
       }
 
@@ -817,18 +817,22 @@ export function createWorker({
         workerId,
       })
       if (!bound.ok) {
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:fail:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "failed",
-          due: null,
-          result: { reason: bound.reason },
-        })
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:fail:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "failed",
+            due: null,
+            result: { reason: bound.reason },
+          },
+          "failed",
+          bound.reason,
+        )
         await updateScheduleStats(job.id, { lastError: bound.reason })
-        await clearActiveJobLock(activeLockRecord, "failed", bound.reason)
         return { ok: false, reason: bound.reason }
       }
 
@@ -878,36 +882,46 @@ export function createWorker({
           })
           return { ok: true, state: "sent", sessionID: bound.sessionID, runId }
         }
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:fail:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: disc.reason === "uncertain" ? "uncertain" : "failed",
-          due: null,
-          result: { reason: disc.reason ?? "jira_discover_failed" },
-        })
-        await updateScheduleStats(job.id, { lastError: disc.reason ?? "jira_discover_failed" })
-        await clearActiveJobLock(activeLockRecord, disc.reason === "uncertain" ? "uncertain" : "failed", disc.reason ?? "jira_discover_failed")
-        return { ok: false, reason: disc.reason ?? "jira_discover_failed" }
+        const discStatus = disc.reason === "uncertain" ? "uncertain" : "failed"
+        const discReason = disc.reason ?? "jira_discover_failed"
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:fail:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: discStatus,
+            due: null,
+            result: { reason: discReason },
+          },
+          discStatus,
+          discReason,
+        )
+        await updateScheduleStats(job.id, { lastError: discReason })
+        return { ok: false, reason: discReason }
       }
 
       // Fallback path (when service.discoverJira is absent): re-verify trusted Jira scope right before prompt
       const recheck = await verifyTrustedJiraScope(jobEntry, runId)
       if (!recheck.ok) {
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:fail:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "failed",
-          due: null,
-          result: { reason: recheck.reason },
-        })
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:fail:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "failed",
+            due: null,
+            result: { reason: recheck.reason },
+          },
+          "failed",
+          recheck.reason,
+        )
         await updateScheduleStats(job.id, { lastError: recheck.reason })
-        await clearActiveJobLock(activeLockRecord, "failed", recheck.reason)
         return { ok: false, reason: recheck.reason }
       }
 
@@ -948,17 +962,21 @@ export function createWorker({
         return { ok: true, state: "sent", sessionID: bound.sessionID, runId }
       } catch (err) {
         const msg = clampString(String(err?.message ?? err), 200)
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:uncertain:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "uncertain",
-          due: null,
-          result: { reason: "aboyeur_prompt_failed", error: msg },
-        })
-        await clearActiveJobLock(activeLockRecord, "uncertain", msg)
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:uncertain:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "uncertain",
+            due: null,
+            result: { reason: "aboyeur_prompt_failed", error: msg },
+          },
+          "uncertain",
+          msg,
+        )
         return { ok: false, reason: "aboyeur_prompt_failed" }
       }
     }
@@ -966,20 +984,24 @@ export function createWorker({
     // Deterministic job handler (injected via deps.jobHandlers[job.id] or default read-only handlers)
     const handler = deps.jobHandlers?.[job.id] ?? deps.deterministicHandler
     if (typeof handler !== "function") {
-      await pass.apply({
-        type: "settle",
-        id: `settle:job:unsupported:${task.id}:${task.fence}`,
-        now: now(),
-        taskId: task.id,
-        fence: task.fence,
-        state: "failed",
-        due: null,
-        result: { reason: "unsupported_job_handler" },
-      })
+      await settleAndUnlockJob(
+        activeLockRecord,
+        {
+          type: "settle",
+          id: `settle:job:unsupported:${task.id}:${task.fence}`,
+          now: now(),
+          taskId: task.id,
+          fence: task.fence,
+          state: "failed",
+          due: null,
+          result: { reason: "unsupported_job_handler" },
+        },
+        "failed",
+        "unsupported_job_handler",
+      )
       await updateScheduleStats(job.id, { lastError: "unsupported_job_handler" })
       await recordHealth(`job:${job.id}`, "unsupported", "unsupported_job_handler")
       await report(`job:${job.id}`, "unsupported_job_handler")
-      await clearActiveJobLock(activeLockRecord, "failed", "unsupported_job_handler")
       return { ok: false, state: "failed", reason: "unsupported_job_handler" }
     }
 
@@ -1008,19 +1030,23 @@ export function createWorker({
       // Reject handler returning explicit ok:false (never record lastSuccess or settle done!)
       if (outcome && typeof outcome === "object" && !Array.isArray(outcome) && outcome.ok === false) {
         const failReason = clampString(String(outcome.reason ?? outcome.error ?? "handler_returned_not_ok"), 200)
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:notok:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "failed",
-          due: null,
-          result: { reason: failReason },
-        })
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:notok:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "failed",
+            due: null,
+            result: { reason: failReason },
+          },
+          "failed",
+          failReason,
+        )
         await updateScheduleStats(job.id, { lastError: failReason })
         await report(`job:${job.id}`, failReason)
-        await clearActiveJobLock(activeLockRecord, "failed", failReason)
         return { ok: false, state: "failed", reason: failReason }
       }
 
@@ -1029,10 +1055,11 @@ export function createWorker({
           ? outcome
           : { ok: true, value: outcome ?? null }
 
+      const doneTs = now()
       const settleDoneCmd = {
         type: "settle",
         id: `settle:job:done:${task.id}:${task.fence}`,
-        now: now(),
+        now: doneTs,
         taskId: task.id,
         fence: task.fence,
         state: "done",
@@ -1040,13 +1067,10 @@ export function createWorker({
         result: safeResult,
       }
       if (safeResult.keepLock === true && typeof safeResult.orderId === "string" && safeResult.orderId.length > 0) {
-        await pass.apply(settleDoneCmd)
-        await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
-        const ts = now()
-        const lockHandoffRes = await pass.apply({
+        const handoffCmd = {
           type: "put",
           id: `jobrun:handoff:${activeLockRecord.key}:${activeLockRecord.version}:${safeResult.orderId}`,
-          now: ts,
+          now: doneTs,
           space: "jobrun",
           key: activeLockRecord.key,
           version: activeLockRecord.version,
@@ -1058,10 +1082,20 @@ export function createWorker({
             handedOffNodeId: typeof safeResult.nodeId === "string" ? safeResult.nodeId : "n1",
             handedOffSource: typeof safeResult.source === "string" ? safeResult.source : null,
           },
+        }
+        const batchRes = await pass.apply({
+          type: "batch",
+          id: `jobrun:settle-handoff:${settleDoneCmd.id}`,
+          now: doneTs,
+          commands: [settleDoneCmd, handoffCmd],
         })
-        if (!lockHandoffRes?.ok) {
+        if (!batchRes?.ok) {
+          await pass.apply(settleDoneCmd)
+          await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
           await recordHealth(`job:${job.id}`, "lock_handoff_unrecorded", "jobrun_handoff_update_failed")
           await report(`job:${job.id}`, "jobrun_handoff_update_failed")
+        } else {
+          await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
         }
         return { ok: true, state: "done", lockHeld: true, outcome }
       }
@@ -1104,16 +1138,17 @@ export function createWorker({
       }
 
       if (isTransient && task.attempt <= RETRY_DELAYS_MS.length) {
+        const ts = now()
         const baseDelay = RETRY_DELAYS_MS[Math.min(task.attempt - 1, RETRY_DELAYS_MS.length - 1)]
-        const hinted = extractRetryAfterMs(err, now())
+        const hinted = extractRetryAfterMs(err, ts)
         const providerBackoff = hinted !== null && hinted > baseDelay ? hinted : Math.min(MAX_RETRY_AFTER_MS, baseDelay)
-        const retryAt = now() + providerBackoff
+        const retryAt = ts + providerBackoff
         await settleAndUnlockJob(
           activeLockRecord,
           {
             type: "settle",
             id: `settle:job:retry:${task.id}:${task.fence}`,
-            now: now(),
+            now: ts,
             taskId: task.id,
             fence: task.fence,
             state: "pending",
