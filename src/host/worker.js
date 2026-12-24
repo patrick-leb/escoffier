@@ -16,6 +16,7 @@ import {
   reconcileUncertainDispatch,
   submitQueuedStationPrompt,
 } from "./sessions.js"
+import { drainHeadNotifications } from "./notifications.js"
 
 function findRecord(snapshot, space, key) {
   return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
@@ -40,6 +41,11 @@ function arePredecessorsDone(order, node) {
 
 // Running workers in this server process, by canonical project root.
 const liveWorkers = serverWide("liveWorkers", () => new Map())
+
+export function wakeHead(headRoot) {
+  if (!headRoot) return
+  void liveWorkers.get(headRoot)?.()?.catch?.(() => {})
+}
 
 export function createWorker({
   ctx,
@@ -1220,10 +1226,11 @@ export function createWorker({
       const releases = await releaseVerifiedTerminalHolds()
       const admission = await admitWaitingNodes()
       const dispatches = await pumpStationDispatches()
+      const notifications = await drainHeadNotifications({ ctx, pass, state, now })
       const schedules = await tickSchedules()
       const jobs = await pumpJobs()
       await wakeStations()
-      return { recovery, releases, admission, dispatches, schedules, jobs }
+      return { recovery, releases, admission, dispatches, notifications, schedules, jobs }
     })()
 
     try {

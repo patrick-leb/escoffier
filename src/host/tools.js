@@ -37,6 +37,8 @@ import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
 import { bindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
+import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
+import { wakeHead } from "./worker.js"
 import {
   INSTRUCTION_TARGETS,
   MAX_INSTRUCTIONS_LEN,
@@ -634,6 +636,17 @@ export async function registerTools({
         if (!submitRes.ok) {
           return jsonContent({ ok: false, code: submitRes.code, reason: "order_submit_failed" })
         }
+
+        await recordOrderOrigin({
+          pass,
+          now,
+          orderId: order.id,
+          sessionID: context.sessionID,
+          root: state.policy.canonicalDir,
+          profile: state.policy.profile,
+          actor: context.agent,
+          proposalId,
+        }).catch(() => {})
 
         // Attempt immediate admission without waiting for station execution
         const admission = await worker.admitWaitingNodes()
@@ -1390,6 +1403,7 @@ export async function registerTools({
             if (!finRes.ok) {
               return jsonContent({ ok: false, code: finRes.code, reason: "task_finish_failed" })
             }
+            wakeHead(state.policy.headRoot)
             return jsonContent({
               ok: true,
               taskId,
@@ -1488,6 +1502,26 @@ export async function registerTools({
               })
             }
             if (!delivered) {
+              const firstReason = Array.isArray(reconciled?.reasons) && typeof reconciled.reasons[0] === "string"
+                ? reconciled.reasons[0]
+                : (typeof reconciled?.action === "string" ? reconciled.action : null)
+              const safeReason = firstReason ? firstReason.replace(/[^A-Za-z0-9_.:-]/g, "-").slice(0, 48) : ""
+              const blockReason = safeReason ? `delivery_not_verified:${safeReason}` : "delivery_not_verified"
+              await enqueueNotifyEvent({
+                pass,
+                now,
+                eventKey: `order:${order.id}:node:${orderNode.id}:task:${taskId}:blocked:${blockReason}`,
+                orderId: order.id,
+                nodeId: orderNode.id,
+                taskId,
+                stationId,
+                kind: "node_blocked",
+                reason: blockReason,
+                ref,
+                mode: sourceMode(orderNode.source),
+                orderComplete: false,
+              }).catch(() => {})
+              wakeHead(state.policy.headRoot)
               return jsonContent({
                 ok: false,
                 code: "blocked",
@@ -1541,6 +1575,7 @@ export async function registerTools({
           if (!finRes.ok) {
             return jsonContent({ ok: false, code: finRes.code, reason: "task_finish_failed" })
           }
+          wakeHead(state.policy.headRoot)
           return jsonContent({
             ok: true,
             taskId,
@@ -1551,6 +1586,10 @@ export async function registerTools({
               ? "Terminal report recorded; slot eligible for direct release."
               : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
           })
+        }
+
+        if (earlyTerminal || verifiedOutcome === "claim-conflict") {
+          wakeHead(state.policy.headRoot)
         }
 
         return jsonContent({
