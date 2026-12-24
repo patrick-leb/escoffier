@@ -17,6 +17,12 @@ import {
   submitQueuedStationPrompt,
 } from "./sessions.js"
 import { drainHeadNotifications } from "./notifications.js"
+import {
+  MAX_RETRY_AFTER_MS,
+  extractRetryAfterMs,
+  isGitHubRateLimitError,
+  reconcilePendingBacklogRecords,
+} from "./backlog.js"
 
 function findRecord(snapshot, space, key) {
   return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
@@ -910,8 +916,20 @@ export function createWorker({
       return { ok: true, state: "done", outcome }
     } catch (err) {
       const status = err?.status ?? err?.code
-      const isAuthError = status === 401 || status === 403 || err?.authFailure === true
-      const isTransient = !isAuthError && (err?.transient === true || status === 429 || status === 503 || status === 502)
+      const rateLimited = isGitHubRateLimitError(err)
+      const isAuthError =
+        !rateLimited &&
+        (status === 401 ||
+          (status === 403 && err?.authFailure !== false && err?.transient !== true) ||
+          err?.authFailure === true)
+      const isTransient =
+        !isAuthError &&
+        (rateLimited ||
+          err?.transient === true ||
+          status === 429 ||
+          status === 502 ||
+          status === 503 ||
+          status === 504)
       const sanitizedError = clampString(String(err?.message ?? err), 200)
 
       if (isAuthError) {
@@ -933,7 +951,8 @@ export function createWorker({
 
       if (isTransient && task.attempt <= RETRY_DELAYS_MS.length) {
         const baseDelay = RETRY_DELAYS_MS[Math.min(task.attempt - 1, RETRY_DELAYS_MS.length - 1)]
-        const providerBackoff = Number.isInteger(err?.retryAfterMs) && err.retryAfterMs > baseDelay ? err.retryAfterMs : baseDelay
+        const hinted = extractRetryAfterMs(err, now())
+        const providerBackoff = hinted !== null && hinted > baseDelay ? hinted : Math.min(MAX_RETRY_AFTER_MS, baseDelay)
         const retryAt = now() + providerBackoff
         await pass.apply({
           type: "settle",
@@ -1221,6 +1240,8 @@ export function createWorker({
   async function releaseBacklogLocks() {
     const policy = getPolicy()
     if (!pass || !policy?.ok) return []
+    const reconciled = await reconcilePendingBacklogRecords({ pass, now })
+    const reconciledByJobId = new Map(reconciled.map((entry) => [entry.jobId, entry]))
     const snap = await pass.read()
     const released = []
     const reportOnce = async (component, status, detail) => {
@@ -1230,6 +1251,11 @@ export function createWorker({
     }
     for (const rec of snap.records) {
       if (rec.space !== "jobrun" || rec.data?.active !== true) continue
+      const recOutcome = reconciledByJobId.get(rec.key)
+      if (recOutcome?.action === "deferred_live_task") {
+        // Owning task is still live/leased/sent/uncertain; fail closed and keep lock active.
+        continue
+      }
       const backlogRec = findRecord(snap, "backlog", rec.key)
       let orderId = typeof rec.data.handedOffOrderId === "string" && rec.data.handedOffOrderId.length > 0
         ? rec.data.handedOffOrderId
@@ -1237,6 +1263,40 @@ export function createWorker({
       let nodeId = typeof rec.data.handedOffNodeId === "string" ? rec.data.handedOffNodeId : "n1"
       let source = typeof rec.data.handedOffSource === "string" ? rec.data.handedOffSource : null
       let adoptedFromBacklog = false
+
+      if (recOutcome && (recOutcome.action === "submit_failed" || recOutcome.action === "already_tracked")) {
+        const matchesIntentTask = !recOutcome.lockTaskId || rec.data.taskId === recOutcome.lockTaskId
+        const matchesIntentOrder = !orderId || (recOutcome.orderId && orderId === recOutcome.orderId)
+        const orderStillPresent = orderId ? Boolean(getOrderNode(snap, orderId, nodeId)) : false
+        if (matchesIntentTask && matchesIntentOrder && !orderStillPresent) {
+          const ts = now()
+          const unlockRes = await pass.apply({
+            type: "put",
+            id: `jobrun:unlock:${rec.key}:${rec.version}:${recOutcome.action}`,
+            now: ts,
+            space: "jobrun",
+            key: rec.key,
+            version: rec.version,
+            data: {
+              ...rec.data,
+              active: false,
+              state: recOutcome.action,
+              outcome: recOutcome.action,
+              handedOffOrderId: null,
+              handedOffNodeId: null,
+              handedOffSource: null,
+              releasedAt: ts,
+              finishedAt: ts,
+              status: recOutcome.action,
+              error: null,
+            },
+          })
+          if (unlockRes.ok) {
+            released.push({ jobId: rec.key, orderId: null, nodeId: null, status: recOutcome.action })
+          }
+          continue
+        }
+      }
 
       if (!orderId) {
         if (
@@ -1308,7 +1368,10 @@ export function createWorker({
         },
       })
       if (res.ok) {
-        if (backlogRec?.data?.orderId === orderId && backlogRec.data.state === "active") {
+        if (
+          backlogRec?.data?.orderId === orderId &&
+          (backlogRec.data.state === "active" || backlogRec.data.state === "pending_submit")
+        ) {
           await pass.apply({
             type: "put",
             id: `backlog:done:${rec.key}:${backlogRec.version}:${finalStatus}`,
