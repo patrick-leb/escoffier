@@ -21,6 +21,7 @@ Escoffier is designed to answer three questions across projects: **Who owns this
 | See how finished, failed or blocked orders wake Head Chef | [Automatic notifications](docs/notifications.md) |
 | Approve one proposal from a separate signing device | [Offline approval cookbook](docs/approvals.md) |
 | Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
+| Let the kitchen repair itself, with a regression test each time | [Sous Chef](docs/sous-chef.md) |
 | Run opt-in deterministic GitHub backlog intake with atomic Pass handoff | [Backlog scheduler](docs/backlog-scheduler.md) |
 | Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
 | Register a local repo from Home Head Chef | [Conversational onboarding](docs/tools.md#register-a-project) |
@@ -36,7 +37,7 @@ The evidence below covers the standalone plugin and its individual components. I
 | Verified offline | The Pass: SQLite reservations, dependencies, task leases, reload handoff and recovery. |
 | Verified with local data and fakes | Service: clock calculations, intake decisions, briefings and guarded Slack logic. |
 | Verified with simulated evidence | Product: routing, merge audits, cleanup decisions, read-only adapters and downstream impact detection. |
-| Native smoke test | OpenCode 2.5.1 activation, Head and Sous permission checks and SQLite initialization; OpenCode 2.6.7 packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery. |
+| Native smoke test | OpenCode 2.5.1 activation, Head permission checks and SQLite initialization; OpenCode 2.6.7 packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery. |
 | Tested with a simulated host | Signed approval, Jira scope checks, station handoff, scheduling, uncertain delivery, hold release, durable drift candidates, Slack teardown, opt-in compaction (`autoCompactTokens: 276000`), and Rail projection (orders, live Stations, `escoffier.rail` RPC, TUI and Desktop GUI harnesses with fake transports). |
 | Not verified end to end | Live OpenCode Desktop app rendering and trust-prompt approval, mobile pairing and remote access, live model and cook execution, unattended external jobs, Slack delivery and forge or tracker mutations. |
 | Not activated | GitHub, GitLab, Jira, Slack and optional Kitchen Memory. |

@@ -522,7 +522,7 @@ export async function registerTools({
               ok: false,
               code: "blocked",
               reason: routed?.reason ?? "unroutable_product_areas",
-              nextAction: "Consult sous-chef with curated catalog facts; do not expand scope automatically.",
+              nextAction: "Tell the user which areas the catalog knows; do not expand scope automatically.",
             })
           }
           const oid = input.orderId
@@ -883,7 +883,7 @@ export async function registerTools({
     // 6. pass_settings (Head Chef ONLY; apply requires verified escoffier_consent)
     editor.add({
       name: "pass_settings",
-      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, catalog, jobs, or one station's own rules (station), or turn observe-only stations on (activate), after explicit verified human consent (action='apply').",
+      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, sousChef, catalog, jobs, or one station's own rules (station), or turn observe-only stations on (activate), after explicit verified human consent (action='apply').",
       input: {
         type: "object",
         properties: {
@@ -932,6 +932,10 @@ export async function registerTools({
                     additionalProperties: false,
                   },
                 ],
+              },
+              sousChef: {
+                description: "Station that holds the kitchen's own code (Escoffier). The Sous Chef orders a fix with a regression test there, by itself, for every problem the kitchen runs into. null turns it off.",
+                anyOf: [{ type: "string" }, { type: "null" }],
               },
               catalog: {
                 type: "array",

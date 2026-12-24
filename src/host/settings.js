@@ -27,7 +27,6 @@ export const MAX_CONSENT_SUMMARY_LEN = 2000
 
 export const VALID_MODEL_AGENTS = Object.freeze([
   "head-chef",
-  "sous-chef",
   "chef-de-partie",
   "cook-coder",
   "cook-fixer",
@@ -36,14 +35,14 @@ export const VALID_MODEL_AGENTS = Object.freeze([
   "aboyeur-jira",
 ])
 
-// "cooks" reaches every line cook. Head and Sous are left out, so Head can never rewrite its own rules.
+// "cooks" reaches every line cook. Head is left out, so Head can never rewrite its own rules.
 export const COOK_AGENTS = Object.freeze(["cook-coder", "cook-fixer", "cook-reviewer"])
 export const INSTRUCTION_TARGETS = Object.freeze(["cooks", ...COOK_AGENTS, "chef-de-partie", "explore"])
 export const MAX_INSTRUCTIONS_LEN = 8_000
 
 const VALID_MODEL_AGENT_SET = new Set(VALID_MODEL_AGENTS)
-const SETTINGS_FILE_KEYS = new Set(["models", "instructions", "rail", "compaction"])
-const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "catalog", "jobs", "station", "activate"])
+const SETTINGS_FILE_KEYS = new Set(["models", "instructions", "rail", "compaction", "sousChef"])
+const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "sousChef", "catalog", "jobs", "station", "activate"])
 const POLICY_PATCH_KEYS = new Set(["mode", "memory"])
 const STATION_CHANGE_KEYS = ["id", "patch"]
 
@@ -284,7 +283,7 @@ export function readSettingsFile({ profile, kitchenHome }) {
         ok: true,
         exists: false,
         path: settingsPath,
-        settings: { models: {}, instructions: {}, rail: null, compaction: null },
+        settings: { models: {}, instructions: {}, rail: null, compaction: null, sousChef: null },
       }
     }
     return fileCheck
@@ -307,6 +306,7 @@ export function readSettingsFile({ profile, kitchenHome }) {
       return { ok: false, reason: "invalid_settings_models", path: settingsPath }
     }
     for (const [agentId, ref] of Object.entries(parsed.models)) {
+      if (agentId === "sous-chef") continue // An older version had an agent with this name.
       if (!VALID_MODEL_AGENT_SET.has(agentId)) {
         return { ok: false, reason: "invalid_settings_model_agent", agentId, path: settingsPath }
       }
@@ -344,11 +344,16 @@ export function readSettingsFile({ profile, kitchenHome }) {
     compaction = compCheck.settings
   }
 
+  const sousChef = parsed.sousChef ?? null
+  if (sousChef !== null && !isSafeId(sousChef)) {
+    return { ok: false, reason: "invalid_settings_sous_chef", path: settingsPath }
+  }
+
   return {
     ok: true,
     exists: true,
     path: settingsPath,
-    settings: { models, instructions, rail, compaction },
+    settings: { models, instructions, rail, compaction, sousChef },
   }
 }
 
@@ -649,6 +654,18 @@ export function validateSettingsChanges({
     }
   }
 
+  if (changes.sousChef !== undefined) {
+    if (changes.sousChef !== null) {
+      if (state.policy.profile !== "home") return { ok: false, reason: "sous_chef_is_home_only" }
+      if (!state.policy.stationsById.has(changes.sousChef)) {
+        return { ok: false, reason: "unregistered_station", stationId: changes.sousChef }
+      }
+    }
+    normalized.sousChef = changes.sousChef
+    targets.push("sousChef")
+    summaryParts.push(changes.sousChef ? `sousChef=orders fixes for kitchen problems at station ${changes.sousChef} by itself` : "sousChef=off")
+  }
+
   // 5. station
   if (changes.station !== undefined) {
     if (!hasExactKeys(changes.station, STATION_CHANGE_KEYS)) {
@@ -709,6 +726,7 @@ export function getEffectiveSettings({ state, availableModels = null }) {
     memory: policy.memory,
     rail: { ...policy.rail },
     compaction: policy.compaction ? { ...policy.compaction } : null,
+    sousChef: state.settings?.sousChef ?? null,
     models: { ...(state.settings?.models ?? {}) },
     instructions: { ...(state.settings?.instructions ?? {}) },
     catalog: policy.catalog.map((c) => ({ ...c, requires: [...c.requires] })),
@@ -824,7 +842,8 @@ export async function applySettingsChanges({
     normalized.models !== undefined ||
     normalized.instructions !== undefined ||
     normalized.rail !== undefined ||
-    normalized.compaction !== undefined
+    normalized.compaction !== undefined ||
+    normalized.sousChef !== undefined
 
   if (needsSettingsWrite) {
     const existingRes = readSettingsFile({ profile, kitchenHome })
@@ -878,11 +897,14 @@ export async function applySettingsChanges({
       }
     }
 
+    const nextSousChef = normalized.sousChef !== undefined ? normalized.sousChef : existingRes.settings.sousChef
+
     const toWrite = {}
     if (Object.keys(nextModels).length > 0) toWrite.models = nextModels
     if (Object.keys(nextInstructions).length > 0) toWrite.instructions = nextInstructions
     if (nextRail !== null) toWrite.rail = nextRail
     if (nextCompaction !== null) toWrite.compaction = nextCompaction
+    if (nextSousChef !== null) toWrite.sousChef = nextSousChef
 
     let originalSettingsContent = null
     if (existingRes.exists) {
@@ -912,6 +934,7 @@ export async function applySettingsChanges({
       instructions: nextInstructions,
       rail: nextRail,
       compaction: nextCompactionEffective,
+      sousChef: nextSousChef,
       compactionTouched: normalized.compaction !== undefined,
     }
   }
@@ -1056,6 +1079,7 @@ export async function applySettingsChanges({
       instructions: nextSettingsState.instructions,
       rail: nextSettingsState.rail,
       compaction: nextSettingsState.compaction,
+      sousChef: nextSettingsState.sousChef,
     }
     if (normalized.models !== undefined && state.invalidPersistedModels instanceof Set) {
       for (const agentId of Object.keys(normalized.models)) {

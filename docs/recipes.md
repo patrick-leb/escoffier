@@ -41,7 +41,7 @@ Core ────┐
 Market ──┘
 ```
 
-When all three areas are requested, Core and Market can proceed independently. Website waits for both. Requesting Website alone does not authorize work in Core or Market. Ask Sous Chef to explain any missing dependency before enlarging scope. Use `requires: []` for independent changes. Reject an unknown area or a cycle instead of guessing a route.
+When all three areas are requested, Core and Market can proceed independently. Website waits for both. Requesting Website alone does not authorize work in Core or Market. Ask Head Chef to explain any missing dependency before enlarging scope. Use `requires: []` for independent changes. Reject an unknown area or a cycle instead of guessing a route.
 
 ## Choose an intake mode
 

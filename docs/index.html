@@ -375,9 +375,9 @@
 
               <!-- Head <-> Sous -->
               <g class="wf-edge" data-nodes="head sous">
-                <path d="M604 196H674" stroke="#241C18" stroke-width="2.2" stroke-dasharray="5 4" marker-end="url(#arrowDark)"/>
+                <path d="M674 196H604" stroke="#241C18" stroke-width="2.2" stroke-dasharray="5 4" marker-end="url(#arrowDark)"/>
                 <rect x="610" y="167" width="62" height="20" rx="10" fill="#E3F2EA" stroke="#89C4A4" stroke-width="1.2"/>
-                <text x="641" y="180.5" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#2B674B">Advice</text>
+                <text x="641" y="180.5" text-anchor="middle" font-family="sans-serif" font-size="10.5" font-weight="700" fill="#2B674B">Alerts</text>
               </g>
 
               <!-- Head <-> Pass -->
@@ -454,7 +454,7 @@
               </g>
 
               <!-- NODE 3: SOUS CHEF -->
-              <g class="wf-node" data-role="sous" tabindex="0" role="button" aria-pressed="false" aria-label="Sous Chef. Answers product questions from curated facts with zero tool grants.">
+              <g class="wf-node" data-role="sous" tabindex="0" role="button" aria-pressed="false" aria-label="Sous Chef. Orders a fix with a regression test when the kitchen itself hits a problem.">
                 <rect class="node-ring" x="670" y="148" width="234" height="88" rx="18" fill="none" stroke="transparent" stroke-width="3" opacity="0"/>
                 <rect x="674" y="152" width="226" height="80" rx="15" fill="#FFFDF9" stroke="#241C18" stroke-width="2.2"/>
                 <g transform="translate(686 164)">
@@ -468,8 +468,8 @@
                   <circle cx="30" cy="33" r="1.2" fill="#241C18"/>
                 </g>
                 <text x="748" y="180" font-family="Georgia, serif" font-size="15" font-weight="700" fill="#241C18">Sous Chef</text>
-                <text x="748" y="198" font-family="sans-serif" font-size="11.5" fill="#594A40">Curated product advice</text>
-                <text x="748" y="216" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2B674B">Zero tool grants</text>
+                <text x="748" y="198" font-family="sans-serif" font-size="11.5" fill="#594A40">Repairs the kitchen</text>
+                <text x="748" y="216" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700" fill="#2B674B">Opt-in · fix + test</text>
               </g>
 
               <!-- NODE 4: ABOYEUR -->
@@ -635,7 +635,7 @@
             <div>
               <div class="cast-role">Conversation</div>
               <h3>Head Chef &amp; Sous Chef</h3>
-              <p>Head Chef plans proposals and reads status—never edits code. Sous Chef answers product questions from curated facts with zero tool grants.</p>
+              <p>Head Chef plans proposals and reads status—never edits code. Sous Chef orders a fix with a regression test when the kitchen itself hits a problem, if you turn it on.</p>
             </div>
           </article>
 
@@ -868,8 +868,8 @@
               <li>
                 <span class="check-icon" aria-hidden="true">✓</span>
                 <div>
-                  <strong>Read-only Sous Chef &amp; The Rail:</strong>
-                  <span>Sous Chef has zero tool grants. The Rail uses <code>server-rpc</code> only and cannot approve, dispatch, pause, or mutate ledger state.</span>
+                  <strong>Limited Sous Chef &amp; read-only Rail:</strong>
+                  <span>Sous Chef is off by default, orders one fix at a time and keeps CI, review and sensitive-path stops. The Rail uses <code>server-rpc</code> only and cannot approve, dispatch, pause, or mutate ledger state.</span>
                 </div>
               </li>
               <li>
@@ -906,7 +906,7 @@
                 <span class="check-icon" aria-hidden="true">!</span>
                 <div>
                   <strong>Station leads, line cooks &amp; permissions:</strong>
-                  <span>Loading Escoffier registers coordinators only (<code>head-chef</code> and <code>sous-chef</code>). Real handoffs require separately setting up <code>chef-de-partie</code>, line cooks, and a reviewed permission model at each station.</span>
+                  <span>Loading Escoffier registers the coordinator only (<code>head-chef</code>). Real handoffs require separately setting up <code>chef-de-partie</code>, line cooks, and a reviewed permission model at each station.</span>
                 </div>
               </li>
               <li>
@@ -947,7 +947,7 @@
           <div class="honest-grid">
             <div class="honest-item">
               <strong>Verified offline &amp; native smoke</strong>
-              SQLite Pass ledger, service/product suites, simulated Rail orders &amp; live Stations harnesses, and native smoke tests on OpenCode 2.5.1 (activation, Head/Sous permissions, <code>pass.sqlite</code>) and OpenCode 2.6.7 (<code>escoffier.rail</code> RPC and GUI bundle delivery).
+              SQLite Pass ledger, service/product suites, simulated Rail orders &amp; live Stations harnesses, and native smoke tests on OpenCode 2.5.1 (activation, Head permissions, <code>pass.sqlite</code>) and OpenCode 2.6.7 (<code>escoffier.rail</code> RPC and GUI bundle delivery).
             </div>
             <div class="honest-item">
               <strong>Not verified end to end yet</strong>
@@ -1035,7 +1035,7 @@ ESCOFFIER_PROFILE=home node --test test/integration/native-host.test.mjs</code><
           </div>
           <ul class="onboard-notes">
             <li>Boots a temporary <code>opencode serve</code> on loopback with isolated <code>HOME</code>, XDG, and kitchen directories, then cleans up automatically.</li>
-            <li>Verifies plugin ID <code>escoffier</code> is active, <code>head-chef</code> is primary, <code>sous-chef</code> has zero tool grants, and <code>pass.sqlite</code> initializes. See <a href="https://github.com/patrick-leb/escoffier/blob/main/docs/install.md" target="_blank" rel="noopener noreferrer">Local setup &amp; sandbox</a>.</li>
+            <li>Verifies plugin ID <code>escoffier</code> is active, <code>head-chef</code> is primary, and <code>pass.sqlite</code> initializes. See <a href="https://github.com/patrick-leb/escoffier/blob/main/docs/install.md" target="_blank" rel="noopener noreferrer">Local setup &amp; sandbox</a>.</li>
           </ul>
         </div>
 

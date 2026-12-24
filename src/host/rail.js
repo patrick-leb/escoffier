@@ -589,7 +589,7 @@ function findBoardEntry(index, order, node, since) {
 }
 
 /** Who works in a station session right now, or null when OpenCode does not say in time. */
-async function readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs }) {
+export async function readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs }) {
   let timer
   try {
     const [root, children] = await Promise.race([

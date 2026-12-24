@@ -55,7 +55,7 @@ async function fetchJson(url, password, directory) {
 }
 
 test(
-  "Native OpenCode 2.5.1 host smoke: loads opencode-escoffier in isolated HOME/XDG, verifies head-chef & sous-chef isolation",
+  "Native OpenCode 2.5.1 host smoke: loads opencode-escoffier in isolated HOME/XDG, verifies head-chef isolation",
   { skip: !hasOpenCode251(), timeout: 30_000 },
   async () => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-native-"))
@@ -161,28 +161,17 @@ test(
 
       assert.ok(activePlugin, `escoffier plugin failed to activate. Logs:\n${logs.join("").slice(-1500)}`)
 
-      // Verify head-chef and sous-chef agents registered with deny-all baseline + exact exceptions
+      // Verify head-chef agent registered with deny-all baseline + exact exceptions
       const agentsRes = await fetchJson(
         `http://127.0.0.1:${port}/api/agent?directory=${dirQ}`,
         password,
         realProjectDir,
       )
       const head = (agentsRes.data || []).find((a) => a.id === "head-chef")
-      const sous = (agentsRes.data || []).find((a) => a.id === "sous-chef")
       assert.ok(head, "head-chef agent must be registered")
-      assert.ok(sous, "sous-chef agent must be registered")
       assert.equal(head.mode, "primary")
-      assert.equal(sous.mode, "subagent")
 
-      // Verify leading deny-all and zero allow rules after deny-all for sous-chef
-      const sousDenyIdx = sous.permissions.findLastIndex(
-        (r) => r.action === "*" && r.resource === "*" && r.effect === "deny",
-      )
-      assert.ok(sousDenyIdx >= 0, "sous-chef must have deny-all rule")
-      const sousAfterDeny = sous.permissions.slice(sousDenyIdx + 1).filter((r) => r.effect !== "deny")
-      assert.equal(sousAfterDeny.length, 0, "sous-chef must have ZERO allow exceptions")
-
-      // Verify head-chef allows ONLY exact 8 pass tools + subagent:sous-chef after deny-all
+      // Verify head-chef allows ONLY exact 8 pass tools after deny-all
       const headDenyIdx = head.permissions.findLastIndex(
         (r) => r.action === "*" && r.resource === "*" && r.effect === "deny",
       )
@@ -201,7 +190,6 @@ test(
         "pass_schedule:*",
         "pass_settings:*",
         "pass_status:*",
-        "subagent:sous-chef",
       ])
 
       // Verify Pass SQLite DB was created strictly inside isolated kitchenHome

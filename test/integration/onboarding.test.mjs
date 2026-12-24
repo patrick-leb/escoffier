@@ -342,18 +342,15 @@ export default Plugin.define({
       const regTool = report.passTools.find((t) => t.name === "pass_register_project" || t.id === "pass_register_project")
       assertRegisterProjectSchema(regTool)
 
-      // 2. Verify native /api/agent permissions for head-chef & sous-chef
+      // 2. Verify native /api/agent permissions for head-chef
       const agentsRes = await fetchJson(
         `http://127.0.0.1:${port}/api/agent?directory=${dirQ}`,
         password,
         realHq,
       )
       const head = (agentsRes.data || []).find((a) => a.id === "head-chef")
-      const sous = (agentsRes.data || []).find((a) => a.id === "sous-chef")
       assert.ok(head, "head-chef agent must be registered")
-      assert.ok(sous, "sous-chef agent must be registered")
       assert.equal(head.mode, "primary")
-      assert.equal(sous.mode, "subagent")
 
       const headPerms = summarizePermissionsAfterDenyAll(head.permissions)
       assert.deepEqual(headPerms.allowed, [
@@ -365,15 +362,11 @@ export default Plugin.define({
         "pass_schedule:*",
         "pass_settings:*",
         "pass_status:*",
-        "subagent:sous-chef",
       ])
       assert.ok(
         headPerms.asked.includes("escoffier_register_project:*"),
         `head-chef must require interactive ask for escoffier_register_project, got ${JSON.stringify(headPerms.asked)}`,
       )
-
-      const sousPerms = summarizePermissionsAfterDenyAll(sous.permissions)
-      assert.deepEqual(sousPerms.allowed, [], "sous-chef must have ZERO allow exceptions")
 
       // 3. Verify Pass DB stays strictly inside isolated kitchenHome and no premature registration exists
       const profileDir = path.join(realKitchenHome, "escoffier", "home")
@@ -471,8 +464,6 @@ test("Simulated Home HQ observe-mode onboarding: denies unconfirmed/non-head cal
       edit: {},
     })
     assert.deepEqual(Object.keys(headTools).sort(), ["pass_register_project", "pass_status"])
-    const sousTools = rejectCtx.__test.runContextHooks("sous-chef", { pass_register_project: {}, pass_status: {} })
-    assert.deepEqual(Object.keys(sousTools), [])
     const stationTools = rejectCtx.__test.runContextHooks("chef-de-partie", {
       pass_register_project: {},
       pass_report: {},
