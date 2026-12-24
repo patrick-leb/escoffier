@@ -19,7 +19,7 @@ export interface OrderDetailProps {
 function nodeStateColor(state: string, colors: ReturnType<typeof resolveRailTheme>) {
   const s = String(state || "").toLowerCase()
   if (s.includes("fail") || s.includes("block") || s.includes("error")) return colors.error
-  if (s.includes("approv") || s.includes("wait") || s.includes("hold")) return colors.warning
+  if (s.includes("approv") || s.includes("wait") || s.includes("hold") || s.includes("no news")) return colors.warning
   if (s.includes("done") || s.includes("serv") || s.includes("complete")) return colors.success
   if (s.includes("cook") || s.includes("run") || s.includes("active") || s.includes("claim")) {
     return colors.info

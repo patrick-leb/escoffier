@@ -1,6 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  formatAssignmentStatus,
+  isQuietAssignment,
+  RAIL_QUIET_MS,
   DEFAULT_RAIL_SETTINGS,
   RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
@@ -638,4 +641,13 @@ test("viewport-following scroll helpers keep selected item in view across naviga
     scrollTop: 6,
   })
   assert.equal(sbFallback.scrollTop, 6)
+})
+
+test("station assignments say when nobody has picked work up and when a cook has gone quiet", () => {
+  const running = { status: "running", updatedAt: 1000 }
+  assert.equal(formatAssignmentStatus({ status: "reserved", updatedAt: 1000 }, 1000 + RAIL_QUIET_MS), "Waiting for a cook")
+  assert.equal(formatAssignmentStatus(running, 1000 + RAIL_QUIET_MS - 1), "Cooking")
+  assert.equal(formatAssignmentStatus(running, 1000 + RAIL_QUIET_MS), "Running, no news for 2h")
+  assert.equal(isQuietAssignment({ status: "running", updatedAt: null }, 1e15), false)
+  assert.equal(isQuietAssignment({ status: "held", updatedAt: 1000 }, 1e15), false)
 })

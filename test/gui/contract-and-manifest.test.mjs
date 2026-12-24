@@ -10,6 +10,7 @@ import {
   RAIL_COLUMNS,
   RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
+  RAIL_QUIET_MS,
   RAIL_RPC_ID,
   RAIL_RPC_METHOD,
   RAIL_STATION_STATUSES,
@@ -25,6 +26,9 @@ import {
   summarizeStations,
   workspaceLabel,
 } from "../../src/gui/contract.ts"
+
+import { RAIL_QUIET_MS as SERVER_QUIET_MS } from "../../src/rail/settings.js"
+import { RAIL_QUIET_MS as TUI_QUIET_MS } from "../../src/tui/model.js"
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const GUI_DIR = resolve(__dirname, "../../src/gui")
@@ -63,6 +67,8 @@ test("RPC contract constants match the server RailRpc specification", () => {
   assert.equal(RAIL_RPC_METHOD, "snapshot")
   assert.equal(RAIL_PAGE_SIZE, 60)
   assert.equal(RAIL_MAX_STATIONS, 256)
+  assert.equal(RAIL_QUIET_MS, SERVER_QUIET_MS)
+  assert.equal(TUI_QUIET_MS, SERVER_QUIET_MS)
   assert.deepEqual(RAIL_COLUMNS, ["orders", "cooking", "served"])
 
   assert.deepEqual(buildSnapshotInput("", 0), { query: "", offset: 0 })

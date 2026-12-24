@@ -1,6 +1,7 @@
 export const RAIL_PAGE_SIZE = 60
 export const RAIL_MAX_QUERY_LENGTH = 256
 export const RAIL_MAX_STATIONS = 256
+export const RAIL_QUIET_MS = 2 * 60 * 60 * 1000
 export const RAIL_STATIONS_CAP_NOTICE = "Showing first 256 stations; more may exist"
 
 export const RAIL_COLUMNS = Object.freeze(["orders", "cooking", "served"])
@@ -33,7 +34,7 @@ export const STATION_STATUS_LABELS = Object.freeze({
 export const ASSIGNMENT_STATUS_LABELS = Object.freeze({
   running: "Cooking",
   leased: "Leased",
-  reserved: "Reserved",
+  reserved: "Waiting for a cook",
   held: "Held",
   uncertain: "Uncertain",
   failed: "Failed",
@@ -699,6 +700,21 @@ export function formatElapsed(timestampMs, nowMs = Date.now()) {
   const days = Math.floor(hours / 24)
   const remHours = hours % 24
   return remHours > 0 ? `${days}d ${remHours}h` : `${days}d`
+}
+
+export function isQuietAssignment(assignment, asOfMs) {
+  return (
+    assignment?.status === "running" &&
+    assignment.updatedAt !== null &&
+    asOfMs - assignment.updatedAt >= RAIL_QUIET_MS
+  )
+}
+
+export function formatAssignmentStatus(assignment, asOfMs) {
+  if (isQuietAssignment(assignment, asOfMs)) {
+    return `Running, no news for ${formatElapsed(assignment.updatedAt, asOfMs)}`
+  }
+  return ASSIGNMENT_STATUS_LABELS[assignment.status] ?? assignment.status
 }
 
 export function formatTimestamp(timestampMs) {

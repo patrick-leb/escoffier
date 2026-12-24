@@ -131,15 +131,28 @@ test("lifecycle transitions, terminal holds, and truthful agent binding", async 
 
   const task = await run("reserve", { now: 1100, ...slot("n1", "ord-1", 2) })
   snap = await projectRail({ pass, now: 1105 })
-  assert.equal(snap.cards[0].column, "cooking")
-  assert.equal(snap.cards[0].stage, "reserved")
-  assert.equal(snap.cards[0].agent, "chef-de-partie")
+  // A held slot nobody has picked up is not work in progress
+  assert.deepEqual(snap.counts, { orders: 1, cooking: 0, served: 0 })
+  assert.equal(snap.cards[0].column, "orders")
+  assert.equal(snap.cards[0].stage, "waiting for a cook")
+  assert.equal(snap.cards[0].agent, null)
+  assert.equal(snap.stations[0].status, "queued")
+  assert.equal(snap.stations[0].activeCount, 1)
+  assert.equal(snap.stations[0].active[0].status, "reserved")
+  assert.equal(snap.stations[0].active[0].agent, null)
+  for (const query of ["waiting for a cook", "orders"]) {
+    const found = await projectRail({ pass, now: 1105, query })
+    assert.deepEqual(found.counts, { orders: 1, cooking: 0, served: 0 })
+    assert.equal(found.total, 1)
+  }
   assert.equal(snap.cards[0].updatedAt, 1100)
-  assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "reserved" }])
+  assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "waiting for a cook" }])
 
   await run("lease", { now: 1200, ...worker, target: "core", ttl: 500 })
   snap = await projectRail({ pass, now: 1205 })
+  assert.equal(snap.cards[0].column, "cooking")
   assert.equal(snap.cards[0].stage, "leased")
+  assert.equal(snap.cards[0].agent, "chef-de-partie")
   assert.equal(snap.cards[0].updatedAt, 1200)
   assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "leased" }])
 
@@ -167,6 +180,115 @@ test("lifecycle transitions, terminal holds, and truthful agent binding", async 
   assert.equal(snap.cards[0].stage, "report delivered")
   assert.equal(snap.cards[0].updatedAt, 1500)
   assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "done" }])
+})
+
+const MINUTE = HOUR / 60
+
+async function sendNode(run, orderId, nodeId, station, now) {
+  const task = await run("reserve", { now, ...slot(nodeId, orderId, 100) })
+  await run("lease", { now, ...worker, target: station, ttl: 100 })
+  await run("settle", { now, ...settle(task.id, "sent", 1) })
+  return task
+}
+
+const cookReport = (taskId, reportedAt) => ({
+  now: reportedAt,
+  space: "delivery",
+  key: taskId,
+  version: 0,
+  data: { taskId, outcome: "claimed", reportedAt },
+})
+
+test("running work with no news for exactly two hours is hinted as quiet, never failed", async (t) => {
+  const { pass, run } = await fixture(t)
+  await run("submit", { now: 1000, ...order("ord-q", node("n1", [], "core", "direct:q-n1")) })
+  const task = await sendNode(run, "ord-q", "n1", "core", 1000)
+  const before = await pass.read()
+
+  let snap = await projectRail({ pass, now: 1000 + 2 * HOUR - 1 })
+  assert.equal(snap.cards[0].stage, "running")
+  assert.equal(snap.cards[0].nodes[0].state, "sent")
+
+  snap = await projectRail({ pass, now: 1000 + 2 * HOUR })
+  assert.equal(snap.cards[0].stage, "running, no news for 2h")
+  assert.equal(snap.cards[0].nodes[0].state, "running, no news for 2h")
+  assert.equal(snap.cards[0].column, "cooking")
+  assert.equal(snap.cards[0].blocked, false)
+  assert.equal(snap.stations[0].status, "cooking")
+  assert.equal(snap.stations[0].active[0].status, "running")
+  assert.deepEqual(await pass.read(), before)
+
+  assert.equal((await projectRail({ pass, now: 1000 + 50 * HOUR })).cards[0].stage, "running, no news for 2d")
+
+  // A cook's report is news even though it does not touch the order
+  await run("put", cookReport(task.id, 1000 + HOUR))
+  snap = await projectRail({ pass, now: 1000 + 3 * HOUR - 1 })
+  assert.equal(snap.cards[0].stage, "running")
+  assert.equal(snap.stations[0].active[0].updatedAt, 1000 + HOUR)
+  snap = await projectRail({ pass, now: 1000 + 3 * HOUR })
+  assert.equal(snap.cards[0].stage, "running, no news for 2h")
+})
+
+test("a running node without timestamps is never called quiet", async () => {
+  const pass = {
+    read: async () => ({
+      orders: [{ id: "old", createdAt: 5, nodes: [{ id: "n1", station: "core", state: "reserved", held: true }] }],
+      tasks: [{ id: "dispatch:old:n1", kind: "station", state: "sent", payload: { orderId: "old", nodeId: "n1" } }],
+      records: [{ space: "delivery", key: "dispatch:old:n1", data: { reportedAt: "yesterday" } }],
+    }),
+  }
+  const snap = await projectRail({ pass, now: 100 * HOUR })
+  assert.equal(snap.cards[0].stage, "running")
+  assert.equal(snap.stations[0].active[0].updatedAt, null)
+})
+
+test("one started node puts a multi-node order in Cooking; silence is judged per node", async (t) => {
+  const { pass, run } = await fixture(t)
+  await run("submit", {
+    now: 1000,
+    ...order("ord-m", node("n1", [], "core", "direct:m-n1"), node("n2", [], "web", "direct:m-n2")),
+  })
+  await run("reserve", { now: 1001, ...slot("n1", "ord-m", 5) })
+  let snap = await projectRail({ pass, now: 1002 })
+  assert.equal(snap.cards[0].column, "orders")
+  assert.equal(snap.cards[0].stage, "waiting for a cook")
+
+  await sendNode(run, "ord-m", "n2", "web", 1003)
+  snap = await projectRail({ pass, now: 1004 })
+  assert.equal(snap.cards[0].column, "cooking")
+  assert.equal(snap.cards[0].stage, "running")
+
+  await run("lease", { now: 1005, ...worker, target: "core", ttl: 100 })
+  const n1 = "dispatch:ord-m:n1"
+  await run("settle", { now: 1005, ...settle(n1, "sent", 1) })
+  await run("put", cookReport(n1, 1005 + 2 * HOUR))
+  snap = await projectRail({ pass, now: 1005 + 2 * HOUR + MINUTE })
+  assert.equal(snap.cards[0].stage, "running")
+  assert.deepEqual(snap.cards[0].nodes.map((n) => n.state), ["sent", "running, no news for 2h"])
+})
+
+test("an order that has started and now waits for a cook stays in Cooking without a chef", async (t) => {
+  const { pass, run } = await fixture(t)
+  await run("put", {
+    space: "binding",
+    key: "core",
+    version: 0,
+    data: { key: "core", status: "ready", agent: "chef-de-partie" },
+  })
+  await run("submit", {
+    now: 1000,
+    ...order("ord-half", node("n1", [], "core", "direct:h-n1"), node("n2", ["n1"], "core", "direct:h-n2")),
+  })
+  const first = await sendNode(run, "ord-half", "n1", "core", 1000)
+  await run("finish", { now: 1010, taskId: first.id, state: "done", result: {} })
+  await run("reserve", { now: 1020, ...slot("n2", "ord-half", 5) })
+  const [card] = (await projectRail({ pass, now: 1030 })).cards
+  assert.equal(card.column, "cooking")
+  await run("release", { now: 1040, orderId: "ord-half", nodeId: "n1" })
+  const [waiting] = (await projectRail({ pass, now: 1050 })).cards
+  assert.equal(waiting.column, "cooking")
+  assert.equal(waiting.stage, "waiting for a cook")
+  assert.equal(waiting.agent, null)
 })
 
 test("failed and uncertain orders are blocked and never silently served", async (t) => {
@@ -519,7 +641,7 @@ test("max 60 cards per page, balanced live board first page, deterministic pagin
   for (let i = 1; i <= 25; i++) {
     const id = `ord-c-${String(i).padStart(2, "0")}`
     await run("submit", { now: base + 100 + i, ...order(id, node("n1", [], "web", `direct:${id}`)) })
-    await run("reserve", { now: base + 200 + i, ...slot("n1", id, 100) })
+    await sendNode(run, id, "n1", "web", base + 200 + i)
   }
   for (let i = 1; i <= 35; i++) {
     const id = `ord-s-${String(i).padStart(2, "0")}`
@@ -578,7 +700,7 @@ test("balanced live board redistributes unused quota when one column is small", 
   for (let i = 1; i <= 40; i++) {
     const id = `big-c-${String(i).padStart(2, "0")}`
     await run("submit", { now: base + 100 + i, ...order(id, node("n1", [], "web", `direct:${id}`)) })
-    await run("reserve", { now: base + 200 + i, ...slot("n1", id, 100) })
+    await sendNode(run, id, "n1", "web", base + 200 + i)
   }
   for (let i = 1; i <= 40; i++) {
     const id = `big-s-${String(i).padStart(2, "0")}`
@@ -784,9 +906,9 @@ test("regression: showAgent=false suppresses binding identity in actual output (
   })
 
   await run("submit", { now: base + 10, ...order("ord-active", node("n1", [], "core", "direct:ord-active")) })
-  await run("reserve", { now: base + 11, ...slot("n1", "ord-active", 2) })
+  await sendNode(run, "ord-active", "n1", "core", base + 11)
   await run("submit", { now: base + 12, ...order("ord-custom", node("n1", [], "custom-st", "direct:ord-custom")) })
-  await run("reserve", { now: base + 13, ...slot("n1", "ord-custom", 2) })
+  await sendNode(run, "ord-custom", "n1", "custom-st", base + 13)
 
   await run("put", {
     now: base + 14,
@@ -911,6 +1033,6 @@ test("regression: retired/unregistered stations are excluded when registry is pr
   // Stations bounded cleanly to 256 without throwing, active station prioritized first, retired station excluded
   assert.equal(snap.stations.length, 256)
   assert.equal(snap.stations[0].id, "z-active")
-  assert.equal(snap.stations[0].status, "cooking")
+  assert.equal(snap.stations[0].status, "queued")
   assert.equal(snap.stations.some((s) => s.id === "retired-st"), false, "retired station must be excluded")
 })

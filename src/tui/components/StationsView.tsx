@@ -1,15 +1,16 @@
 import { For, Show, createEffect, createMemo, onCleanup } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
-  ASSIGNMENT_STATUS_LABELS,
   RAIL_STATION_FILTERS,
   RAIL_STATIONS_CAP_NOTICE,
   STATION_STATUS_LABELS,
   filterStations,
+  formatAssignmentStatus,
   formatCapacity,
   formatCapacityPips,
   formatElapsed,
   formatStationCount,
+  isQuietAssignment,
   resolveRailTheme,
   scrollContainerToItem,
   summarizeStations,
@@ -331,10 +332,11 @@ export function StationsView(props: StationsViewProps) {
                         <box flexDirection="column" gap={0} paddingTop={0}>
                           <For each={station.active}>
                             {(assignment) => {
-                              const assignLabel = () =>
-                                ASSIGNMENT_STATUS_LABELS[
-                                  assignment.status as keyof typeof ASSIGNMENT_STATUS_LABELS
-                                ] ?? assignment.status
+                              const assignLabel = () => formatAssignmentStatus(assignment, props.asOf)
+                              const assignColor = () =>
+                                isQuietAssignment(assignment, props.asOf)
+                                  ? colors().warning
+                                  : assignmentStatusColor(assignment.status, colors())
                               const assignApproval = () =>
                                 Boolean(props.settings?.highlightApprovals ?? true) &&
                                 Boolean(assignment.needsApproval)
@@ -345,7 +347,7 @@ export function StationsView(props: StationsViewProps) {
                                   : "order updated unknown"
                               }
                               const chefLabel = () => {
-                                if (props.settings?.showAgent === false) return ""
+                                if (props.settings?.showAgent === false || assignment.status === "reserved") return ""
                                 return assignment.agent ?? "agent unknown"
                               }
 
@@ -356,7 +358,7 @@ export function StationsView(props: StationsViewProps) {
                                       {`• ${truncateText(assignment.orderId, Math.max(10, Math.floor(innerW() * 0.3)))}`}
                                     </text>
                                     <text fg={colors().textMuted}>{`· ${assignment.nodeId}`}</text>
-                                    <text fg={assignmentStatusColor(assignment.status, colors())}>
+                                    <text fg={assignColor()}>
                                       {`[${assignLabel()}]`}
                                     </text>
                                     <Show when={chefLabel().length > 0}>

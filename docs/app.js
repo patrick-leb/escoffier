@@ -281,10 +281,10 @@ export default createEscoffierPlugin({ profile: "home", verifyConsent })`,
 Reserved → Station demo owns slot 1/1 and a dispatch exists.
 Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
       rail: {
-        orders: [],
-        cooking: [{ id: "o1", node: "n1", stage: "reserved", station: "demo", approval: false }],
+        orders: [{ id: "o1", node: "n1", stage: "waiting for a cook", station: "demo", approval: false }],
+        cooking: [],
         served: [],
-        note: "Card o1 moves from Orders into Cooking as soon as The Pass reserves a slot. The Rail refreshes safely on its configured interval (default 10s)."
+        note: "Card o1 stays in Orders while its slot waits for a cook, and moves into Cooking when a cook picks it up. The Rail refreshes safely on its configured interval (default 10s)."
       }
     },
     {

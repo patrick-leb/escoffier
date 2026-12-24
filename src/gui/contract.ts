@@ -3,6 +3,8 @@ export const RAIL_RPC_METHOD = "snapshot"
 export const RAIL_PAGE_SIZE = 60
 export const RAIL_MAX_STATIONS = 256
 
+export const RAIL_QUIET_MS = 2 * 60 * 60 * 1000
+
 export const RAIL_COLUMNS = ["orders", "cooking", "served"] as const
 export type RailColumn = (typeof RAIL_COLUMNS)[number]
 
@@ -377,6 +379,14 @@ export function formatElapsed(timestampMs: number | null, nowMs: number): string
   if (hours < 24) return remMins > 0 ? `${hours}h ${remMins}m` : `${hours}h`
   const days = Math.floor(hours / 24)
   return `${days}d`
+}
+
+export function isQuietAssignment(assignment: RailStationAssignment, asOfMs: number): boolean {
+  return (
+    assignment.status === "running" &&
+    assignment.updatedAt !== null &&
+    asOfMs - assignment.updatedAt >= RAIL_QUIET_MS
+  )
 }
 
 export function formatFreshness(asOfMs: number | null, nowMs: number): string {

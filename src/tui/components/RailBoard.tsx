@@ -540,7 +540,7 @@ export function RailBoard(props: RailBoardProps) {
 
         <box flexDirection="row" gap={1}>
           <text fg={colors().textMuted}>
-            {truncateText(card.stage, Math.max(8, innerWidth - 4))}
+            {truncateText(card.stage, highlightApproval() || card.blocked ? Math.max(8, innerWidth - 4) : innerWidth)}
           </text>
           <Show when={highlightApproval()}>
             <text fg={colors().warning}>▲ APPROVAL</text>

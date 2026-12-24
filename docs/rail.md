@@ -36,9 +36,13 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 
 | Column | Stages |
 |---|---|
-| `orders` | `awaiting-approval`, `queued` |
-| `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `reserved`, `waiting` |
+| `orders` | `awaiting-approval`, `waiting for a cook`, `queued` |
+| `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting` |
 | `served` | `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
+
+**Waiting for a cook.** An order whose slot is held but which no cook has picked up stays in `orders`, without a chef's name. It moves to `cooking` as soon as any of its nodes has really started. If a later node then waits for a cook, the order stays in `cooking`.
+
+**Running, no news.** After two hours without news, `running` becomes, for example, `running, no news for 3h`. News is a change to the order or a report from its cook. This is a hint only: it does not prove that the cook stopped, it changes no stored state, and the order never moves to `failed` because of it. In an order with several running nodes, the card shows it only when all of them are quiet; each node shows its own silence. An order without timestamps is never marked.
 
 Selecting a card opens a read-only detail view limited strictly to the Rail privacy contract:
 
@@ -53,7 +57,7 @@ Display options only control presentation of those fields: `showAgent` toggles t
 The `escoffier.rail` snapshot also projects a read-only `stations` inventory seeded from validated policy and manifests (including idle stations). In **OpenCode Desktop (GUI)**, open it via the **Stations** tab (`Stations (N)` or `Stations (256+)`), the sidebar **Stations** button, or the **Escoffier: Open Stations** command, and filter by **All**, **In Pass** or **Pass idle**. In **OpenCode Terminal (TUI)**, run `/stations` or `/rail stations`, press `Tab` or `s` inside `/rail` to switch between **Orders** and **Stations**, and filter with `f` or `1` / `2` / `3` (`All`, `In Pass`, `Pass idle`).
 
 - **Station statuses:** `blocked`, `cooking`, `held`, `queued`, `idle` (sorted by urgency, then station ID).
-- **Queued semantics (`in Pass`):** Stations with queued Pass work and no active cooking or slot reservations report status `queued` (`activeCount: 0`, `queuedCount > 0`). They appear under **In Pass** and are summarized in the sidebar as **`in Pass`** (not `reserved`). Occupancy and `Pass idle` status reflect Pass ledger reservations and queued work only, not board-wide availability.
+- **Queued semantics (`in Pass`):** Stations with queued Pass work, or with slots held only for work no cook has picked up, report status `queued`. Held slots still count in `activeCount`, and that work reads **Waiting for a cook**. They appear under **In Pass** and are summarized in the sidebar as **`in Pass`** (not `reserved`). Occupancy and `Pass idle` status reflect Pass ledger reservations and queued work only, not board-wide availability.
 - **256-station cap:** Snapshots return at most **256 stations** (`RAIL_MAX_STATIONS = 256`). When 256 stations are returned, both Desktop GUI and Terminal TUI display bounded counts (`256+`, `first 256` / `shown`) and an explicit cap notice (`Showing first 256 stations; more may exist`) across the sidebar, Stations tab label, summary counts, filter controls and empty-filter messages so bounded inventory is never presented as an exact total.
 - **Station fields:** `id`, `status`, `agent` (nullable), `capacity` (nullable), `activeCount`, `queuedCount`, `needsApproval`, `blocked` and `active` assignments (`{orderId, nodeId, status, agent, updatedAt, needsApproval, blocked}`).
 - **Home Head Chef observe-only registrations:** Projects added through Home Head Chef conversational onboarding (see [Register a project](tools.md#register-a-project)) appear in **Stations** on the next live refresh without a restart, with `capacity` left `null`. They remain persistent local observe-only metadata under the same privacy and read-only contract—no permissions granted, no automatic dispatch, and no edits to the target repository.

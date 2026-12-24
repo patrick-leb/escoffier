@@ -1,8 +1,9 @@
-import { RAIL_PUBLIC_ROLES } from "./settings.js"
+import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const APPROVED_PUBLIC_ROLES = new Set(RAIL_PUBLIC_ROLES)
 const MS_PER_HOUR = 60 * 60 * 1000
+const WAITING_FOR_COOK = "waiting for a cook"
 const COLUMN_RANK = { orders: 0, cooking: 1, served: 2 }
 const STATION_STATUS_RANK = { blocked: 0, cooking: 1, held: 2, queued: 3, idle: 4 }
 const ASSIGNMENT_STATUS_RANK = {
@@ -117,6 +118,27 @@ function indexStationTasks(tasks) {
   return byKey
 }
 
+function indexReportTimes(records) {
+  const byTask = new Map()
+  for (const record of records) {
+    if (!isPlainObject(record) || record.space !== "delivery") continue
+    if (isReliableTimestamp(record.data?.reportedAt)) byTask.set(record.key, record.data.reportedAt)
+  }
+  return byTask
+}
+
+function lastNewsAt(order, node, reportTimes) {
+  const times = [order.updatedAt, reportTimes.get(`dispatch:${order.id}:${node.id}`)].filter(isReliableTimestamp)
+  return times.length > 0 ? Math.max(...times) : null
+}
+
+// A hint only: silence does not prove that the cook stopped.
+function runningLabel(newsAt, asOf) {
+  if (newsAt === null || asOf - newsAt < RAIL_QUIET_MS) return "running"
+  const hours = Math.floor((asOf - newsAt) / MS_PER_HOUR)
+  return `running, no news for ${hours < 24 ? `${hours}h` : `${Math.floor(hours / 24)}d`}`
+}
+
 function indexStationAgents(records) {
   const byStation = new Map()
   for (const record of records) {
@@ -197,7 +219,7 @@ function resolveOrderAgent(projectedNodes, stationAgents) {
   const allStations = new Set()
   for (const node of projectedNodes) {
     allStations.add(node.station)
-    if (node.state !== "done" && node.state !== "waiting") {
+    if (node.state !== "done" && node.state !== "waiting" && node.state !== "reserved") {
       activeStations.add(node.station)
     }
   }
@@ -215,6 +237,9 @@ function resolveOrderAgent(projectedNodes, stationAgents) {
     const activeAgent = pickSingleAgent(activeStations)
     if (activeAgent) return activeAgent
   }
+
+  // Work nobody has started must not look like a chef is on it.
+  if (activeStations.size === 0 && projectedNodes.some((n) => n.state !== "done")) return null
 
   if (allStations.size > 0) {
     const boundAgents = new Set()
@@ -241,7 +266,7 @@ function projectNodeState(node, task) {
   return "waiting"
 }
 
-function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds) {
+function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds, reportTimes, asOf) {
   if (!isPlainObject(order) || !isSafeSlug(order.id)) return null
   if (!Array.isArray(order.nodes) || order.nodes.length === 0) return null
 
@@ -249,7 +274,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const projectedNodes = []
   let hasHeld = false
   let allRawDone = true
-  let allRawWaiting = true
+  let noneStarted = true
+  const sentNewsAt = []
 
   for (const node of order.nodes) {
     if (!isPlainObject(node) || !isSafeSlug(node.id) || !isSafeSlug(node.station)) return null
@@ -262,7 +288,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
 
     if (node.held === true) hasHeld = true
     if (node.state !== "done") allRawDone = false
-    if (node.state !== "waiting" || node.held === true) allRawWaiting = false
+    if (state === "sent") sentNewsAt.push(lastNewsAt(order, node, reportTimes))
+    if (state !== "reserved" && (node.state !== "waiting" || node.held === true)) noneStarted = false
   }
 
   const needsApproval = pendingApprovalOrderIds.has(order.id)
@@ -279,18 +306,22 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
       ? "report delivered"
       : "served"
-  } else if (allRawWaiting && !hasFailed && !hasUncertain) {
+  } else if (noneStarted && !hasFailed && !hasUncertain) {
     column = "orders"
-    stage = needsApproval ? "awaiting-approval" : "queued"
+    if (needsApproval) stage = "awaiting-approval"
+    else stage = projectedNodes.some((n) => n.state === "reserved") ? WAITING_FOR_COOK : "queued"
   } else {
     column = "cooking"
     if (hasFailed) stage = "failed"
     else if (hasUncertain) stage = "uncertain"
     else if (needsApproval) stage = "awaiting-approval"
     else if (allRawDone && hasHeld) stage = "held"
-    else if (projectedNodes.some((n) => n.state === "sent")) stage = "running"
+    else if (sentNewsAt.length > 0) {
+      // The card goes quiet only when every running node has; each node still shows its own silence.
+      stage = runningLabel(sentNewsAt.includes(null) ? null : Math.max(...sentNewsAt), asOf)
+    }
     else if (projectedNodes.some((n) => n.state === "leased")) stage = "leased"
-    else if (projectedNodes.some((n) => n.state === "reserved")) stage = "reserved"
+    else if (projectedNodes.some((n) => n.state === "reserved")) stage = WAITING_FOR_COOK
     else stage = "waiting"
   }
 
@@ -308,7 +339,12 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     updatedAt,
     needsApproval,
     blocked,
-    nodes: projectedNodes,
+    nodes: projectedNodes.map((n) => {
+      if (n.state === "reserved") return { ...n, state: WAITING_FOR_COOK }
+      if (n.state !== "sent") return n
+      const label = runningLabel(lastNewsAt(order, n, reportTimes), asOf)
+      return label === "running" ? n : { ...n, state: label }
+    }),
   }
 }
 
@@ -471,6 +507,7 @@ function projectStations({
   stationTasks,
   stationAgents,
   pendingApprovalOrderIds,
+  reportTimes,
 }) {
   const stationMap = new Map()
 
@@ -528,8 +565,9 @@ function projectStations({
           orderId: order.id,
           nodeId: node.id,
           status,
-          agent: stationAgents.get(node.station) ?? null,
-          updatedAt: orderUpdatedAt,
+          agent: status === "reserved" ? null : stationAgents.get(node.station) ?? null,
+          // Views judge silence from this, so running work carries its latest news.
+          updatedAt: status === "running" ? lastNewsAt(order, node, reportTimes) : orderUpdatedAt,
           needsApproval: orderNeedsApproval,
           blocked,
         })
@@ -563,15 +601,13 @@ function projectStations({
     const active = entry.active.slice(0, MAX_RAIL_STATION_ACTIVE)
     const activeCount = entry.active.length
     const blocked = entry.active.some((item) => item.blocked)
-    const hasCooking = entry.active.some(
-      (item) => item.status === "running" || item.status === "leased" || item.status === "reserved",
-    )
+    const hasCooking = entry.active.some((item) => item.status === "running" || item.status === "leased")
 
     let status
     if (blocked) status = "blocked"
     else if (hasCooking) status = "cooking"
-    else if (activeCount > 0) status = "held"
-    else if (entry.queuedCount > 0) status = "queued"
+    else if (entry.active.some((item) => item.status === "held")) status = "held"
+    else if (activeCount > 0 || entry.queuedCount > 0) status = "queued"
     else status = "idle"
 
     projected.push({
@@ -629,6 +665,7 @@ export async function projectRail({
 
   const stationTasks = indexStationTasks(tasks)
   const stationAgents = validatedSettings.showAgent ? indexStationAgents(records) : new Map()
+  const reportTimes = indexReportTimes(records)
   const { pendingOrderProposals, pendingApprovalOrderIds } = collectPendingDecisions(records, asOf)
 
   const allCards = []
@@ -637,7 +674,14 @@ export async function projectRail({
 
   for (const order of orders) {
     if (!isPlainObject(order) || !isSafeSlug(order.id) || submittedOrderIds.has(order.id)) continue
-    const card = projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds)
+    const card = projectSubmittedOrder(
+      order,
+      stationTasks,
+      stationAgents,
+      pendingApprovalOrderIds,
+      reportTimes,
+      asOf,
+    )
     if (!card) continue
     submittedOrderIds.add(card.id)
     validOrders.push(order)
@@ -657,6 +701,7 @@ export async function projectRail({
     stationTasks,
     stationAgents,
     pendingApprovalOrderIds,
+    reportTimes,
   })
 
   const isHistory = trimmedQuery !== ""

@@ -8,6 +8,7 @@ import {
   formatElapsed,
   formatFreshness,
   formatOrderUpdated,
+  isQuietAssignment,
   summarizeStations,
   workspaceLabel,
 } from "./contract.ts"
@@ -115,7 +116,7 @@ const ASSIGNMENT_STATUS_META: Record<
 > = {
   running: { label: "Cooking", badge: "accent", dotColor: "accent" },
   leased: { label: "Leased", badge: "accent", dotColor: "accent" },
-  reserved: { label: "Reserved", badge: "neutral", dotColor: "icon-weak" },
+  reserved: { label: "Waiting for a cook", badge: "neutral", dotColor: "icon-weak" },
   held: { label: "Held", badge: "warning", dotColor: "status-warning" },
   uncertain: { label: "Uncertain", badge: "warning", dotColor: "status-warning" },
   failed: { label: "Failed", badge: "danger", dotColor: "status-danger" },
@@ -123,10 +124,6 @@ const ASSIGNMENT_STATUS_META: Record<
 
 export function stationStatusBadgeVariant(status: RailStationStatus): BadgeTone {
   return STATION_STATUS_META[status]?.badge ?? "neutral"
-}
-
-export function assignmentStatusBadgeVariant(status: RailAssignmentStatus): BadgeTone {
-  return ASSIGNMENT_STATUS_META[status]?.badge ?? "neutral"
 }
 
 const COMPACT_WIDTH_BREAKPOINT = 660
@@ -170,7 +167,7 @@ export function stageBadgeVariant(stage: string, column: RailColumn): BadgeTone 
   if (s.includes("fail") || s.includes("error") || s.includes("block") || s.includes("reject")) {
     return "danger"
   }
-  if (s.includes("approv") || s.includes("hold") || s.includes("wait") || s.includes("review")) {
+  if (s.includes("approv") || s.includes("hold") || s.includes("wait") || s.includes("review") || s.includes("no news")) {
     return "warning"
   }
   if (s.includes("done") || s.includes("served") || s.includes("merg") || s.includes("complete")) {
@@ -186,7 +183,7 @@ export function nodeStateBadgeVariant(state: string): BadgeTone {
   if (s.includes("fail") || s.includes("error") || s.includes("block") || s.includes("reject")) {
     return "danger"
   }
-  if (s.includes("approv") || s.includes("wait") || s.includes("hold") || s.includes("uncertain")) {
+  if (s.includes("approv") || s.includes("wait") || s.includes("hold") || s.includes("uncertain") || s.includes("no news")) {
     return "warning"
   }
   if (s.includes("done") || s.includes("complete") || s.includes("pass") || s.includes("served")) {
@@ -1750,7 +1747,15 @@ function renderStationAssignment(
   settings: RailSettings,
 ): any {
   const { ui, nowMs } = input
-  const statusMeta = ASSIGNMENT_STATUS_META[assignment.status]
+  // Judge silence on the snapshot's clock, not this computer's.
+  const asOf = input.state?.snapshot?.asOf ?? nowMs
+  const statusMeta = isQuietAssignment(assignment, asOf)
+    ? {
+        label: `Running, no news for ${formatElapsed(assignment.updatedAt, asOf)}`,
+        badge: "warning" as const,
+        dotColor: "status-warning",
+      }
+    : ASSIGNMENT_STATUS_META[assignment.status]
   const showApproval = settings.highlightApprovals && assignment.needsApproval
   const orderUpdatedLabel = settings.showElapsedTime
     ? assignment.updatedAt !== null
@@ -1764,7 +1769,7 @@ function renderStationAssignment(
       : "border-weak"
 
   const subItems: any[] = []
-  if (settings.showAgent) {
+  if (settings.showAgent && assignment.status !== "reserved") {
     subItems.push(
       ui.text(assignment.agent ?? "Agent unknown", {
         size: 11,
@@ -1829,7 +1834,7 @@ function renderStationAssignment(
         ui.spacer(),
         ui.badge({
           text: statusMeta.label,
-          variant: assignmentStatusBadgeVariant(assignment.status),
+          variant: statusMeta.badge,
         }),
       ]),
       subItems.length > 0 ? ui.row({ w: "full", align: "center", gap: 6, wrap: true }, subItems) : null,

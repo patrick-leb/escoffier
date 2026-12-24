@@ -2,6 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { setupRailWindow } from "../../src/gui/rail-window.ts"
+import { RAIL_QUIET_MS } from "../../src/gui/contract.ts"
 import {
   collectText,
   createMockGuiHost,
@@ -1679,5 +1680,55 @@ test("regression: unwraps { output } RPC envelope for valid snapshots and surfac
   assert.ok(findByKey(invalidTree, "rail-error"))
   assert.ok(collectText(invalidTree).includes("Snapshot missing valid asOf timestamp"))
 
+  host.dispose()
+})
+
+test("shows unpicked work as waiting for a cook and silent work as having no news", async () => {
+  const asOf = 1_700_000_000_000
+  const assignment = (orderId, status, updatedAt) => ({
+    orderId, nodeId: "n1", status, agent: null, updatedAt, needsApproval: false, blocked: false,
+  })
+  const card = (id, column, stage) => ({
+    id, column, stage, stations: ["core"], agent: null, createdAt: asOf, updatedAt: asOf,
+    needsApproval: false, blocked: false, nodes: [{ id: "n1", station: "core", state: stage }],
+  })
+  const quiet = "running, no news for 2h"
+  const host = createMockGuiHost({
+    routedSession: { id: "s1", serverId: "local", directory: "/home/kit" },
+    rpcHandler: async () => ({
+      ok: true,
+      status: 200,
+      json: makeSnapshot({
+        asOf,
+        cards: [card("ORD-WAIT", "orders", "waiting for a cook"), card("ORD-QUIET", "cooking", quiet)],
+        stations: [{
+          id: "core", status: "cooking", agent: null, capacity: 4, activeCount: 3, queuedCount: 0,
+          needsApproval: false, blocked: false,
+          active: [
+            assignment("ORD-QUIET", "running", asOf - RAIL_QUIET_MS),
+            assignment("ORD-BUSY", "running", asOf - RAIL_QUIET_MS + 1),
+            assignment("ORD-WAIT", "reserved", asOf),
+          ],
+        }],
+      }),
+    }),
+  })
+  // This computer's clock runs an hour ahead; silence is judged on the snapshot's clock.
+  const { store } = setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => asOf + 3_600_000 })
+  await flushMicrotasks()
+  const render = () => host.contributions.panels.get("rail").render(createMockView(), {
+    sessionId: "s1", directory: "/home/kit", active: true, placement: "side", width: 900, height: 700,
+  })
+
+  const badges = findAll(findByKey(render(), "rail-card-ORD-QUIET"), (n) => n.type === "badge").map((n) => n.props)
+  assert.ok(badges.some((b) => b.text === quiet && b.variant === "warning"))
+  assert.ok(collectText(findByKey(render(), "rail-card-ORD-WAIT")).includes("waiting for a cook"))
+
+  store.setActiveTab("stations")
+  const row = (id) => collectText(findByKey(render(), `rail-station-assignment-core-${id}-n1`))
+  assert.ok(row("ORD-QUIET").includes("Running, no news for 2h"))
+  assert.ok(row("ORD-BUSY").includes("Cooking"))
+  assert.ok(row("ORD-WAIT").includes("Waiting for a cook"))
+  assert.equal(row("ORD-WAIT").some((t) => /agent/i.test(t)), false)
   host.dispose()
 })

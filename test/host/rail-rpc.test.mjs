@@ -701,11 +701,11 @@ test("rail RPC returns ALL registered stations (incl. idle & capacity) and isola
     const homeSnap = await homeCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
     const workSnap = await workCtx.rpc(RailRpc).snapshot({ query: "", offset: 0 })
 
-    // Home sees both registered Home stations (cooking + idle) with manifest capacities, ZERO Work data
+    // Home sees both registered Home stations (queued + idle) with manifest capacities, ZERO Work data
     assert.deepEqual(
       homeSnap.stations.map((s) => ({ id: s.id, status: s.status, capacity: s.capacity, agent: s.agent })),
       [
-        { id: "home-core", status: "cooking", capacity: 3, agent: "chef-de-partie" },
+        { id: "home-core", status: "queued", capacity: 3, agent: "chef-de-partie" },
         { id: "home-idle", status: "idle", capacity: 1, agent: null },
       ],
     )
@@ -902,7 +902,7 @@ test("multi-location HQ setup: stations, manifest capacities, truthful bindings,
         activeCount: s.activeCount,
       })),
       [
-        { id: "store-api", status: "cooking", agent: "chef-de-partie", capacity: 3, activeCount: 1 },
+        { id: "store-api", status: "queued", agent: "chef-de-partie", capacity: 3, activeCount: 1 },
         { id: "hq-ops", status: "idle", agent: null, capacity: 2, activeCount: 0 },
       ],
     )

@@ -4,6 +4,9 @@ export const RAIL_MAX_QUERY_LENGTH = 256
 export const RAIL_MAX_STATIONS = 256
 export const RAIL_MAX_STATION_ACTIVE = 256
 
+// Silence after which running work is shown as having no news.
+export const RAIL_QUIET_MS = 2 * 60 * 60 * 1000
+
 export const RAIL_STATION_STATUSES = Object.freeze([
   "idle",
   "queued",
