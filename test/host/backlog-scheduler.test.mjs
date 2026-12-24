@@ -8,10 +8,17 @@ import {
   BACKLOG_HISTORY_SPACE,
   BACKLOG_MIN_AGE_MS,
   BACKLOG_STATE_SPACE,
+  MAX_RETRY_AFTER_MS,
   assertBacklogGhCommand,
+  clampRetryAfterMs,
+  classifyBacklogError,
   createGitHubBacklogBinding,
+  extractRetryAfterMs,
+  isGitHubRateLimitError,
   makeBacklogOrderId,
   preflightBacklogJob,
+  reconcilePendingBacklogHandoff,
+  reconcilePendingBacklogRecords,
   runBacklogJob,
   selectBacklogCandidate,
   suppressBacklogSource,
@@ -1051,4 +1058,547 @@ test("end-to-end bindProviders + createWorker runs github-backlog through handof
   assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
   assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.status, "done")
   assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "done")
+})
+
+test("HTTP 403 primary and secondary GitHub rate limits classify as rate_limited and retry in worker without pausing", async (t) => {
+  // 1. Primary rate limit via headers (plain object & Fetch Headers) + x-ratelimit-reset
+  const resetSec = Math.floor((NOW + 120_000) / 1000)
+  const primaryHeaderErr = Object.assign(new Error("Forbidden SECRET_TOKEN_1"), {
+    status: 403,
+    headers: { "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": String(resetSec) },
+  })
+  assert.equal(isGitHubRateLimitError(primaryHeaderErr), true)
+  const classifiedPrimary = classifyBacklogError(primaryHeaderErr, { now: NOW })
+  assert.equal(classifiedPrimary.code, "rate_limited")
+  assert.equal(classifiedPrimary.status, 429)
+  assert.equal(classifiedPrimary.transient, true)
+  assert.equal(classifiedPrimary.authFailure, false)
+  assert.equal(classifiedPrimary.retryAfterMs, 120_000)
+  assert.doesNotMatch(classifiedPrimary.message, /SECRET_TOKEN_1/)
+
+  // 2. Primary rate limit via message text (Fetch Headers case-insensitive)
+  const fetchHeaders = new Headers({ "x-ratelimit-remaining": "0", "retry-after": "90" })
+  const primaryFetchErr = Object.assign(new Error("API rate limit exceeded for user"), {
+    status: 403,
+    response: { headers: fetchHeaders },
+  })
+  const classifiedFetch = classifyBacklogError(primaryFetchErr, { now: NOW })
+  assert.equal(classifiedFetch.code, "rate_limited")
+  assert.equal(classifiedFetch.retryAfterMs, 90_000)
+
+  // 3. Secondary rate limit via retry-after HTTP-date and abuse detection phrase
+  const retryDate = new Date(NOW + 150_000).toUTCString()
+  const secondaryDateErr = Object.assign(new Error("You have exceeded a secondary rate limit"), {
+    status: 403,
+    headers: { "Retry-After": retryDate },
+  })
+  const classifiedDate = classifyBacklogError(secondaryDateErr, { now: NOW })
+  assert.equal(classifiedDate.code, "rate_limited")
+  assert.equal(classifiedDate.retryAfterMs, 150_000)
+
+  const abuseErr = Object.assign(new Error("Forbidden"), {
+    status: 403,
+    stderr: "You have triggered an abuse detection mechanism. Please wait. ghp_SECRET_2",
+  })
+  const classifiedAbuse = classifyBacklogError(abuseErr, { now: NOW })
+  assert.equal(classifiedAbuse.code, "rate_limited")
+  assert.equal(classifiedAbuse.status, 429)
+  assert.doesNotMatch(classifiedAbuse.message, /SECRET_2/)
+
+  // 4. gh CLI style missing status with HTTP 403 + rate limit stderr
+  const ghCliErr = Object.assign(new Error("Command failed"), {
+    stderr: "gh: API rate limit exceeded (HTTP 403)",
+  })
+  assert.equal(isGitHubRateLimitError(ghCliErr), true)
+  assert.equal(classifyBacklogError(ghCliErr, { now: NOW }).code, "rate_limited")
+
+  // 5. Worker does NOT pause job on 403 rate limit and schedules retry with retryAfterMs
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  await pass.apply({
+    type: "put", id: "sched-rl-403", now: NOW, space: "schedule", key: JOB_ID, version: 0,
+    data: { jobId: JOB_ID, paused: false, cursor: NOW, skipped: 0, nextDue: null, lastAttempt: null, lastSuccess: null, lastError: null },
+  })
+  const jobHandlers = bindProviders({
+    ctx,
+    state: { policy },
+    providers: {
+      profile: "home",
+      jobs: {
+        [JOB_ID]: createGitHubBacklogBinding({
+          repo: REPO,
+          gh: async () => { throw primaryHeaderErr },
+        }),
+      },
+    },
+  })
+  await pass.apply({ type: "enqueue", id: "enq-rl-403", now: NOW, taskId: "job:rl-403", kind: "job", target: JOB_ID, payload: { runId: "r-rl-403" }, due: NOW })
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-rl",
+    deps: { disableTimer: true, jobHandlers },
+  })
+  const tickRes = await worker.tick()
+  assert.equal(tickRes.jobs[0].reason, "transient_retry")
+  assert.equal(tickRes.jobs[0].retryAt, NOW + 120_000)
+  const snap = await pass.read()
+  const sched = snap.records.find((r) => r.space === "schedule" && r.key === JOB_ID)
+  assert.equal(sched.data.paused, false)
+  const health = snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+  assert.equal(health, undefined)
+  assert.doesNotMatch(JSON.stringify(snap), /SECRET_TOKEN_1/)
+})
+
+test("unbounded retryAfterMs, retry-after, and x-ratelimit-reset are clamped to MAX_RETRY_AFTER_MS", async (t) => {
+  assert.equal(clampRetryAfterMs(0), null)
+  assert.equal(clampRetryAfterMs(-500), null)
+  assert.equal(clampRetryAfterMs(Number.NaN), null)
+  assert.equal(clampRetryAfterMs(Number.POSITIVE_INFINITY), null)
+  assert.equal(clampRetryAfterMs(12.2), 13)
+  assert.equal(clampRetryAfterMs(MAX_RETRY_AFTER_MS + 999_999), MAX_RETRY_AFTER_MS)
+
+  const hugeExplicit = Object.assign(new Error("rate limit"), { status: 429, retryAfterMs: MAX_RETRY_AFTER_MS * 10 })
+  assert.equal(extractRetryAfterMs(hugeExplicit, NOW), MAX_RETRY_AFTER_MS)
+  assert.equal(classifyBacklogError(hugeExplicit, { now: NOW }).retryAfterMs, MAX_RETRY_AFTER_MS)
+
+  const hugeHeader = Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": String(86_400 * 30) } })
+  assert.equal(extractRetryAfterMs(hugeHeader, NOW), MAX_RETRY_AFTER_MS)
+
+  const farReset = Math.floor((NOW + MAX_RETRY_AFTER_MS * 24) / 1000)
+  const hugeReset = Object.assign(new Error("Forbidden"), {
+    status: 403,
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(farReset) },
+  })
+  assert.equal(extractRetryAfterMs(hugeReset, NOW), MAX_RETRY_AFTER_MS)
+
+  // Worker also clamps direct handler errors carrying huge retryAfterMs
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  await pass.apply({ type: "enqueue", id: "enq-clamp", now: NOW, taskId: "job:clamp", kind: "job", target: JOB_ID, payload: { runId: "r-clamp" }, due: NOW })
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-clamp",
+    deps: {
+      disableTimer: true,
+      jobHandlers: {
+        [JOB_ID]: async () => { throw hugeExplicit },
+      },
+    },
+  })
+  const tickRes = await worker.tick()
+  assert.equal(tickRes.jobs[0].reason, "transient_retry")
+  assert.equal(tickRes.jobs[0].retryAt, NOW + MAX_RETRY_AFTER_MS)
+})
+
+test("true HTTP 403 auth failures and HTTP 401 (even with rate-limit text) remain auth_failure and pause job", async (t) => {
+  const authCases = [
+    { name: "SAML enforcement", err: Object.assign(new Error("Resource protected by organization SAML enforcement"), { status: 403 }) },
+    { name: "Bad credentials", err: Object.assign(new Error("Bad credentials"), { status: 403 }) },
+    { name: "Admin rights", err: Object.assign(new Error("Must have admin rights to Repository"), { status: 403 }) },
+    { name: "Plain 403", err: Object.assign(new Error("Forbidden"), { status: 403 }) },
+    { name: "403 with non-zero remaining", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "x-ratelimit-remaining": "4999" } }) },
+    { name: "403 explicit authFailure without rate-limit signal", err: Object.assign(new Error("Forbidden"), { status: 403, authFailure: true }) },
+    { name: "403 explicit authFailure WITH rate-limit text", err: Object.assign(new Error("API rate limit exceeded"), { status: 403, authFailure: true }) },
+    { name: "403 untrusted stdout with rate-limit text", err: Object.assign(new Error("Forbidden"), { status: 403, stdout: "API rate limit exceeded" }) },
+    { name: "403 generic SAML rate limit phrase", err: Object.assign(new Error("SAML SSO required for rate limit endpoint"), { status: 403 }) },
+    { name: "403 retry-after 0", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": "0" } }) },
+    { name: "403 retry-after negative", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": "-5" } }) },
+    { name: "403 retry-after garbage", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": "not-a-date" } }) },
+    { name: "401 even with rate limit text and rateLimited flag", err: Object.assign(new Error("API rate limit exceeded"), { status: 401, rateLimited: true, headers: { "x-ratelimit-remaining": "0", "retry-after": "60" } }) },
+  ]
+
+  for (const tc of authCases) {
+    assert.equal(isGitHubRateLimitError(tc.err), false, tc.name)
+    const classified = classifyBacklogError(tc.err, { now: NOW })
+    assert.equal(classified.code, "auth_failure", tc.name)
+    assert.equal(classified.authFailure, true, tc.name)
+    assert.equal(classified.transient, false, tc.name)
+  }
+
+  // Worker pauses on true 403 auth failure, 403 with transient:true / authFailure:false (no rate-limit signal),
+  // 403 with stdout-only rate limit text, 403 with authFailure:true + rate limit text, and 401 with rate-limit text
+  const workerPauseErrors = [
+    authCases[0].err,
+    authCases[6].err,
+    authCases[7].err,
+    authCases[8].err,
+    authCases[10].err,
+    authCases[12].err,
+    Object.assign(new Error("Forbidden"), { status: 403, transient: true }),
+    Object.assign(new Error("Forbidden"), { status: 403, authFailure: false }),
+  ]
+  for (const [idx, err] of workerPauseErrors.entries()) {
+    const { pass, policy, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+    await pass.apply({
+      type: "put", id: `sched-auth-${idx}`, now: NOW, space: "schedule", key: JOB_ID, version: 0,
+      data: { jobId: JOB_ID, paused: false, cursor: NOW, skipped: 0, nextDue: null, lastAttempt: null, lastSuccess: null, lastError: null },
+    })
+    await pass.apply({ type: "enqueue", id: `enq-auth-${idx}`, now: NOW, taskId: `job:auth-${idx}`, kind: "job", target: JOB_ID, payload: { runId: `r-auth-${idx}` }, due: NOW })
+    const worker = createWorker({
+      ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: `w-auth-${idx}`,
+      deps: {
+        disableTimer: true,
+        jobHandlers: {
+          [JOB_ID]: async () => { throw err },
+        },
+      },
+    })
+    const tickRes = await worker.tick()
+    assert.equal(tickRes.jobs[0].reason, "auth_failure")
+    const snap = await pass.read()
+    assert.equal(snap.records.find((r) => r.space === "schedule" && r.key === JOB_ID).data.paused, true)
+    assert.equal(snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`).data.status, "paused_auth_failure")
+  }
+
+  // Pre-classified redacted error with invalid retryAfterMs drops retryAfterMs cleanly
+  for (const badRetry of [-1, 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const pre = Object.assign(new Error("rate_limited"), {
+      code: "rate_limited", status: 429, transient: true, authFailure: false, retryAfterMs: badRetry,
+    })
+    const sanitized = classifyBacklogError(pre, { now: NOW })
+    assert.equal(sanitized.code, "rate_limited")
+    assert.equal(sanitized.retryAfterMs, undefined)
+  }
+})
+
+test("fault injection: crash between pending_submit write and submit reconciles to submit_failed, unlocks jobrun, and allows retry", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const orderId = makeBacklogOrderId(JOB_ID, 121)
+  const gh = makeGhRouter({ issues: [makeIssue(121)] })
+
+  // Simulate crash: pending_submit intent written, jobrun still active, task terminated failed, submit never landed.
+  await pass.apply({ type: "enqueue", id: "enq-crash1", now: NOW, taskId: "job:crash1", kind: "job", target: JOB_ID, payload: { runId: "r-crash1" }, due: NOW })
+  await pass.apply({ type: "finish", id: "fin-crash1", now: NOW + 100, taskId: "job:crash1", state: "failed", result: { reason: "crashed" } })
+  await pass.apply({
+    type: "put", id: "lock-crash1", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+    data: { active: true, jobId: JOB_ID, taskId: "job:crash1", runId: "r-crash1", state: "running" },
+  })
+  await pass.apply({
+    type: "put", id: "bl-crash1", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+    data: {
+      jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-crash1",
+      orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+      source: `github:${REPO}#121`, issueNumber: 121,
+      state: "pending_submit", lockTaskId: "job:crash1",
+    },
+  })
+
+  await pass.apply({ type: "enqueue", id: "enq-retry1", now: NOW + 1000, taskId: "job:retry1", kind: "job", target: JOB_ID, payload: { runId: "r-retry1" }, due: NOW + 1000 })
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW + 1000, kitchenHome: sb.kitchenHome, workerId: "w-crash1",
+    deps: {
+      disableTimer: true,
+      jobHandlers: {
+        [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+      },
+    },
+  })
+  const tickRes = await worker.tick()
+  assert.equal(tickRes.jobs.length, 1)
+  assert.equal(tickRes.jobs[0].lockHeld, true)
+
+  const snap = await pass.read()
+  assert.equal(snap.orders.length, 1)
+  assert.equal(snap.orders[0].id, orderId)
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "active")
+  const health = snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+  assert.equal(health, undefined)
+})
+
+test("fault injection: crash after submit succeeds but before pending_submit->active promotion preserves order and adopts lock", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const orderId = makeBacklogOrderId(JOB_ID, 122)
+  let ghCalls = 0
+  const gh = makeGhRouter({ issues: [makeIssue(122)], onCall: () => { ghCalls++ } })
+
+  // Inject failure ONLY on the promotion put (pending_submit -> active).
+  const flakyPass = {
+    read: () => pass.read(),
+    async apply(cmd) {
+      if (cmd.type === "put" && cmd.space === BACKLOG_STATE_SPACE && String(cmd.id).startsWith("backlog:promote:")) {
+        return { ok: false, code: "stale" }
+      }
+      return pass.apply(cmd)
+    },
+  }
+
+  await pass.apply({ type: "enqueue", id: "enq-p2", now: NOW, taskId: "job:p2", kind: "job", target: JOB_ID, payload: { runId: "r-p2" }, due: NOW })
+  const worker1 = createWorker({
+    ctx, pass: flakyPass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-p2a",
+    deps: {
+      disableTimer: true,
+      jobHandlers: {
+        [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+      },
+    },
+  })
+  const t1 = await worker1.tick()
+  assert.equal(t1.jobs[0].ok, true)
+  assert.equal(t1.jobs[0].lockHeld, true)
+  assert.equal(t1.jobs[0].outcome.promotionPending, true)
+  let snap = await pass.read()
+  assert.equal(snap.orders.length, 1)
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  const callsAfterDispatch = ghCalls
+
+  // Next tick with healthy Pass promotes pending_submit -> active and keeps lock until terminal release (no duplicate dispatch!)
+  await pass.apply({ type: "enqueue", id: "enq-p2-dup", now: NOW + 1000, taskId: "job:p2-dup", kind: "job", target: JOB_ID, payload: { runId: "r-p2-dup" }, due: NOW + 1000 })
+  const worker2 = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW + 1000, kitchenHome: sb.kitchenHome, workerId: "w-p2b",
+    deps: {
+      disableTimer: true,
+      jobHandlers: {
+        [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+      },
+    },
+  })
+  await worker2.tick()
+  snap = await pass.read()
+  assert.equal(snap.orders.length, 1)
+  assert.equal(ghCalls, callsAfterDispatch)
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "active")
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.state, "awaiting_terminal_release")
+
+  // Finish and release order -> lock unlocks cleanly
+  await pass.apply({ type: "finish", id: "fin-p2", now: NOW + 2000, taskId: `dispatch:${orderId}:n1`, state: "done", result: { outcome: "done" } })
+  await worker2.tick()
+  snap = await pass.read()
+  assert.equal(snap.orders[0].nodes[0].held, false)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "done")
+})
+
+test("fault injection: rollback_failed leaves pending_submit, defers while live/leased, and recovers once inactive", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  const issue = makeIssue(123)
+  const orderId = makeBacklogOrderId(JOB_ID, 123)
+  const gh = makeGhRouter({ issues: [issue] })
+
+  // Seed matching jobrun lock so activeLock check passes, then inject submit failure + rollback failure
+  const lockPut = await pass.apply({
+    type: "put", id: "lock-live-owner", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+    data: { active: true, jobId: JOB_ID, taskId: "job:live-owner", runId: "r-rb2", state: "running" },
+  })
+  assert.equal(lockPut.ok, true)
+  let putCount = 0
+  const flakyPass = {
+    read: () => pass.read(),
+    async apply(cmd) {
+      if (cmd.type === "submit") return { ok: false, code: "invalid" }
+      if (cmd.type === "put" && cmd.space === BACKLOG_STATE_SPACE) {
+        putCount++
+        if (putCount === 2) return { ok: false, code: "stale" }
+      }
+      return pass.apply(cmd)
+    },
+  }
+  const failRes = await runBacklogJob({
+    pass: flakyPass, policy, job: makeJob(), runId: "r-rb2", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+    activeLock: { key: JOB_ID, version: lockPut.value.version, taskId: "job:live-owner" },
+    binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+  })
+  assert.deepEqual(failRes, { ok: false, reason: "rollback_failed" })
+  let snap = await pass.read()
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  // Non-conflict rollback_failed must NOT retain unsubmitted orderId in backlog_history.
+  const histAfterRbFail = snap.records.find((r) => r.space === BACKLOG_HISTORY_SPACE && r.key === JOB_ID)
+  assert.equal(histAfterRbFail.data.entries.at(-1).reason, "rollback_failed")
+  assert.equal(histAfterRbFail.data.entries.at(-1).orderId, null)
+
+  // While owning task is leased (even after expiry!), reconciliation FAILS CLOSED and keeps pending_submit!
+  await pass.apply({ type: "enqueue", id: "enq-live", now: NOW, taskId: "job:live-owner", kind: "job", target: JOB_ID, payload: { runId: "r-rb2" }, due: NOW })
+  const leased = await pass.apply({ type: "lease", id: "lease-live", now: NOW, kind: "job", target: JOB_ID, worker: "w-live", ttl: 60_000 })
+  assert.equal(leased.ok, true)
+  const deferred = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 1000 })
+  assert.equal(deferred.action, "deferred_live_task")
+  const deferredExpired = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 120_000 })
+  assert.equal(deferredExpired.action, "deferred_live_task")
+  snap = await pass.read()
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+
+  // Once task settles failed before lease expiry (or pending retry), reconciliation transitions pending_submit -> submit_failed
+  const settled = await pass.apply({
+    type: "settle", id: "settle-live-owner", now: NOW + 30_000,
+    taskId: "job:live-owner", fence: leased.value.fence, state: "failed", due: null, result: { reason: "rollback_failed" },
+  })
+  assert.equal(settled.ok, true)
+  const recovered = await reconcilePendingBacklogRecords({ pass, now: () => NOW + 120_000 })
+  assert.equal(recovered.length, 1)
+  assert.equal(recovered[0].action, "submit_failed")
+  snap = await pass.read()
+  const blAfter = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
+  assert.equal(blAfter.data.state, "submit_failed")
+  assert.equal(blAfter.data.orderId, null)
+  assert.equal(blAfter.data.lockTaskId, null)
+
+  // Next run picks up issue #123 cleanly (not skipped as already_tracked!)
+  const retryRes = await runBacklogJob({
+    pass, policy, job: makeJob(), runId: "r-rb2-ok", stations: [{ reg: stationReg, manifest }], now: () => NOW + 120_000, kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+  })
+  assert.equal(retryRes.ok, true)
+  assert.equal(retryRes.status, "dispatched")
+  assert.equal(retryRes.orderId, orderId)
+})
+
+test("full worker.tick() fails closed on expired-lease pending_submit and keeps lock active", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const orderId = makeBacklogOrderId(JOB_ID, 126)
+
+  await pass.apply({ type: "enqueue", id: "enq-exp", now: NOW, taskId: "job:exp", kind: "job", target: JOB_ID, payload: { runId: "r-exp" }, due: NOW })
+  const leased = await pass.apply({ type: "lease", id: "lease-exp", now: NOW, kind: "job", target: JOB_ID, worker: "w-dead", ttl: 60_000 })
+  assert.equal(leased.ok, true)
+  await pass.apply({
+    type: "put", id: "lock-exp", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+    data: { active: true, jobId: JOB_ID, taskId: "job:exp", runId: "r-exp", state: "running" },
+  })
+  await pass.apply({
+    type: "put", id: "bl-exp", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+    data: {
+      jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-exp",
+      orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+      source: `github:${REPO}#126`, issueNumber: 126,
+      state: "pending_submit", lockTaskId: "job:exp",
+    },
+  })
+
+  // At NOW + 120_000, recoverAndReconcile marks the expired lease uncertain, and releaseBacklogLocks MUST keep pending_submit + lock active.
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW + 120_000, kitchenHome: sb.kitchenHome, workerId: "w-rec",
+    deps: { disableTimer: true },
+  })
+  await worker.tick()
+  const snap = await pass.read()
+  assert.equal(snap.tasks.find((task) => task.id === "job:exp").state, "uncertain")
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+})
+
+test("reconcilePendingBacklogHandoff defers otherOrder while lockTaskId is live, and releaseBacklogLocks skips null lockTaskId", async (t) => {
+  // 1. otherOrder exists while lockTaskId is live/leased -> deferred_live_task (must NOT release lock)
+  {
+    const { pass } = await createPassFixture(t)
+    const orderId = makeBacklogOrderId(JOB_ID, 127)
+    await pass.apply({ type: "enqueue", id: "enq-other-live", now: NOW, taskId: "job:other-live", kind: "job", target: JOB_ID, payload: { runId: "r-ol" }, due: NOW })
+    await pass.apply({ type: "lease", id: "lease-other-live", now: NOW, kind: "job", target: JOB_ID, worker: "w-ol", ttl: 60_000 })
+    await pass.apply({
+      type: "submit", id: "submit:other-127", now: NOW,
+      order: { id: "other-127", nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#127`, after: [], brief: "other" }] },
+    })
+    await pass.apply({
+      type: "put", id: "bl-ol", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+      data: {
+        jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-ol",
+        orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+        source: `github:${REPO}#127`, issueNumber: 127,
+        state: "pending_submit", lockTaskId: "job:other-live",
+      },
+    })
+    const res = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 1000 })
+    assert.equal(res.action, "deferred_live_task")
+    const snap = await pass.read()
+    assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  }
+
+  // 2. releaseBacklogLocks does NOT unlock an active jobrun when pending_submit had lockTaskId: null
+  {
+    const { pass, policy, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+    const orderId = makeBacklogOrderId(JOB_ID, 128)
+    await pass.apply({
+      type: "put", id: "lock-unrelated", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+      data: { active: true, jobId: JOB_ID, taskId: "job:unrelated", runId: "r-unrel", state: "running" },
+    })
+    await pass.apply({
+      type: "put", id: "bl-nolock", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+      data: {
+        jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-nolock",
+        orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+        source: `github:${REPO}#128`, issueNumber: 128,
+        state: "pending_submit", lockTaskId: null,
+      },
+    })
+    const worker = createWorker({
+      ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-nolock",
+      deps: { disableTimer: true },
+    })
+    await worker.tick()
+    const snap = await pass.read()
+    assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "submit_failed")
+    assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  }
+})
+
+test("fault injection: submit conflict reconciles matching landed order and clears colliding foreign orderId", async (t) => {
+  // Case 1: conflict when matching order already landed -> promoted & lock kept, no duplicate
+  {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const issue = makeIssue(124)
+    const orderId = makeBacklogOrderId(JOB_ID, 124)
+    const gh = makeGhRouter({ issues: [issue] })
+
+    const replayPass = {
+      read: () => pass.read(),
+      async apply(cmd) {
+        if (cmd.type === "submit") {
+          await pass.apply(cmd)
+          return { ok: false, code: "conflict" }
+        }
+        return pass.apply(cmd)
+      },
+    }
+    const res = await runBacklogJob({
+      pass: replayPass, policy, job: makeJob(), runId: "r-conf-match", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+      binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+    })
+    assert.equal(res.ok, true)
+    assert.equal(res.action, "reconciled")
+    assert.equal(res.keepLock, true)
+    assert.equal(res.orderId, orderId)
+    const snap = await pass.read()
+    assert.equal(snap.orders.length, 1)
+    assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "active")
+  }
+
+  // Case 2: conflict when colliding order has a DIFFERENT source -> rolled back safely without retaining foreign orderId
+  {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const issue = makeIssue(125)
+    const collidingOrderId = makeBacklogOrderId(JOB_ID, 125)
+    const gh = makeGhRouter({ issues: [issue] })
+
+    const collisionPass = {
+      read: () => pass.read(),
+      async apply(cmd) {
+        if (cmd.type === "submit") {
+          await pass.apply({
+            type: "submit",
+            id: "submit:foreign-collision",
+            now: NOW,
+            order: {
+              id: collidingOrderId,
+              nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#999`, after: [], brief: "foreign" }],
+            },
+          })
+          return { ok: false, code: "conflict" }
+        }
+        return pass.apply(cmd)
+      },
+    }
+    const res = await runBacklogJob({
+      pass: collisionPass, policy, job: makeJob(), runId: "r-conf-foreign", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+      binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+    })
+    assert.deepEqual(res, { ok: false, reason: "order_submit_conflict" })
+    const snap = await pass.read()
+    const blRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
+    assert.equal(blRec.data.state, "submit_failed")
+    assert.equal(blRec.data.orderId, null)
+    assert.equal(blRec.data.lockTaskId, null)
+    const histRec = snap.records.find((r) => r.space === BACKLOG_HISTORY_SPACE && r.key === JOB_ID)
+    assert.equal(histRec.data.entries.at(-1).orderId, null)
+  }
 })

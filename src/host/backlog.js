@@ -15,6 +15,7 @@ export const BACKLOG_PER_PAGE = 100
 export const BACKLOG_HISTORY_LIMIT = 20
 export const BACKLOG_STATE_SPACE = "backlog"
 export const BACKLOG_HISTORY_SPACE = "backlog_history"
+export const MAX_RETRY_AFTER_MS = 60 * 60 * 1000
 
 export const DEFAULT_EXCLUDED_LABELS = Object.freeze([
   "in-progress",
@@ -54,6 +55,124 @@ const REDACTED_ERROR_CODES = new Set([
 
 const TRANSIENT_NET_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"])
 const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+const RATE_LIMIT_TEXT_RE = /\b(?:api\s+rate\s+limit\s+exceeded|secondary\s+rate\s+limit|exceeded\s+(?:a\s+|the\s+)?(?:primary\s+|secondary\s+)?rate\s+limit|rate\s+limit\s+exceeded|abuse\s+detection\s+mechanism)\b/i
+const HTTP_403_TEXT_RE = /\bhttp\s*403\b|\bstatus[:\s]+403\b|\b403\s+forbidden\b/i
+const SIGNED_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/
+
+export function clampRetryAfterMs(value) {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null
+  return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(value))
+}
+
+function isValidRetryAfterHeader(value) {
+  if (value === undefined || value === null) return false
+  const raw = String(value).trim()
+  if (!raw) return false
+  if (SIGNED_NUMBER_RE.test(raw)) {
+    const secs = Number(raw)
+    return Number.isFinite(secs) && secs > 0
+  }
+  return Number.isFinite(Date.parse(raw))
+}
+
+function readHeaderFrom(headers, targetLower) {
+  if (!headers || typeof headers !== "object") return undefined
+  if (typeof headers.get === "function") {
+    const val = headers.get(targetLower)
+    return val !== null && val !== undefined ? val : undefined
+  }
+  if (!isPlainObject(headers)) return undefined
+  for (const [key, val] of Object.entries(headers)) {
+    if (key.toLowerCase() === targetLower && val !== undefined && val !== null) {
+      return val
+    }
+  }
+  return undefined
+}
+
+function getHeader(error, name) {
+  const lower = name.toLowerCase()
+  const direct = readHeaderFrom(error?.headers, lower)
+  if (direct !== undefined) return direct
+  return readHeaderFrom(error?.response?.headers, lower)
+}
+
+function errorText(error) {
+  // Never inspect stdout: partial gh stdout can contain untrusted issue/PR prose.
+  const parts = []
+  for (const field of ["message", "stderr"]) {
+    const val = error?.[field]
+    if (typeof val === "string" && val.length > 0) {
+      parts.push(val)
+    } else if (Buffer.isBuffer(val) && val.length > 0) {
+      parts.push(val.toString("utf8"))
+    }
+  }
+  return parts.join("\n")
+}
+
+export function normalizeStatusNumber(error) {
+  const raw = error?.status ?? error?.statusCode ?? error?.response?.status
+  return Number.isInteger(raw) ? raw : null
+}
+
+export function extractRetryAfterMs(error, nowMs = Date.now()) {
+  const baseNow = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now()
+  const explicit = clampRetryAfterMs(error?.retryAfterMs)
+  if (explicit !== null) return explicit
+
+  const retryAfter = getHeader(error, "retry-after")
+  if (retryAfter !== undefined) {
+    const raw = String(retryAfter).trim()
+    if (SIGNED_NUMBER_RE.test(raw)) {
+      const secs = Number(raw)
+      if (Number.isFinite(secs) && secs > 0) {
+        const clamped = clampRetryAfterMs(secs * 1000)
+        if (clamped !== null) return clamped
+      }
+    } else if (raw.length > 0) {
+      const parsed = Date.parse(raw)
+      if (Number.isFinite(parsed)) {
+        const clamped = clampRetryAfterMs(parsed - baseNow)
+        if (clamped !== null) return clamped
+      }
+    }
+  }
+
+  const reset = getHeader(error, "x-ratelimit-reset")
+  if (reset !== undefined) {
+    const raw = String(reset).trim()
+    if (/^\d+(?:\.\d+)?$/.test(raw)) {
+      const clamped = clampRetryAfterMs(Number(raw) * 1000 - baseNow)
+      if (clamped !== null) return clamped
+    }
+  }
+
+  return null
+}
+
+export function isGitHubRateLimitError(error) {
+  const status = normalizeStatusNumber(error)
+  // HTTP 401 and explicit auth failures are never rate limits.
+  if (status === 401 || error?.authFailure === true) return false
+  if (status === 429 || error?.rateLimited === true || error?.code === "rate_limited" || error?.status === "rate_limited") {
+    return true
+  }
+
+  const text = errorText(error)
+  const remaining = getHeader(error, "x-ratelimit-remaining")
+  const remainingZero = remaining !== undefined && String(remaining).trim() === "0"
+  const hasRetryAfter = isValidRetryAfterHeader(getHeader(error, "retry-after"))
+  const hasRateLimitPhrase = RATE_LIMIT_TEXT_RE.test(text)
+
+  if (status === 403 || (status === null && HTTP_403_TEXT_RE.test(text))) {
+    return remainingZero || hasRetryAfter || hasRateLimitPhrase
+  }
+  if (status === null) {
+    return hasRateLimitPhrase || remainingZero
+  }
+  return false
+}
 
 function sanitizeStatus(value, fallback) {
   if (Number.isInteger(value) && value >= 100 && value <= 599) return value
@@ -68,34 +187,53 @@ function createBacklogError(code, opts = {}) {
   err.status = sanitizeStatus(opts.status, safeCode)
   err.authFailure = opts.authFailure === true
   err.transient = opts.transient === true
-  if (Number.isInteger(opts.retryAfterMs) && opts.retryAfterMs > 0) {
-    err.retryAfterMs = opts.retryAfterMs
+  const clampedRetry = clampRetryAfterMs(opts.retryAfterMs)
+  if (clampedRetry !== null) {
+    err.retryAfterMs = clampedRetry
   }
   return err
 }
 
-function classifyBacklogError(error) {
+export function classifyBacklogError(error, opts = {}) {
+  const nowMs = opts?.now ?? Date.now()
   if (error?.code && REDACTED_ERROR_CODES.has(error.code) && error.message === error.code) {
+    const clamped = clampRetryAfterMs(error.retryAfterMs)
+    const hasRetryProp = error.retryAfterMs !== undefined
+    if ((clamped !== null && error.retryAfterMs !== clamped) || (hasRetryProp && clamped === null)) {
+      return createBacklogError(error.code, {
+        status: error.status,
+        authFailure: error.authFailure,
+        transient: error.transient,
+        retryAfterMs: clamped ?? undefined,
+      })
+    }
     return error
   }
-  const status = error?.status ?? error?.statusCode
+  const status = normalizeStatusNumber(error)
   const code = typeof error?.code === "string" ? error.code : ""
-  const msg = typeof error?.message === "string" ? error.message : ""
-  const retryAfterMs =
-    Number.isInteger(error?.retryAfterMs) && error.retryAfterMs > 0 ? error.retryAfterMs : undefined
+  const msg = errorText(error)
+  const retryAfterMs = extractRetryAfterMs(error, nowMs) ?? undefined
 
-  if (status === 401 || status === 403 || error?.authFailure === true) {
+  if (status === 401 || error?.authFailure === true) {
     return createBacklogError("auth_failure", {
       status: status === 403 ? 403 : 401,
       authFailure: true,
       transient: false,
     })
   }
-  if (status === 429 || error?.rateLimited === true || /rate.?limit/i.test(msg)) {
+  if (isGitHubRateLimitError(error)) {
     return createBacklogError("rate_limited", {
       status: 429,
+      authFailure: false,
       transient: true,
       retryAfterMs,
+    })
+  }
+  if (status === 403) {
+    return createBacklogError("auth_failure", {
+      status: 403,
+      authFailure: true,
+      transient: false,
     })
   }
   if (code === "ETIMEDOUT" || error?.name === "AbortError" || error?.timeout === true || /\btimed?\s*out\b/i.test(msg)) {
@@ -211,22 +349,22 @@ function decodeResponse(raw) {
   return { data, hasNextPage, nextPage }
 }
 
-async function callGh(gh, args, repo) {
+async function callGh(gh, args, repo, nowMs = Date.now()) {
   assertBacklogGhCommand(args, repo)
   let raw
   try {
     raw = await gh([...args])
   } catch (error) {
-    throw classifyBacklogError(error)
+    throw classifyBacklogError(error, { now: nowMs })
   }
   return decodeResponse(raw)
 }
 
-async function fetchBacklogPages(gh, repo, makeEndpoint, maxPages = BACKLOG_MAX_PAGES) {
+async function fetchBacklogPages(gh, repo, makeEndpoint, maxPages = BACKLOG_MAX_PAGES, nowMs = Date.now()) {
   const limitPages = Math.min(Math.max(1, maxPages), BACKLOG_MAX_PAGES)
   const items = []
   for (let page = 1; page <= limitPages; page++) {
-    const decoded = await callGh(gh, makeGhGetArgs(makeEndpoint(page)), repo)
+    const decoded = await callGh(gh, makeGhGetArgs(makeEndpoint(page)), repo, nowMs)
     if (!Array.isArray(decoded.data)) {
       throw createBacklogError("malformed_response")
     }
@@ -380,7 +518,7 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
       if (rec.data.suppressed === true && typeof rec.data.source === "string") {
         suppressed.add(rec.data.source)
       }
-      if (rec.data.state === "active" && typeof rec.data.source === "string") {
+      if ((rec.data.state === "active" || rec.data.state === "pending_submit") && typeof rec.data.source === "string") {
         tracked.add(rec.data.source)
       }
     } else if (rec.space === BACKLOG_HISTORY_SPACE && isPlainObject(rec.data)) {
@@ -620,6 +758,15 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
   if (paused) return { blocked: true, status: "paused", reason: "paused" }
 
   const stateRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === job.id)
+  if (stateRec?.data?.state === "pending_submit") {
+    return {
+      blocked: true,
+      status: "busy",
+      reason: "pending_submit",
+      orderId: stateRec.data.orderId ?? null,
+      source: stateRec.data.source ?? null,
+    }
+  }
   if (stateRec?.data?.orderId) {
     const order = snap.orders.find((o) => o.id === stateRec.data.orderId)
     const node = order?.nodes?.find((n) => n.id === (stateRec.data.nodeId ?? "n1"))
@@ -670,11 +817,15 @@ async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, mi
     gh,
     repo,
     (page) => `repos/${repo}/issues?state=open&sort=created&direction=asc&per_page=${BACKLOG_PER_PAGE}&page=${page}`,
+    BACKLOG_MAX_PAGES,
+    nowMs,
   )
   const openPrs = await fetchBacklogPages(
     gh,
     repo,
     (page) => `repos/${repo}/pulls?state=open&per_page=${BACKLOG_PER_PAGE}&page=${page}`,
+    BACKLOG_MAX_PAGES,
+    nowMs,
   )
 
   const selection = selectBacklogCandidate({
@@ -694,6 +845,8 @@ async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, mi
       gh,
       repo,
       (page) => `repos/${repo}/issues/${candidate.number}/timeline?per_page=${BACKLOG_PER_PAGE}&page=${page}`,
+      BACKLOG_MAX_PAGES,
+      nowMs,
     )
     if (timelineHasLinkedOpenPr(timeline, repo)) {
       selection.skips.linked_pr += 1
@@ -707,7 +860,7 @@ async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, mi
     return { status: "empty", candidate: null, skips: selection.skips }
   }
 
-  const freshDecoded = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${chosen.number}`), repo)
+  const freshDecoded = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${chosen.number}`), repo, nowMs)
   const fresh = freshDecoded.data
   validateIssueObject(fresh, repo, chosen.number)
 
@@ -763,6 +916,206 @@ export function createGitHubBacklogBinding({
   })
 }
 
+function findMatchingOrderNode(snap, orderId, nodeId, source) {
+  const order = (snap.orders ?? []).find((o) => o.id === orderId)
+  if (!order) return null
+  const node = (order.nodes ?? []).find((n) => n.id === (nodeId ?? "n1"))
+  if (!node) return null
+  if (source && node.source !== source) return null
+  return { order, node }
+}
+
+function findOtherOrderWithSource(snap, source, excludeOrderId) {
+  if (!source) return null
+  for (const order of snap.orders ?? []) {
+    if (order.id === excludeOrderId) continue
+    for (const node of order.nodes ?? []) {
+      if (node.source === source) return { order, node }
+    }
+  }
+  return null
+}
+
+function isTaskLiveOrUncertain(task) {
+  if (!task) return false
+  // Treat leased (even if expired), sent, and uncertain as live/uncertain because Pass submit is un-fenced.
+  return task.state === "leased" || task.state === "sent" || task.state === "uncertain"
+}
+
+async function promotePendingHandoff({ pass, key, version, data, ts }) {
+  try {
+    const res = await pass.apply({
+      type: "put",
+      id: `backlog:promote:${key}:${data.runId ?? "reconcile"}:${version}`,
+      now: ts,
+      space: BACKLOG_STATE_SPACE,
+      key,
+      version,
+      data: {
+        ...data,
+        state: "active",
+        activatedAt: ts,
+      },
+    })
+    return res?.ok === true
+  } catch {
+    return false
+  }
+}
+
+export async function reconcilePendingBacklogHandoff({
+  pass,
+  jobId,
+  now = () => Date.now(),
+  currentTaskId = null,
+}) {
+  const snap = await pass.read()
+  const pendingRec = (snap.records ?? []).find(
+    (r) => r.space === BACKLOG_STATE_SPACE && r.key === jobId && r.data?.state === "pending_submit",
+  )
+  if (!pendingRec) return { action: "none" }
+  const data = pendingRec.data
+  const orderId = typeof data.orderId === "string" && data.orderId.length > 0 ? data.orderId : null
+  const nodeId = typeof data.nodeId === "string" && data.nodeId.length > 0 ? data.nodeId : "n1"
+  const source = typeof data.source === "string" && data.source.length > 0 ? data.source : null
+  const lockTaskId = typeof data.lockTaskId === "string" && data.lockTaskId.length > 0 ? data.lockTaskId : null
+  const ts = now()
+
+  if (orderId && findMatchingOrderNode(snap, orderId, nodeId, source)) {
+    const promoted = await promotePendingHandoff({
+      pass,
+      key: jobId,
+      version: pendingRec.version,
+      data,
+      ts,
+    })
+    return {
+      action: promoted ? "promoted" : "promote_failed",
+      jobId,
+      orderId,
+      nodeId,
+      source,
+      lockTaskId,
+    }
+  }
+
+  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
+    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+  }
+  if (lockTaskId) {
+    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
+    if (isTaskLiveOrUncertain(task)) {
+      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+    }
+  }
+
+  const other = source ? findOtherOrderWithSource(snap, source, orderId) : null
+  if (other) {
+    const res = await pass.apply({
+      type: "put",
+      id: `backlog:reconcile:tracked:${jobId}:${pendingRec.version}`,
+      now: ts,
+      space: BACKLOG_STATE_SPACE,
+      key: jobId,
+      version: pendingRec.version,
+      data: {
+        ...data,
+        state: "already_tracked",
+        orderId: null,
+        nodeId: null,
+        submitId: null,
+        lockTaskId: null,
+        lockVersion: null,
+        finishedAt: ts,
+        reconciledReason: "reconciled_source_on_other_order",
+      },
+    })
+    if (res?.ok) {
+      await appendHistory({
+        pass,
+        jobId,
+        now,
+        entry: {
+          runId: data.runId ?? "",
+          at: ts,
+          status: "already_tracked",
+          reason: "reconciled_source_on_other_order",
+          orderId: null,
+          source,
+          issueNumber: data.issueNumber ?? null,
+          skips: emptySkips(),
+        },
+      })
+    }
+    return {
+      action: res?.ok ? "already_tracked" : "conflict",
+      jobId,
+      orderId,
+      source,
+      lockTaskId,
+    }
+  }
+
+  const res = await pass.apply({
+    type: "put",
+    id: `backlog:reconcile:missing:${jobId}:${pendingRec.version}`,
+    now: ts,
+    space: BACKLOG_STATE_SPACE,
+    key: jobId,
+    version: pendingRec.version,
+    data: {
+      ...data,
+      state: "submit_failed",
+      orderId: null,
+      nodeId: null,
+      submitId: null,
+      lockTaskId: null,
+      lockVersion: null,
+      finishedAt: ts,
+      reconciledReason: "reconciled_missing_pending_submit",
+    },
+  })
+  if (res?.ok) {
+    await appendHistory({
+      pass,
+      jobId,
+      now,
+      entry: {
+        runId: data.runId ?? "",
+        at: ts,
+        status: "error",
+        reason: "reconciled_missing_pending_submit",
+        orderId: null,
+        source,
+        issueNumber: data.issueNumber ?? null,
+        skips: emptySkips(),
+      },
+    })
+  }
+  return {
+    action: res?.ok ? "submit_failed" : "conflict",
+    jobId,
+    orderId,
+    source,
+    lockTaskId,
+  }
+}
+
+export async function reconcilePendingBacklogRecords({ pass, now = () => Date.now() }) {
+  const snap = await pass.read()
+  const jobIds = []
+  for (const rec of snap.records ?? []) {
+    if (rec.space === BACKLOG_STATE_SPACE && rec.data?.state === "pending_submit") {
+      jobIds.push(rec.key)
+    }
+  }
+  const results = []
+  for (const jobId of jobIds) {
+    results.push(await reconcilePendingBacklogHandoff({ pass, jobId, now }))
+  }
+  return results
+}
+
 export async function runBacklogJob({
   pass,
   policy,
@@ -787,6 +1140,15 @@ export async function runBacklogJob({
   const minAgeMs = Number.isSafeInteger(binding.minAgeMs) && binding.minAgeMs >= 0
     ? binding.minAgeMs
     : BACKLOG_MIN_AGE_MS
+
+  if (!dryRun) {
+    await reconcilePendingBacklogHandoff({
+      pass,
+      jobId: job.id,
+      now,
+      currentTaskId: activeLock?.taskId ?? null,
+    })
+  }
 
   const snap = await pass.read()
   const guard = checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard })
@@ -830,7 +1192,7 @@ export async function runBacklogJob({
       extraExcludedLabels: binding.excludedLabels,
     })
   } catch (error) {
-    const safe = classifyBacklogError(error)
+    const safe = classifyBacklogError(error, { now: now() })
     if (!binding.dryRun) {
       await appendHistory({
         pass,
@@ -947,6 +1309,7 @@ export async function runBacklogJob({
 
   const orderId = makeBacklogOrderId(job.id, candidate.issueNumber)
   const nodeId = "n1"
+  const submitId = `submit:${orderId}`
   const ts = now()
   const order = {
     id: orderId,
@@ -967,6 +1330,7 @@ export async function runBacklogJob({
     ],
   }
 
+  // Phase 1: persist pending_submit intent before Pass submit (two-phase handoff).
   const handoffData = {
     jobId: job.id,
     stationId: station.reg.id,
@@ -974,10 +1338,11 @@ export async function runBacklogJob({
     runId,
     orderId,
     nodeId,
+    submitId,
     source: candidate.source,
     issueNumber: candidate.issueNumber,
     revision: candidate.revision,
-    state: "active",
+    state: "pending_submit",
     handedOffAt: ts,
     lockTaskId: activeLock?.taskId ?? null,
     lockVersion: activeLock?.version ?? null,
@@ -996,14 +1361,67 @@ export async function runBacklogJob({
     return { ok: false, reason: "backlog_state_conflict" }
   }
 
-  const submitRes = await pass.apply({
-    type: "submit",
-    id: `submit:${orderId}`,
-    now: ts,
-    order,
-  })
-  if (!submitRes.ok) {
-    const failedState = submitRes.code === "conflict" ? "already_tracked" : "submit_failed"
+  let submitRes = null
+  try {
+    submitRes = await pass.apply({
+      type: "submit",
+      id: submitId,
+      now: ts,
+      order,
+    })
+  } catch {
+    submitRes = null
+  }
+
+  if (!submitRes?.ok) {
+    let afterSnap
+    try {
+      afterSnap = await pass.read()
+    } catch {
+      return { ok: false, reason: "order_submit_uncertain" }
+    }
+
+    if (findMatchingOrderNode(afterSnap, orderId, nodeId, candidate.source)) {
+      // Order actually landed (idempotent replay or post-commit failure) -> promote and keep lock.
+      const promoted = await promotePendingHandoff({
+        pass,
+        key: job.id,
+        version: putRes.value.version,
+        data: handoffData,
+        ts: now(),
+      })
+      const status = submitRes?.code === "conflict" ? "reconciled" : "dispatched"
+      await appendHistory({
+        pass,
+        jobId: job.id,
+        now,
+        entry: {
+          runId,
+          at: ts,
+          status,
+          orderId,
+          source: candidate.source,
+          issueNumber: candidate.issueNumber,
+          skips: scan.skips,
+        },
+      })
+      return {
+        ok: true,
+        status,
+        action: "reconciled",
+        keepLock: true,
+        ...(promoted ? {} : { promotionPending: true }),
+        orderId,
+        nodeId,
+        source: candidate.source,
+        issueNumber: candidate.issueNumber,
+        skips: scan.skips,
+      }
+    }
+
+    const otherOrder = findOtherOrderWithSource(afterSnap, candidate.source, orderId)
+    const isAlreadyTracked = Boolean(otherOrder)
+    const failedState = isAlreadyTracked ? "already_tracked" : "submit_failed"
     let rollbackOk = false
     try {
       const rollbackRes = await pass.apply({
@@ -1013,7 +1431,16 @@ export async function runBacklogJob({
         space: BACKLOG_STATE_SPACE,
         key: job.id,
         version: putRes.value.version,
-        data: { ...handoffData, state: failedState, finishedAt: now() },
+        data: {
+          ...handoffData,
+          state: failedState,
+          orderId: null,
+          nodeId: null,
+          submitId: null,
+          lockTaskId: null,
+          lockVersion: null,
+          finishedAt: now(),
+        },
       })
       rollbackOk = rollbackRes?.ok === true
     } catch {
@@ -1029,7 +1456,7 @@ export async function runBacklogJob({
           at: ts,
           status: "error",
           reason: "rollback_failed",
-          orderId,
+          orderId: null,
           source: candidate.source,
           issueNumber: candidate.issueNumber,
           skips: scan.skips,
@@ -1038,7 +1465,7 @@ export async function runBacklogJob({
       return { ok: false, reason: "rollback_failed" }
     }
 
-    if (submitRes.code === "conflict") {
+    if (isAlreadyTracked) {
       await appendHistory({
         pass,
         jobId: job.id,
@@ -1047,7 +1474,7 @@ export async function runBacklogJob({
           runId,
           at: ts,
           status: "already_tracked",
-          orderId,
+          orderId: null,
           source: candidate.source,
           issueNumber: candidate.issueNumber,
           skips: scan.skips,
@@ -1055,8 +1482,34 @@ export async function runBacklogJob({
       })
       return { ok: true, status: "already_tracked", skips: scan.skips }
     }
-    return { ok: false, reason: "order_submit_failed" }
+
+    const failReason = submitRes?.code === "conflict" ? "order_submit_conflict" : "order_submit_failed"
+    await appendHistory({
+      pass,
+      jobId: job.id,
+      now,
+      entry: {
+        runId,
+        at: ts,
+        status: "error",
+        reason: failReason,
+        orderId: null,
+        source: candidate.source,
+        issueNumber: candidate.issueNumber,
+        skips: scan.skips,
+      },
+    })
+    return { ok: false, reason: failReason }
   }
+
+  // Phase 2: promote pending_submit -> active. If promotion fails, DO NOT roll back — order is live in Pass.
+  const promoted = await promotePendingHandoff({
+    pass,
+    key: job.id,
+    version: putRes.value.version,
+    data: handoffData,
+    ts: now(),
+  })
 
   await appendHistory({
     pass,
@@ -1077,6 +1530,7 @@ export async function runBacklogJob({
     ok: true,
     status: "dispatched",
     keepLock: true,
+    ...(promoted ? {} : { promotionPending: true }),
     orderId,
     nodeId,
     source: candidate.source,
@@ -1136,15 +1590,18 @@ export async function preflightBacklogJob({
   const snap = await pass.read()
   const stateRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === job.id)
   let activeOrderClear = true
-  if (stateRec?.data?.orderId) {
+  if (stateRec?.data?.state === "pending_submit") {
+    activeOrderClear = false
+    blockers.push("pending_submit")
+  } else if (stateRec?.data?.orderId) {
     const order = snap.orders.find((o) => o.id === stateRec.data.orderId)
     const node = order?.nodes?.find((n) => n.id === (stateRec.data.nodeId ?? "n1"))
     if (node && ((node.state !== "done" && node.state !== "failed") || node.held === true)) {
       activeOrderClear = false
     }
+    if (!activeOrderClear) blockers.push("active_backlog_order")
   }
   checks.activeOrderClear = activeOrderClear
-  if (!activeOrderClear) blockers.push("active_backlog_order")
 
   const occupancy = collectProfileOccupancy({
     stationsById: policy.stationsById ?? new Map([[station.reg.id, station.reg]]),
@@ -1197,7 +1654,7 @@ export async function preflightBacklogJob({
         blockers.push("candidate_changed")
       }
     } catch (error) {
-      blockers.push(classifyBacklogError(error).code)
+      blockers.push(classifyBacklogError(error, { now: now() }).code)
     }
   }
 
