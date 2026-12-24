@@ -10,7 +10,7 @@ import { OpenCode } from "@opencode/client"
 import { openPass } from "../../src/pass/index.js"
 import { start } from "../../src/host/index.js"
 import { loadAndIntersectPolicy, validateRailOptions } from "../../src/host/policy.js"
-import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
+import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_PAGE_SIZE,
@@ -1568,3 +1568,140 @@ test(
     }
   },
 )
+
+test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, scope jobs, distinguish unknown vs 0, and reject unsafe URLs", () => {
+  const now = 1_700_000_000_000
+  const policy = {
+    canonicalDir: "/work/head",
+    isHeadLocation: true,
+    stationsById: new Map([
+      ["demo", { forgeRepo: "Example/Demo" }],
+      ["other", { forgeRepo: "Example/Other" }],
+    ]),
+    jobs: [
+      {
+        root: "/work/head",
+        stations: ["demo"],
+        job: { id: "job-scoped", kind: "deterministic", cron: "*/15 * * * *", zone: "UTC", paused: false, catchupMs: 0 },
+      },
+      {
+        root: "/work/head",
+        stations: ["demo", "other"],
+        job: { id: "job-multi-repo", kind: "agent", cron: "0 9 * * *", zone: "UTC", paused: true },
+      },
+      {
+        root: "/work/foreign",
+        stations: ["other"],
+        job: { id: "job-foreign", kind: "deterministic", cron: "0 * * * *", zone: "UTC", paused: false, catchupMs: 0 },
+      },
+    ],
+  }
+  const snap = {
+    tasks: [
+      { kind: "job", target: "job-scoped", state: "done" },
+      { kind: "job", target: "job-scoped", state: "leased" },
+      { kind: "station", target: "demo", state: "sent", payload: { orderId: "ord-9" } },
+      { kind: "station", target: "demo", state: "sent", payload: { orderId: "unrelated-ord" } },
+    ],
+    records: [
+      {
+        space: "schedule",
+        key: "job-scoped",
+        data: { paused: false, nextDue: now + 60_000, lastAttempt: now, lastSuccess: now, skipped: 0, lastError: null },
+      },
+      {
+        space: "jobrun",
+        key: "job-scoped",
+        data: { active: true, state: "awaiting_terminal_release", handedOffOrderId: "ord-9", handedOffSource: "github:example/demo#9" },
+      },
+      {
+        space: "backlog_history",
+        key: "job-scoped",
+        data: {
+          entries: [
+            {
+              runId: "r-1",
+              at: now - 1000,
+              status: "dispatched",
+              reason: null,
+              orderId: "ord-9",
+              source: "github:example/demo#9",
+              issueNumber: 9,
+              skips: { pull_request: 1, assigned: 0, label: 0, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0 },
+            },
+          ],
+        },
+      },
+    ],
+  }
+
+  // Head location with head-chef enabled -> controls available
+  const autos = collectRailAutomations({ snap, policy, state: { enabledAgents: { "head-chef": true } } })
+  assert.deepEqual(autos.map((a) => a.jobId), ["job-multi-repo", "job-scoped"])
+  const multi = autos[0]
+  assert.equal(multi.repo, null, "mixed station repos must yield null")
+  assert.equal(multi.catchupMs, 0)
+  assert.deepEqual(multi.counts, { runs: 0, agents: 0, skips: null }, "missing schedule record keeps counts.skips as null")
+
+  const scoped = autos[1]
+  assert.deepEqual(scoped.stations, ["demo"])
+  assert.equal(scoped.cron, "*/15 * * * *")
+  assert.equal(scoped.zone, "UTC")
+  assert.equal(scoped.catchupMs, 0)
+  assert.equal(scoped.repo, "example/demo")
+  assert.equal(scoped.activeIssueUrl, "https://github.com/example/demo/issues/9")
+  assert.equal(scoped.history[0].issueUrl, "https://github.com/example/demo/issues/9")
+  assert.deepEqual(scoped.counts, { runs: 2, agents: 1, skips: 0 }, "measured 0 skips preserved; unrelated station task not double-counted")
+  assert.deepEqual(scoped.controls, { available: true, mode: "head_session", reason: null })
+
+  // head-chef unavailable -> controls unavailable
+  const noHead = collectRailAutomations({ snap, policy, state: { enabledAgents: {} } })
+  assert.deepEqual(noHead[1].controls, { available: false, mode: "unavailable", reason: "head_agent_unavailable" })
+
+  // non-head location -> controls unavailable
+  const nonHead = collectRailAutomations({ snap: { records: [] }, policy: { ...policy, isHeadLocation: false }, state: { enabledAgents: { "head-chef": true } } })
+  assert.deepEqual(nonHead[1].controls, { available: false, mode: "unavailable", reason: "not_head_location" })
+  assert.deepEqual(nonHead[1].counts, { runs: null, agents: null, skips: null })
+
+  // sanitizeSnapshotOutput rejects unsafe URLs (coerces to null) & stays backwards compatible with legacy items omitting new optional fields
+  const sanitized = sanitizeSnapshotOutput(
+    makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+      automations: [
+        {
+          ...scoped,
+          activeIssueUrl: "javascript:alert(1)",
+          history: [{ ...scoped.history[0], issueUrl: "http://github.com/example/demo/issues/9" }],
+        },
+        {
+          jobId: "legacy-job",
+          kind: "deterministic",
+          paused: false,
+          nextDue: null,
+          lastAttempt: null,
+          lastSuccess: null,
+          skipped: 0,
+          lastError: null,
+          lockActive: false,
+          lockState: null,
+          activeOrderId: null,
+          activeSource: null,
+          history: [],
+        },
+      ],
+    }),
+  )
+  assert.equal(sanitized.ok, true)
+  assert.equal(sanitized.value.automations[0].activeIssueUrl, null)
+  assert.equal(sanitized.value.automations[0].history[0].issueUrl, null)
+  assert.equal(sanitized.value.automations[1].jobId, "legacy-job")
+  assert.equal("controls" in sanitized.value.automations[1], false)
+  assert.equal(
+    sanitizeSnapshotOutput(
+      makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+        automations: [{ ...scoped, controls: { available: true, mode: "unavailable", reason: null } }],
+      }),
+    ).ok,
+    false,
+    "mismatched controls.available and controls.mode must be rejected",
+  )
+})

@@ -81,6 +81,14 @@ The `escoffier.rail` snapshot also projects a read-only `stations` inventory see
 - **Home Head Chef observe-only registrations:** Projects added through Home Head Chef conversational onboarding (see [Register a project](tools.md#register-a-project)) appear in **Stations** on the next live refresh without a restart, with `capacity` left `null`. They remain persistent local observe-only metadata under the same privacy and read-only contract—no permissions granted, no automatic dispatch, and no edits to the target repository.
 - **Same privacy and read-only contract:** Stations expose no sources, task records, dependency links, session bindings, raw briefs or mutation controls.
 
+## Automations tab
+
+Both OpenCode Desktop (**Automations** tab, sidebar **Automations** button when jobs exist, and **Escoffier: Open Automations**) and OpenCode Terminal (`/rail automations`, or `a` / `Tab` inside `/rail`) display the optional, redacted `automations` array returned by `escoffier.rail`. Because the backlog scheduler and notification delivery changes are already merged on `main`, no stacked PR merge order is required.
+
+- **Measured vs unknown data:** Cards show scoped `jobId`, kind (`Deterministic` / `Agent`), status (`Active`, `Paused`, `Running`, `Error`, or `Unknown`), scoped station(s), repo (when all scoped stations share one repository), cadence (`cron`, `zone`, and `catchupMs` policy), next run, last attempt, last success, redacted error/lock reasons, active GitHub issue and order links, measured run/agent/skip counts, and expandable history (up to 20 entries with precheck skip breakdowns). When a server snapshot omits `automations`, the UI shows **Automation inventory unknown** rather than `No automations configured` (`[]`). Nullable counts (`counts.runs`, `counts.agents`, `counts.skips`) display **Unknown** rather than coercing missing data to `0`, and missing timestamps display **Unknown** when no schedule record exists (or **Never** when a schedule record exists with no attempt/success yet).
+- **Safe links:** Issue links are rendered as clickable external links only when they strictly match `https://github.com/<owner>/<repo>/issues/<N>`; malformed or non-HTTPS URLs are rejected. Order links jump to the **Board** tab and isolate the linked `orderId`.
+- **Consent-gated controls (zero idle AI calls):** Rendering, polling, switching tabs, and clicking refresh never prompt a model or mutate schedules. Clicking **Run now**, **Pause**, or **Resume** never mutates state directly and never bypasses `pass_schedule` or consent verification: when `controls.available` is `true` (Head location with `head-chef` enabled), it displays an explicit consent-required banner with the exact `pass_schedule({ jobId, action })` command to run in Head Chef; when `controls.available` is `false` or unknown on an older server snapshot, the buttons are disabled with safe guidance. Desktop GUI keeps `capabilities = ["server-rpc"]` only.
+
 ## Live board, searchable history and pagination
 
 - **Live board (empty query):** Displays active tasks, **failures** (which stay visible in `orders` once unheld and no sibling nodes remain active; otherwise `cooking`), and recently **served** (successfully completed) cards within `servedRetentionHours`, using balanced column ordering across `orders`, `cooking` and `served`.
@@ -94,7 +102,9 @@ The `escoffier.rail` snapshot also projects a read-only `stations` inventory see
 
 | Keys | Action |
 |---|---|
-| `Tab` / `s` | Switch between the Rail board (`Orders`) and `Stations` view |
+| `Tab` | Cycle between `Board`, `Stations` and `Automations` views |
+| `s` / `a` | Toggle `Stations` or `Automations` view |
+| `x` | Dismiss the schedule control guidance notice (`Automations` view) |
 | `f` | Cycle `Stations` filter (`All` / `In Pass` / `Pass idle`) in `Stations` view |
 | `left` / `h`, `right` / `l` | Previous / next column (board view) |
 | `1`, `2`, `3` | Jump to `Orders`, `Cooking` or `Served` column (board view), or filter `All`, `In Pass` or `Pass idle` (`Stations` view) |

@@ -6,6 +6,7 @@ import {
   currentStepLine,
   findCardById,
   flattenCardsToTaskItems,
+  formatAutomationsTabLabel,
   formatElapsed,
   formatFreshness,
   formatPrStatusLabel,
@@ -27,6 +28,7 @@ import {
 } from "../model.js"
 import { OrderDetail } from "./OrderDetail.tsx"
 import { StationsView } from "./StationsView.tsx"
+import { AutomationsView } from "./AutomationsView.tsx"
 
 export interface RailBoardProps {
   readonly controller: any
@@ -88,6 +90,7 @@ export function RailBoard(props: RailBoardProps) {
   const settings = createMemo(() => snapshot()?.settings)
   const activeView = createMemo(() => railState().view ?? "board")
   const stations = createMemo(() => snapshot()?.stations ?? null)
+  const automations = createMemo(() => snapshot()?.automations ?? null)
   const queryMode = createMemo(() => getQueryMode(railState().query))
   const isolatedOrderId = createMemo(() => railState().isolatedOrderId ?? null)
   const flattened = createMemo(() => flattenCardsToTaskItems(snapshot()?.cards ?? []))
@@ -203,7 +206,7 @@ export function RailBoard(props: RailBoardProps) {
     commands: [
       {
         id: "escoffier.rail.view.toggle",
-        title: "Switch Rail Board / Stations view",
+        title: "Switch Rail Board / Stations / Automations view",
         bind: "tab",
         run: () => {
           if (railState().selection?.detailCardId) return
@@ -214,7 +217,22 @@ export function RailBoard(props: RailBoardProps) {
         bind: "s",
         run: () => {
           if (railState().selection?.detailCardId) return
-          props.controller.toggleView()
+          props.controller.setView(activeView() === "stations" ? "board" : "stations")
+        },
+      },
+      {
+        bind: "a",
+        run: () => {
+          if (railState().selection?.detailCardId) return
+          props.controller.setView(activeView() === "automations" ? "board" : "automations")
+        },
+      },
+      {
+        bind: "x",
+        run: () => {
+          if (activeView() === "automations") {
+            props.controller.clearAutomationNotice()
+          }
         },
       },
       {
@@ -300,6 +318,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("down")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("down")
           } else {
             props.controller.navigate("down")
           }
@@ -310,6 +330,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("down")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("down")
           } else {
             props.controller.navigate("down")
           }
@@ -322,6 +344,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("up")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("up")
           } else {
             props.controller.navigate("up")
           }
@@ -332,6 +356,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("up")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("up")
           } else {
             props.controller.navigate("up")
           }
@@ -342,6 +368,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("first")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("first")
           } else {
             props.controller.navigate("first")
           }
@@ -352,6 +380,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("first")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("first")
           } else {
             props.controller.navigate("first")
           }
@@ -362,6 +392,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("last")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("last")
           } else {
             props.controller.navigate("last")
           }
@@ -372,6 +404,8 @@ export function RailBoard(props: RailBoardProps) {
         run: () => {
           if (activeView() === "stations") {
             props.controller.navigateStation("last")
+          } else if (activeView() === "automations") {
+            props.controller.navigateAutomation("last")
           } else {
             props.controller.navigate("last")
           }
@@ -382,6 +416,14 @@ export function RailBoard(props: RailBoardProps) {
         title: "Inspect Rail order",
         bind: "return",
         run: () => {
+          if (activeView() === "automations") {
+            const list = automations() ?? []
+            const selected = list[railState().automationIndex ?? 0]
+            if (selected?.activeOrderId) {
+              props.controller.openOrderFromAutomation(selected.activeOrderId)
+            }
+            return
+          }
           if (activeView() !== "board") return
           if (railState().selection?.detailCardId) {
             props.controller.navigate("closeDetail")
@@ -406,7 +448,7 @@ export function RailBoard(props: RailBoardProps) {
         title: "Search Rail orders",
         bind: "/",
         run: () => {
-          if (activeView() === "stations") {
+          if (activeView() !== "board") {
             props.controller.setView("board")
           }
           return openSearchPrompt()
@@ -417,7 +459,7 @@ export function RailBoard(props: RailBoardProps) {
         title: "Toggle Rail history",
         bind: "shift+h",
         run: () => {
-          if (activeView() === "stations") {
+          if (activeView() !== "board") {
             props.controller.setView("board")
           }
           void props.controller.toggleHistory()
@@ -428,6 +470,14 @@ export function RailBoard(props: RailBoardProps) {
         title: "Isolate selected order across lanes",
         bind: "o",
         run: () => {
+          if (activeView() === "automations") {
+            const list = automations() ?? []
+            const selected = list[railState().automationIndex ?? 0]
+            if (selected?.activeOrderId) {
+              props.controller.openOrderFromAutomation(selected.activeOrderId)
+            }
+            return
+          }
           if (activeView() === "board" && !railState().selection?.detailCardId) {
             props.controller.toggleIsolateSelected()
           }
@@ -758,6 +808,16 @@ export function RailBoard(props: RailBoardProps) {
               {formatStationsTabLabel(stations())}
             </text>
           </box>
+          <box
+            paddingLeft={1}
+            paddingRight={1}
+            backgroundColor={activeView() === "automations" ? colors().bgSelection : colors().bgRaised}
+            onMouseUp={() => props.controller.setView("automations")}
+          >
+            <text fg={activeView() === "automations" ? colors().textSelection : colors().textMuted}>
+              {formatAutomationsTabLabel(automations())}
+            </text>
+          </box>
           <Show when={activeView() === "board"}>
             <text fg={colors().textMuted}>{`[${modeBadge()}]`}</text>
             <Show
@@ -885,23 +945,46 @@ export function RailBoard(props: RailBoardProps) {
           <Show
             when={activeView() === "board"}
             fallback={
-              <StationsView
-                stations={stations()}
-                settings={settings()}
-                asOf={snapshot()?.asOf ?? nowMs()}
-                filter={railState().stationFilter ?? "all"}
-                selectedIndex={railState().stationIndex ?? 0}
-                width={termWidth()}
-                onSelectFilter={(nextFilter) => props.controller.setStationFilter(nextFilter)}
-                onSelectIndex={(idx) => {
-                  const cur = railState().stationIndex ?? 0
-                  if (idx === cur) return
-                  const action = idx > cur ? "down" : "up"
-                  for (let step = 0; step < Math.abs(idx - cur); step += 1) {
-                    props.controller.navigateStation(action)
-                  }
-                }}
-              />
+              <Show
+                when={activeView() === "stations"}
+                fallback={
+                  <AutomationsView
+                    automations={automations()}
+                    selectedIndex={railState().automationIndex ?? 0}
+                    notice={railState().automationNotice ?? null}
+                    width={termWidth()}
+                    onSelectIndex={(idx) => {
+                      const cur = railState().automationIndex ?? 0
+                      if (idx === cur) return
+                      const action = idx > cur ? "down" : "up"
+                      for (let step = 0; step < Math.abs(idx - cur); step += 1) {
+                        props.controller.navigateAutomation(action)
+                      }
+                    }}
+                    onRequestAction={(jobId, action) => props.controller.requestAutomationAction(jobId, action)}
+                    onDismissNotice={() => props.controller.clearAutomationNotice()}
+                    onOpenOrder={(orderId) => props.controller.openOrderFromAutomation(orderId)}
+                  />
+                }
+              >
+                <StationsView
+                  stations={stations()}
+                  settings={settings()}
+                  asOf={snapshot()?.asOf ?? nowMs()}
+                  filter={railState().stationFilter ?? "all"}
+                  selectedIndex={railState().stationIndex ?? 0}
+                  width={termWidth()}
+                  onSelectFilter={(nextFilter) => props.controller.setStationFilter(nextFilter)}
+                  onSelectIndex={(idx) => {
+                    const cur = railState().stationIndex ?? 0
+                    if (idx === cur) return
+                    const action = idx > cur ? "down" : "up"
+                    for (let step = 0; step < Math.abs(idx - cur); step += 1) {
+                      props.controller.navigateStation(action)
+                    }
+                  }}
+                />
+              </Show>
             }
           >
             <Show
@@ -982,11 +1065,15 @@ export function RailBoard(props: RailBoardProps) {
         <text fg={colors().textFaint}>
           {activeView() === "stations"
             ? layout().mode === "narrow"
-              ? "↑/↓ station  f filter  s board  r refresh  Esc back"
-              : "j/k or ↑/↓ station  •  f or 1/2/3 filter (All/Active/Idle)  •  s/Tab board  •  r refresh  •  Esc back"
-            : layout().mode === "narrow"
-              ? "←/→ col  ↑/↓ task  Enter detail  o isolate  / search  Esc back"
-              : "h/l or ←/→ col  •  j/k or ↑/↓ task  •  Enter detail  •  o isolate order  •  s/Tab stations  •  / search  •  Shift+H history  •  c clear  •  [/] page  •  r refresh  •  Esc back"}
+              ? "↑/↓ station  f filter  Tab view  r refresh  Esc back"
+              : "j/k or ↑/↓ station  •  f or 1/2/3 filter (All/Active/Idle)  •  Tab cycle  •  s board  •  a automations  •  r refresh  •  Esc back"
+            : activeView() === "automations"
+              ? layout().mode === "narrow"
+                ? "↑/↓ job  o/Enter order  x dismiss  Tab view  r refresh"
+                : "j/k or ↑/↓ job  •  o/Enter open order  •  x dismiss notice  •  Tab cycle  •  a/s views  •  r refresh  •  Esc back (Run/Pause/Resume via Head Chef consent)"
+              : layout().mode === "narrow"
+                ? "←/→ col  ↑/↓ task  Enter detail  o isolate  / search  Esc back"
+                : "h/l or ←/→ col  •  j/k or ↑/↓ task  •  Enter detail  •  o isolate order  •  Tab/s/a views  •  / search  •  Shift+H history  •  c clear  •  [/] page  •  r refresh  •  Esc back"}
         </text>
         <text fg={colors().textFaint}>Read-only</text>
       </box>

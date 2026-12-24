@@ -88,7 +88,7 @@ export function createRailTuiPlugin(deps?: { readonly railRpc?: typeof RailRpc }
           name: RAIL_ROUTE_NAME,
           data: { query: parsed.query, view: parsed.view },
         })
-        if (parsed.view === "stations") {
+        if (parsed.view === "stations" || parsed.view === "automations") {
           await boardController.refresh()
         } else if (input !== undefined && input.trim().length > 0) {
           await boardController.setQuery(parsed.query)

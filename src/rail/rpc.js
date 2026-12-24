@@ -76,6 +76,7 @@ const PROGRESS_SCHEMA = {
 }
 
 // Optional on the wire: older servers do not send it, and older clients ignore it.
+const NULLABLE_NONNEG_INT = { anyOf: [{ type: "integer", minimum: 0 }, { type: "null" }] }
 const AUTOMATION_SKIPS_SCHEMA = closed({
   pull_request: { type: "integer", minimum: 0 },
   assigned: { type: "integer", minimum: 0 },
@@ -86,36 +87,82 @@ const AUTOMATION_SKIPS_SCHEMA = closed({
   linked_pr: { type: "integer", minimum: 0 },
 })
 
+const AUTOMATION_COUNTS_SCHEMA = closed({
+  runs: NULLABLE_NONNEG_INT,
+  agents: NULLABLE_NONNEG_INT,
+  skips: NULLABLE_NONNEG_INT,
+})
+
+const AUTOMATION_CONTROLS_SCHEMA = closed({
+  available: { type: "boolean" },
+  mode: { type: "string", enum: ["head_session", "unavailable"] },
+  reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+})
+
 const AUTOMATIONS_SCHEMA = {
   type: "array",
-  items: closed({
-    jobId: { type: "string", maxLength: 64 },
-    kind: { type: "string", enum: ["agent", "deterministic"] },
-    paused: { type: "boolean" },
-    nextDue: NULLABLE_NUMBER,
-    lastAttempt: NULLABLE_NUMBER,
-    lastSuccess: NULLABLE_NUMBER,
-    skipped: { type: "integer", minimum: 0 },
-    lastError: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-    lockActive: { type: "boolean" },
-    lockState: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-    activeOrderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-    activeSource: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
-    history: {
-      type: "array",
-      maxItems: 20,
-      items: closed({
-        runId: { type: "string", maxLength: 160 },
-        at: { type: "number" },
-        status: { type: "string", maxLength: 64 },
-        reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-        orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-        source: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
-        issueNumber: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
-        skips: AUTOMATION_SKIPS_SCHEMA,
-      }),
+  items: {
+    type: "object",
+    properties: {
+      jobId: { type: "string", maxLength: 64 },
+      kind: { type: "string", enum: ["agent", "deterministic"] },
+      paused: { type: "boolean" },
+      nextDue: NULLABLE_NUMBER,
+      lastAttempt: NULLABLE_NUMBER,
+      lastSuccess: NULLABLE_NUMBER,
+      skipped: { type: "integer", minimum: 0 },
+      lastError: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+      lockActive: { type: "boolean" },
+      lockState: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+      activeOrderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+      activeSource: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
+      history: {
+        type: "array",
+        maxItems: 20,
+        items: {
+          type: "object",
+          properties: {
+            runId: { type: "string", maxLength: 160 },
+            at: { type: "number" },
+            status: { type: "string", maxLength: 64 },
+            reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+            orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+            source: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
+            issueNumber: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+            issueUrl: { anyOf: [{ type: "string", maxLength: 300 }, { type: "null" }] },
+            skips: AUTOMATION_SKIPS_SCHEMA,
+          },
+          required: ["runId", "at", "status", "reason", "orderId", "source", "issueNumber", "skips"],
+          additionalProperties: false,
+        },
+      },
+      // Optional enrichment fields: older servers omit them, older clients ignore them.
+      stations: { type: "array", maxItems: 64, items: { type: "string", maxLength: 64 } },
+      cron: { anyOf: [{ type: "string", maxLength: 256 }, { type: "null" }] },
+      zone: { anyOf: [{ type: "string", maxLength: 100 }, { type: "null" }] },
+      catchupMs: NULLABLE_NONNEG_INT,
+      repo: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
+      activeIssueUrl: { anyOf: [{ type: "string", maxLength: 300 }, { type: "null" }] },
+      counts: AUTOMATION_COUNTS_SCHEMA,
+      controls: AUTOMATION_CONTROLS_SCHEMA,
     },
-  }),
+    required: [
+      "jobId",
+      "kind",
+      "paused",
+      "nextDue",
+      "lastAttempt",
+      "lastSuccess",
+      "skipped",
+      "lastError",
+      "lockActive",
+      "lockState",
+      "activeOrderId",
+      "activeSource",
+      "history",
+    ],
+    additionalProperties: false,
+  },
 }
 
 const ERROR_SCHEMA = {

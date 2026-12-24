@@ -3,6 +3,8 @@ import {
   RAIL_PAGE_SIZE,
   RAIL_STATION_FILTERS,
   RAIL_VIEWS,
+  buildScheduleGuidance,
+  clampAutomationIndex,
   clampSelection,
   clampStationIndex,
   createInitialSelection,
@@ -12,6 +14,7 @@ import {
   getQueryMode,
   getSelectedCard,
   groupItemsByLane,
+  moveAutomationIndex,
   moveSelection,
   moveStationIndex,
   normalizeSnapshot,
@@ -50,6 +53,8 @@ export function createRailController({
     view: "board",
     stationFilter: "all",
     stationIndex: 0,
+    automationIndex: 0,
+    automationNotice: null,
     selection: createInitialSelection(),
     disposed: false,
   }
@@ -166,6 +171,10 @@ export function createRailController({
         state.stationFilter,
         state.stationIndex,
       )
+      const nextAutomationIndex = clampAutomationIndex(
+        snapshot.automations ?? [],
+        state.automationIndex,
+      )
       updateState({
         loading: false,
         refreshing: false,
@@ -174,6 +183,7 @@ export function createRailController({
         lastSuccessAt: now(),
         selection: nextSelection,
         stationIndex: nextStationIndex,
+        automationIndex: nextAutomationIndex,
       })
       scheduleAutoRefresh()
       return snapshot
@@ -330,7 +340,7 @@ export function createRailController({
       const target = RAIL_VIEWS.includes(nextView) ? nextView : "board"
       if (target === state.view) return state.view
       const nextSelection =
-        target === "stations" && state.selection.detailCardId
+        target !== "board" && state.selection.detailCardId
           ? { ...state.selection, detailCardId: null }
           : state.selection
       const nextStationIndex = clampStationIndex(
@@ -338,16 +348,69 @@ export function createRailController({
         state.stationFilter,
         state.stationIndex,
       )
+      const nextAutomationIndex = clampAutomationIndex(
+        state.snapshot?.automations ?? [],
+        state.automationIndex,
+      )
       updateState({
         view: target,
         selection: nextSelection,
         stationIndex: nextStationIndex,
+        automationIndex: nextAutomationIndex,
       })
       return target
     },
 
     toggleView() {
-      return this.setView(state.view === "stations" ? "board" : "stations")
+      const idx = RAIL_VIEWS.indexOf(state.view)
+      const next = RAIL_VIEWS[(idx + 1) % RAIL_VIEWS.length]
+      return this.setView(next)
+    },
+
+    navigateAutomation(action) {
+      if (state.disposed) return state.automationIndex
+      const nextIndex = moveAutomationIndex(
+        state.snapshot?.automations ?? [],
+        state.automationIndex,
+        action,
+      )
+      if (nextIndex !== state.automationIndex) {
+        updateState({ automationIndex: nextIndex })
+      }
+      return nextIndex
+    },
+
+    requestAutomationAction(jobId, action) {
+      if (state.disposed) return null
+      const auto = (state.snapshot?.automations ?? []).find((a) => a.jobId === jobId) ?? null
+      if (!auto) return null
+      const guidance = buildScheduleGuidance(jobId, action, auto.controls)
+      const notice = {
+        jobId,
+        action,
+        message: guidance.message,
+        command: guidance.command,
+        allowed: guidance.allowed,
+      }
+      updateState({ automationNotice: notice })
+      return notice
+    },
+
+    clearAutomationNotice() {
+      if (state.disposed || state.automationNotice === null) return
+      updateState({ automationNotice: null })
+    },
+
+    openOrderFromAutomation(orderId) {
+      if (state.disposed || typeof orderId !== "string" || orderId.length === 0) return null
+      const grouped = groupedForState(state.snapshot, state.query, orderId)
+      const nextSelection = clampSelection(grouped, { ...state.selection, index: 0, detailCardId: null })
+      updateState({
+        view: "board",
+        isolatedOrderId: orderId,
+        selection: nextSelection,
+      })
+      return orderId
     },
 
     setStationFilter(nextFilter) {

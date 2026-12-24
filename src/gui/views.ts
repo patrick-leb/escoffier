@@ -4,18 +4,27 @@ import {
   RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
   clampPollIntervalSeconds,
+  deriveAutomationStatus,
   filterStations,
   flattenCardsToTaskItems,
+  formatCadence,
   formatElapsed,
   formatFreshness,
   formatOrderUpdated,
   formatPrStatusLabel,
+  formatSkipBreakdown,
+  formatTimestampLabel,
   isQuietAssignment,
+  isSafeGitHubIssueUrl,
+  summarizeAutomations,
   summarizeStations,
   workspaceLabel,
 } from "./contract.ts"
 import type {
   RailAssignmentStatus,
+  RailAutomation,
+  RailAutomationAction,
+  RailAutomationStatus,
   RailColumn,
   RailOrderSummary,
   RailProgress,
@@ -209,6 +218,7 @@ export interface SidebarViewInput {
   onToggleCollapsed: (nextCollapsed: boolean) => void
   onOpenPanel: () => void
   onOpenStations?: () => void
+  onOpenAutomations?: () => void
   onRefresh: () => void
 }
 
@@ -480,6 +490,15 @@ export function renderSidebarSummary(input: SidebarViewInput): any {
               onPress: view.Handler(() => input.onOpenStations?.()),
             })
           : null,
+        snapshot && snapshot.automations !== null && snapshot.automations.length > 0 && input.onOpenAutomations
+          ? ui.button({
+              key: "rail-sidebar-open-automations",
+              text: "Automations",
+              size: "small",
+              variant: "ghost",
+              onPress: view.Handler(() => input.onOpenAutomations?.()),
+            })
+          : null,
       ]),
       state?.directory
         ? ui.iconButton({
@@ -555,6 +574,10 @@ export interface PanelViewInput {
   onToggleCard: (cardId: string) => void
   onToggleIsolateOrder?: (orderId: string) => void
   onClearIsolatedOrder?: () => void
+  onToggleAutomation?: (jobId: string) => void
+  onRequestAutomationAction?: (jobId: string, action: RailAutomationAction) => void
+  onDismissAutomationNotice?: () => void
+  onOpenOrder?: (orderId: string) => void
   onOpenUrl: (url: string) => void
   onSelectCompactColumn: (col: CompactColumnFilter) => void
   onPrevPage: () => void
@@ -576,6 +599,10 @@ export function renderKanbanPanel(input: PanelViewInput): any {
         ? `Stations (${RAIL_MAX_STATIONS}+)`
         : `Stations (${snapshot.stations.length})`
       : "Stations"
+  const automationsLabel =
+    snapshot && snapshot.automations !== null
+      ? `Automations (${snapshot.automations.length})`
+      : "Automations"
 
   const headerChildren: any[] = [
     ui.row({ w: "full", align: "center", gap: 8, wrap: isCompact }, [
@@ -591,9 +618,15 @@ export function renderKanbanPanel(input: PanelViewInput): any {
         items: [
           { id: "board", label: "Board", icon: "checklist" },
           { id: "stations", label: stationsLabel, icon: "clock" },
+          { id: "automations", label: automationsLabel, icon: "refresh" },
         ],
         onChange: view.Handler((ev: any) => {
-          const val = ev?.value === "stations" ? "stations" : "board"
+          const val =
+            ev?.value === "stations"
+              ? "stations"
+              : ev?.value === "automations"
+                ? "automations"
+                : "board"
           input.onSelectTab(val)
         }),
       }),
@@ -672,7 +705,9 @@ export function renderKanbanPanel(input: PanelViewInput): any {
   const bodyNode =
     activeTab === "stations"
       ? renderStationsBody(input, settings, isCompact)
-      : renderPanelBody(input, settings, isCompact)
+      : activeTab === "automations"
+        ? renderAutomationsBody(input, settings, isCompact)
+        : renderPanelBody(input, settings, isCompact)
   const footerNode = activeTab === "board" ? renderPaginationFooter(input) : null
 
   return ui.col({ key: "rail-root", w: "full", h: "full", fill: "bg-base" }, [
@@ -2217,4 +2252,608 @@ function renderPaginationFooter(input: PanelViewInput): any {
       ]),
     ],
   )
+}
+
+const AUTOMATION_STATUS_META: Record<
+  RailAutomationStatus,
+  { label: string; icon: string; badge: BadgeTone; borderColor: string; iconColor: string }
+> = {
+  active: { label: "Active", icon: "circle-check", badge: "success", borderColor: "border-weak", iconColor: "status-success" },
+  paused: { label: "Paused", icon: "clock", badge: "neutral", borderColor: "border-weak", iconColor: "icon-weak" },
+  locked: { label: "Running", icon: "refresh", badge: "accent", borderColor: "accent", iconColor: "accent" },
+  error: { label: "Error", icon: "circle-exclamation", badge: "danger", borderColor: "status-danger", iconColor: "status-danger" },
+  unknown: { label: "Unknown", icon: "warning", badge: "warning", borderColor: "status-warning", iconColor: "status-warning" },
+}
+
+function renderAutomationsBody(
+  input: PanelViewInput,
+  _settings: RailSettings,
+  isCompact: boolean,
+): any {
+  const { ui, view, state, isLive } = input
+
+  if (!state || !state.directory) {
+    return ui.col(
+      { key: "rail-automations-no-workspace", w: "full", grow: 1, center: true, pad: 24, gap: 8 },
+      [
+        ui.icon("refresh", { size: 22, color: "icon-weak" }),
+        ui.text("No active workspace", TEXT_TITLE),
+        ui.text(
+          "Open a session in a workspace to inspect its scoped automations.",
+          { size: 12, color: "text-weak", textAlign: "center", maxW: 320 },
+        ),
+      ],
+    )
+  }
+
+  const snapshot = state.snapshot
+
+  if (state.loading && !snapshot) {
+    return ui.col(
+      { key: "rail-automations-loading", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
+      [
+        ui.loader(),
+        ui.text("Loading automations…", { size: 12, color: "text-weak" }),
+      ],
+    )
+  }
+
+  if ((state.error || !isLive) && !snapshot) {
+    return ui.col(
+      { key: "rail-automations-error", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
+      [
+        ui.icon("circle-exclamation", { size: 22, color: "status-danger" }),
+        ui.text(!isLive ? "Server offline" : "Unable to load automations", TEXT_TITLE),
+        ui.text(
+          state.error || "Connect to your Escoffier server to view automation status.",
+          { size: 12, color: "text-weak", textAlign: "center", maxW: 360 },
+        ),
+        ui.button({
+          key: "rail-automations-error-retry",
+          text: "Try again",
+          icon: "refresh",
+          size: "small",
+          variant: "outline",
+          onPress: view.Handler(() => input.onRefresh()),
+        }),
+      ],
+    )
+  }
+
+  if (!snapshot) return null
+
+  if (snapshot.automations === null) {
+    return ui.col(
+      { key: "rail-automations-unknown", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
+      [
+        ui.icon("warning", { size: 22, color: "status-warning" }),
+        ui.text("Automation inventory unknown", TEXT_TITLE),
+        ui.text(
+          "This server snapshot did not include automation metadata.",
+          { size: 12, color: "text-weak", textAlign: "center", maxW: 340 },
+        ),
+        ui.button({
+          key: "rail-automations-unknown-retry",
+          text: "Refresh",
+          icon: "refresh",
+          size: "small",
+          variant: "outline",
+          onPress: view.Handler(() => input.onRefresh()),
+        }),
+      ],
+    )
+  }
+
+  if (snapshot.automations.length === 0) {
+    return ui.col(
+      { key: "rail-automations-empty", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
+      [
+        ui.icon("circle-check", { size: 22, color: "icon-weak" }),
+        ui.text("No automations configured", TEXT_TITLE),
+        ui.text(
+          "No scheduled jobs are registered for this workspace policy.",
+          { size: 12, color: "text-weak", textAlign: "center", maxW: 340 },
+        ),
+      ],
+    )
+  }
+
+  const summary = summarizeAutomations(snapshot.automations)
+  const notice = state.automationNotice ?? null
+
+  const scopeNotice = ui.frame(
+    {
+      key: "rail-automations-scope",
+      direction: "row",
+      w: "full",
+      px: 10,
+      py: 7,
+      gap: 7,
+      align: "center",
+      radius: 8,
+      fill: "bg-weak",
+      border: "border-weak",
+      borderWidth: 1,
+    },
+    [
+      ui.icon("checklist", { size: 12, color: "icon-weak" }),
+      ui.text(
+        "Read-only view · Zero idle AI calls. Schedule actions never mutate directly — they route through consent-gated pass_schedule in Head Chef.",
+        { size: 11, color: "text-weak", grow: 1, wrap: true },
+      ),
+    ],
+  )
+
+  const noticeBanner = notice
+    ? ui.frame(
+        {
+          key: "rail-automations-notice",
+          direction: "col",
+          w: "full",
+          px: 10,
+          py: 8,
+          gap: 6,
+          radius: 8,
+          fill: notice.allowed ? "surface-1" : "status-warning-bg",
+          border: notice.allowed ? "accent" : "status-warning",
+          borderWidth: 1,
+          label: `Schedule control notice for ${notice.jobId}`,
+        },
+        [
+          ui.row({ w: "full", align: "center", gap: 8, wrap: isCompact }, [
+            ui.icon(notice.allowed ? "clock" : "warning", {
+              size: 13,
+              color: notice.allowed ? "accent" : "status-warning",
+            }),
+            ui.text(notice.message, {
+              size: 11,
+              color: "text-strong",
+              grow: 1,
+              wrap: true,
+            }),
+            ui.button({
+              key: "rail-automations-notice-dismiss",
+              text: "Dismiss",
+              size: "small",
+              variant: "ghost",
+              label: "Dismiss schedule guidance notice",
+              onPress: view.Handler(() => input.onDismissAutomationNotice?.()),
+            }),
+          ]),
+          notice.command
+            ? ui.text(notice.command, {
+                key: "rail-automations-notice-cmd",
+                size: 11,
+                mono: true,
+                color: "text-base",
+                wrap: true,
+              })
+            : null,
+        ],
+      )
+    : null
+
+  const summaryTiles = [
+    renderAutomationSummaryTile(ui, "Jobs", summary.total, "total", "text-strong", "icon-base"),
+    renderAutomationSummaryTile(ui, "Active", summary.active, "active", summary.active > 0 ? "status-success" : "text-strong", summary.active > 0 ? "status-success" : "icon-weak"),
+    renderAutomationSummaryTile(ui, "Paused", summary.paused, "paused", "text-strong", "icon-weak"),
+    renderAutomationSummaryTile(ui, "Running", summary.locked, "locked", summary.locked > 0 ? "accent" : "text-strong", summary.locked > 0 ? "accent" : "icon-weak"),
+    renderAutomationSummaryTile(ui, "Errors", summary.errors, "errors", summary.errors > 0 ? "status-danger-strong" : "text-strong", summary.errors > 0 ? "status-danger" : "icon-weak"),
+  ]
+
+  return ui.col(
+    {
+      key: "rail-automations-view",
+      w: "full",
+      grow: 1,
+      pad: 12,
+      gap: 10,
+      scrollY: true,
+    },
+    [
+      scopeNotice,
+      noticeBanner,
+      ui.row(
+        {
+          key: "rail-automations-summary",
+          w: "full",
+          gap: 8,
+          cols: isCompact ? 3 : summaryTiles.length,
+        },
+        summaryTiles,
+      ),
+      ui.col(
+        { key: "rail-automations-list", w: "full", gap: 10 },
+        snapshot.automations.map((auto) => renderAutomationCard(input, auto, isCompact)),
+      ),
+    ],
+  )
+}
+
+function renderAutomationSummaryTile(
+  ui: any,
+  label: string,
+  count: number,
+  key: string,
+  valueColor: string,
+  dotColor: string,
+): any {
+  return ui.frame(
+    {
+      key: `rail-automation-summary-${key}`,
+      direction: "col",
+      px: 10,
+      py: 8,
+      gap: 3,
+      radius: 9,
+      fill: "surface-1",
+      border: "border-weak",
+      borderWidth: 1,
+      label: `${count} ${label.toLowerCase()} automations`,
+    },
+    [
+      ui.text(String(count), {
+        size: 16,
+        weight: "semibold",
+        color: valueColor,
+        tabular: true,
+      }),
+      ui.row({ align: "center", gap: 5 }, [
+        ui.frame({ w: 6, h: 6, radius: 3, fill: dotColor }),
+        ui.text(label, TEXT_MUTED),
+      ]),
+    ],
+  )
+}
+
+function renderAutomationCard(
+  input: PanelViewInput,
+  auto: RailAutomation,
+  isCompact: boolean,
+): any {
+  const { ui, view, state } = input
+  const status = deriveAutomationStatus(auto)
+  const meta = AUTOMATION_STATUS_META[status]
+  const expanded = Boolean(state?.expandedAutomations.has(auto.jobId))
+  const hasScheduleRecord = auto.counts.skips !== null
+  const controlsAvailable = auto.controls?.available === true
+  const disabledReason =
+    auto.controls === null
+      ? "Controls unknown on this server snapshot"
+      : auto.controls.reason === "not_head_location"
+        ? "Controls unavailable: not the Head Chef location"
+        : auto.controls.reason === "head_agent_unavailable"
+          ? "Controls unavailable: head-chef agent unavailable"
+          : "Controls unavailable"
+
+  const stationsText =
+    auto.stations === null
+      ? "Stations: unknown"
+      : auto.stations.length === 0
+        ? "Stations: none"
+        : `Stations: ${auto.stations.join(", ")}`
+
+  const latestEntry = auto.history.length > 0 ? auto.history[auto.history.length - 1] : null
+  const countLabel = (val: number | null) => (val === null ? "Unknown" : String(val))
+
+  const headerRow = ui.row({ w: "full", align: "center", gap: 7, wrap: true }, [
+    ui.icon(meta.icon, { size: 14, color: meta.iconColor }),
+    ui.text(auto.jobId, {
+      size: 13,
+      weight: "semibold",
+      color: "text-strong",
+      mono: true,
+      truncate: true,
+    }),
+    ui.badge({
+      key: `rail-automation-status-${auto.jobId}`,
+      text: meta.label,
+      variant: meta.badge,
+    }),
+    ui.badge({
+      text: auto.kind === "deterministic" ? "Deterministic" : "Agent",
+      variant: "subtle",
+    }),
+    ui.spacer(),
+    auto.repo
+      ? ui.badge({ text: auto.repo, variant: "neutral", mono: true })
+      : null,
+  ])
+
+  const metaRow = ui.row({ ...ROW_WRAP, w: "full" }, [
+    ui.text(stationsText, { size: 11, color: "text-weak", mono: auto.stations !== null && auto.stations.length > 0 }),
+    ui.text("·", TEXT_MUTED),
+    ui.text(formatCadence(auto), { size: 11, color: "text-weak", mono: true }),
+  ])
+
+  const timingRow = ui.row(
+    { w: "full", gap: 10, cols: isCompact ? 1 : 3 },
+    [
+      renderAutomationField(ui, "Next run", formatTimestampLabel(auto.nextDue, "Unknown")),
+      renderAutomationField(
+        ui,
+        "Last attempt",
+        formatTimestampLabel(auto.lastAttempt, hasScheduleRecord ? "Never" : "Unknown"),
+      ),
+      renderAutomationField(
+        ui,
+        "Last success",
+        formatTimestampLabel(auto.lastSuccess, hasScheduleRecord ? "Never" : "Unknown"),
+      ),
+    ],
+  )
+
+  const countsRow = ui.row({ ...ROW_WRAP, w: "full", gap: 8 }, [
+    ui.badge({
+      key: `rail-automation-runs-${auto.jobId}`,
+      text: `Runs: ${countLabel(auto.counts.runs)}`,
+      variant: auto.counts.runs === null ? "subtle" : "neutral",
+      mono: true,
+    }),
+    ui.badge({
+      key: `rail-automation-agents-${auto.jobId}`,
+      text: `Agents: ${countLabel(auto.counts.agents)}`,
+      variant: auto.counts.agents === null ? "subtle" : "neutral",
+      mono: true,
+    }),
+    ui.badge({
+      key: `rail-automation-skips-${auto.jobId}`,
+      text: `Skips: ${countLabel(auto.counts.skips)}`,
+      variant: auto.counts.skips === null ? "subtle" : "neutral",
+      mono: true,
+    }),
+    latestEntry
+      ? ui.text(`Latest skips: ${formatSkipBreakdown(latestEntry.skips)}`, {
+          key: `rail-automation-latest-skips-${auto.jobId}`,
+          size: 11,
+          color: "text-weaker",
+        })
+      : null,
+  ])
+
+  const alertNodes: any[] = []
+  if (auto.lockActive) {
+    alertNodes.push(
+      ui.frame(
+        {
+          key: `rail-automation-lock-${auto.jobId}`,
+          direction: "row",
+          w: "full",
+          px: 9,
+          py: 6,
+          gap: 6,
+          align: "center",
+          radius: 7,
+          fill: "surface-2",
+          border: "accent",
+          borderWidth: 1,
+        },
+        [
+          ui.icon("refresh", { size: 12, color: "accent" }),
+          ui.text(`Active run lock: ${auto.lockState ?? "active"}`, {
+            size: 11,
+            color: "text-strong",
+            mono: true,
+            wrap: true,
+          }),
+        ],
+      ),
+    )
+  }
+  if (auto.lastError) {
+    alertNodes.push(
+      ui.frame(
+        {
+          key: `rail-automation-error-${auto.jobId}`,
+          direction: "row",
+          w: "full",
+          px: 9,
+          py: 6,
+          gap: 6,
+          align: "center",
+          radius: 7,
+          fill: "status-danger-bg",
+          border: "status-danger",
+          borderWidth: 1,
+        },
+        [
+          ui.icon("circle-exclamation", { size: 12, color: "status-danger" }),
+          ui.text(`Last error: ${auto.lastError}`, {
+            size: 11,
+            color: "status-danger-strong",
+            mono: true,
+            wrap: true,
+          }),
+        ],
+      ),
+    )
+  }
+
+  const linkItems: any[] = []
+  if (auto.activeIssueUrl && isSafeGitHubIssueUrl(auto.activeIssueUrl)) {
+    linkItems.push(
+      ui.button({
+        key: `rail-automation-issue-${auto.jobId}`,
+        text: auto.activeSource ?? "Open issue",
+        icon: "outline-arrow-up-right",
+        size: "small",
+        variant: "ghost",
+        label: `Open linked GitHub issue for ${auto.jobId}`,
+        onPress: view.Handler(() => input.onOpenUrl(auto.activeIssueUrl as string)),
+      }),
+    )
+  } else if (auto.activeSource) {
+    linkItems.push(ui.text(`Source: ${auto.activeSource}`, { ...TEXT_SUBTLE, mono: true }))
+  }
+  if (auto.activeOrderId) {
+    linkItems.push(
+      ui.button({
+        key: `rail-automation-order-${auto.jobId}`,
+        text: `Order: ${auto.activeOrderId}`,
+        icon: "checklist",
+        size: "small",
+        variant: "ghost",
+        label: `Open order ${auto.activeOrderId} on Board`,
+        onPress: view.Handler(() => input.onOpenOrder?.(auto.activeOrderId as string)),
+      }),
+    )
+  }
+
+  const secondaryAction: RailAutomationAction = auto.paused ? "resume" : "pause"
+  const secondaryLabel = auto.paused ? "Resume" : "Pause"
+  const controlsRow = ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
+    ui.button({
+      key: `rail-automation-run-${auto.jobId}`,
+      text: "Run now",
+      icon: "refresh",
+      size: "small",
+      variant: "outline",
+      disabled: !controlsAvailable,
+      label: `Request manual run for ${auto.jobId} via pass_schedule`,
+      help: controlsAvailable
+        ? "Shows consent-gated pass_schedule command (does not run directly)"
+        : disabledReason,
+      onPress: view.Handler(() => input.onRequestAutomationAction?.(auto.jobId, "run")),
+    }),
+    ui.button({
+      key: `rail-automation-toggle-${auto.jobId}`,
+      text: secondaryLabel,
+      icon: auto.paused ? "circle-check" : "clock",
+      size: "small",
+      variant: "outline",
+      disabled: !controlsAvailable,
+      label: `Request ${secondaryAction} for ${auto.jobId} via pass_schedule`,
+      help: controlsAvailable
+        ? "Shows consent-gated pass_schedule command (does not mutate directly)"
+        : disabledReason,
+      onPress: view.Handler(() => input.onRequestAutomationAction?.(auto.jobId, secondaryAction)),
+    }),
+    !controlsAvailable
+      ? ui.text(disabledReason, {
+          key: `rail-automation-controls-hint-${auto.jobId}`,
+          size: 11,
+          color: "text-weaker",
+          wrap: true,
+        })
+      : ui.text("Routes through Head Chef consent", {
+          size: 11,
+          color: "text-weaker",
+        }),
+    ui.spacer(),
+    auto.history.length > 0
+      ? ui.button({
+          key: `rail-automation-history-toggle-${auto.jobId}`,
+          text: expanded ? `Hide history (${auto.history.length})` : `History (${auto.history.length})`,
+          icon: expanded ? "chevron-down" : "chevron-right",
+          size: "small",
+          variant: "ghost",
+          label: `${expanded ? "Collapse" : "Expand"} run history for ${auto.jobId}`,
+          onPress: view.Handler(() => input.onToggleAutomation?.(auto.jobId)),
+        })
+      : ui.text("No run history recorded", TEXT_MUTED),
+  ])
+
+  const children: any[] = [
+    headerRow,
+    metaRow,
+    timingRow,
+    countsRow,
+    ...alertNodes,
+    ...(linkItems.length > 0 ? [ui.row({ ...ROW_WRAP, w: "full" }, linkItems)] : []),
+    ui.divider({ my: 1 }),
+    controlsRow,
+  ]
+
+  if (expanded && auto.history.length > 0) {
+    children.push(ui.divider({ my: 1 }))
+    children.push(
+      ui.col(
+        {
+          key: `rail-automation-history-${auto.jobId}`,
+          w: "full",
+          gap: 6,
+          role: "list",
+          label: `History for ${auto.jobId}`,
+        },
+        [...auto.history].reverse().map((entry, idx) =>
+          ui.frame(
+            {
+              key: `rail-automation-hist-${auto.jobId}-${entry.runId || idx}`,
+              direction: "col",
+              w: "full",
+              px: 8,
+              py: 6,
+              gap: 3,
+              radius: 6,
+              fill: "surface-2",
+              border: "border-weak",
+              borderWidth: 1,
+              role: "listitem",
+            },
+            [
+              ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
+                ui.text(formatTimestampLabel(entry.at, "Unknown"), {
+                  size: 11,
+                  mono: true,
+                  color: "text-weak",
+                }),
+                ui.badge({ text: entry.status, variant: nodeStateBadgeVariant(entry.status) }),
+                entry.reason
+                  ? ui.text(entry.reason, { size: 11, mono: true, color: "text-base" })
+                  : null,
+                ui.spacer(),
+                ui.text(formatSkipBreakdown(entry.skips), { size: 11, color: "text-weaker" }),
+              ]),
+              entry.issueUrl && isSafeGitHubIssueUrl(entry.issueUrl) || entry.orderId
+                ? ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
+                    entry.issueUrl && isSafeGitHubIssueUrl(entry.issueUrl)
+                      ? ui.button({
+                          key: `rail-automation-hist-issue-${auto.jobId}-${idx}`,
+                          text: entry.issueNumber ? `Issue #${entry.issueNumber}` : "Open issue",
+                          icon: "outline-arrow-up-right",
+                          size: "small",
+                          variant: "ghost",
+                          onPress: view.Handler(() => input.onOpenUrl(entry.issueUrl as string)),
+                        })
+                      : null,
+                    entry.orderId
+                      ? ui.button({
+                          key: `rail-automation-hist-order-${auto.jobId}-${idx}`,
+                          text: `Order: ${entry.orderId}`,
+                          size: "small",
+                          variant: "ghost",
+                          onPress: view.Handler(() => input.onOpenOrder?.(entry.orderId as string)),
+                        })
+                      : null,
+                  ])
+                : null,
+            ],
+          ),
+        ),
+      ),
+    )
+  }
+
+  return ui.frame(
+    {
+      key: `rail-automation-card-${auto.jobId}`,
+      direction: "col",
+      w: "full",
+      pad: 12,
+      gap: 8,
+      radius: 10,
+      fill: "surface-1",
+      border: meta.borderColor,
+      borderWidth: status === "error" || status === "locked" ? 1.5 : 1,
+      label: `Automation ${auto.jobId}, status ${meta.label}, ${stationsText}`,
+    },
+    children,
+  )
+}
+
+function renderAutomationField(ui: any, label: string, value: string): any {
+  return ui.col({ gap: 1, minW: 0 }, [
+    ui.text(label, TEXT_MUTED),
+    ui.text(value, { size: 11, color: value === "Unknown" ? "text-weaker" : "text-base", mono: value !== "Unknown" && value !== "Never", truncate: true }),
+  ])
 }
