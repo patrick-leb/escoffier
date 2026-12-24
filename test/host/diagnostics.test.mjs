@@ -958,3 +958,329 @@ test("12. failed policy keeps read-only diagnostics reachable for head-chef whil
     sb.cleanup()
   }
 })
+
+test("13. regression: searchMemoryReadOnly fails closed on missing/null scope tags and caps iteration at 500 items", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const catalog = [{ product: "Orchard", area: "Core", station: "demo", requires: [] }]
+    const { repo, dbPath } = setupHomeRepo(sb, { memory: true, catalog })
+    pass = await openPass({ file: dbPath, profile: "home" })
+
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"], memory: true },
+    })
+
+    const hugeItems = [
+      // Missing / null profile -> MUST drop
+      { id: "no-prof", title: "NoProf", snippet: "drop me" },
+      { id: "null-prof", profile: null, title: "NullProf", snippet: "drop me" },
+      { id: "wrong-prof", profile: "work", title: "WrongProf", snippet: "drop me" },
+      // Missing / null stationId when scoped -> MUST drop
+      { id: "no-st", profile: "home", product: "Orchard", title: "NoStation", snippet: "drop me" },
+      { id: "null-st", profile: "home", stationId: null, product: "Orchard", title: "NullStation", snippet: "drop me" },
+      // Missing / null product when scoped -> MUST drop
+      { id: "no-prod", profile: "home", stationId: "demo", title: "NoProd", snippet: "drop me" },
+      { id: "null-prod", profile: "home", stationId: "demo", product: null, title: "NullProd", snippet: "drop me" },
+      // Valid exact match
+      { id: "ok-1", profile: "home", stationId: "demo", product: "Orchard", title: "Exact", snippet: "keep me" },
+    ]
+    // Push >500 trailing items with a valid match beyond index 500
+    for (let i = 0; i < 600; i++) {
+      hugeItems.push({
+        id: `extra-${i}`,
+        profile: "home",
+        stationId: "demo",
+        product: "Orchard",
+        title: `Extra ${i}`,
+        snippet: `item ${i}`,
+      })
+    }
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      kitchenHome: sb.kitchenHome,
+      probeMemory: async () => true,
+      searchMemory: async () => hugeItems,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const res = await ctx.__test.invokeTool(
+      "pass_memory_search",
+      { query: "orchard", stationId: "demo", product: "Orchard", limit: 20 },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(res.ok, true)
+    assert.equal(res.filteredOutCount, 7)
+    assert.equal(res.totalMatched, 500 - 7)
+    assert.equal(res.truncated, true)
+    assert.equal(res.count, 20)
+    assert.equal(res.results[0].id, "ok-1")
+
+    // Unscoped search also drops missing/null profile
+    const unscopedRes = await ctx.__test.invokeTool(
+      "pass_memory_search",
+      { query: "orchard", limit: 20 },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(unscopedRes.ok, true)
+    assert.equal(unscopedRes.truncated, true)
+    assert.equal(unscopedRes.results.every((r) => r.profile === "home"), true)
+    assert.equal(unscopedRes.results.some((r) => r.id === "no-prof" || r.id === "null-prof"), false)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("14. regression: pass_trace uses exact token boundaries (n1 vs n10), strict AND semantics, and denies unregistered stationId", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const repo = path.join(sb.base, "repo")
+    fs.mkdirSync(repo, { recursive: true })
+    writeStationManifest(repo, ".opencode/stations/alpha.json", createDemoManifest("alpha", repo))
+    writeStationManifest(repo, ".opencode/stations/beta.json", createDemoManifest("beta", repo))
+    const policy = {
+      version: 1,
+      profile: "home",
+      headRoot: repo,
+      locations: [
+        {
+          root: repo,
+          stations: [
+            { id: "alpha", manifest: ".opencode/stations/alpha.json", forgeRepo: "example/alpha", jiraSite: null, legacy: {} },
+            { id: "beta", manifest: ".opencode/stations/beta.json", forgeRepo: "example/beta", jiraSite: null, legacy: {} },
+          ],
+        },
+      ],
+      mode: "auto",
+      memory: false,
+      jobs: [],
+      catalog: [],
+      jiraReadTools: [],
+      slack: { enabled: false, team: null, channels: [] },
+    }
+    const { dir } = writePrivatePolicy(sb.kitchenHome, "home", policy)
+    pass = await openPass({ file: path.join(dir, "pass.sqlite"), profile: "home" })
+
+    let t = 1_700_000_000_000
+    const now = () => (t += 100)
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home" },
+    })
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    // Order o1 with n1 (alpha) and n10 (beta) to test substring collision + AND filters
+    await pass.apply({
+      type: "submit",
+      id: "submit:o1",
+      now: now(),
+      order: {
+        id: "o1",
+        nodes: [
+          { id: "n1", station: "alpha", source: "direct:o1:n1", after: [], brief: "n1 report." },
+          { id: "n10", station: "beta", source: "direct:o1:n10", after: [], brief: "n10 report." },
+        ],
+      },
+    })
+    await pass.apply({ type: "reserve", id: "slot:o1:n1", now: now(), orderId: "o1", nodeId: "n1", limit: 2, occupied: [] })
+    await pass.apply({ type: "reserve", id: "slot:o1:n10", now: now(), orderId: "o1", nodeId: "n10", limit: 2, occupied: [] })
+
+    const l1 = (await pass.apply({ type: "lease", id: "lease:alpha:1", now: now(), kind: "station", target: "alpha", worker: "w", ttl: 60_000 })).value
+    const l10 = (await pass.apply({ type: "lease", id: "lease:beta:1", now: now(), kind: "station", target: "beta", worker: "w", ttl: 60_000 })).value
+    await pass.apply({ type: "settle", id: "send:dispatch:o1:n1:1", now: now(), taskId: l1.id, fence: l1.fence, state: "sent", due: null, result: {} })
+    await pass.apply({ type: "settle", id: "send:dispatch:o1:n10:1", now: now(), taskId: l10.id, fence: l10.fence, state: "sent", due: null, result: {} })
+    await pass.apply({ type: "put", id: "delivery:dispatch:o1:n1:done", now: now(), space: "delivery", key: "dispatch:o1:n1", version: 0, data: { taskId: "dispatch:o1:n1", stationId: "alpha", source: "direct:o1:n1", outcome: "done", summary: "ok", reportedAt: now() } })
+    await pass.apply({ type: "put", id: "delivery:dispatch:o1:n10:done", now: now(), space: "delivery", key: "dispatch:o1:n10", version: 0, data: { taskId: "dispatch:o1:n10", stationId: "beta", source: "direct:o1:n10", outcome: "done", summary: "ok", reportedAt: now() } })
+    await pass.apply({ type: "finish", id: "finish:dispatch:o1:n1:done", now: now(), taskId: "dispatch:o1:n1", state: "done", result: {} })
+    await pass.apply({ type: "finish", id: "finish:dispatch:o1:n10:done", now: now(), taskId: "dispatch:o1:n10", state: "done", result: {} })
+
+    await pass.apply({
+      type: "put",
+      id: "dec:o1-alpha",
+      now: now(),
+      space: "decision",
+      key: "prop-o1-alpha",
+      version: 0,
+      data: { status: "consumed", proposal: { action: "dispatch_order", targets: ["alpha"], payload: { order: { id: "o1" } }, summary: "o1 alpha" } },
+    })
+    await pass.apply({
+      type: "put",
+      id: "dec:o1-beta",
+      now: now(),
+      space: "decision",
+      key: "prop-o1-beta",
+      version: 0,
+      data: { status: "consumed", proposal: { action: "dispatch_order", targets: ["beta"], payload: { order: { id: "o1" } }, summary: "o1 beta" } },
+    })
+    await pass.apply({
+      type: "put",
+      id: "health:alpha",
+      now: now(),
+      space: "health",
+      key: `project:${sha256Hex(cleanup.controller.state.policy.stationsById.get("alpha").root).slice(0, 12)}`,
+      version: 0,
+      data: { component: "project", status: "unavailable", detail: "test", updatedAt: now() },
+    })
+
+    // Exact boundary: dispatch:o1:n1 MUST NOT match dispatch:o1:n10 events/tasks/deliveries/decisions
+    const n1Trace = await ctx.__test.invokeTool("pass_trace", { taskId: "dispatch:o1:n1" }, { agent: "head-chef", sessionID: "h1" })
+    assert.equal(n1Trace.ok, true)
+    assert.deepEqual(n1Trace.tasks.map((t) => t.id), ["dispatch:o1:n1"])
+    assert.deepEqual(n1Trace.deliveries.map((d) => d.key), ["dispatch:o1:n1"])
+    assert.equal(n1Trace.decisions.length, 0)
+    assert.equal(n1Trace.health.length, 0)
+    assert.equal(n1Trace.events.some((e) => e.id.includes("dispatch:o1:n10")), false)
+    assert.equal(n1Trace.events.some((e) => e.id === "send:dispatch:o1:n1:1"), true)
+    assert.equal(n1Trace.events.some((e) => e.id === "finish:dispatch:o1:n1:done"), true)
+
+    // Strict AND: orderId=o1 + stationId=alpha must exclude beta tasks/deliveries/decisions/events and unrelated health
+    const andTrace = await ctx.__test.invokeTool(
+      "pass_trace",
+      { orderId: "o1", stationId: "alpha" },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(andTrace.ok, true)
+    assert.deepEqual(andTrace.tasks.map((t) => t.id), ["dispatch:o1:n1"])
+    assert.deepEqual(andTrace.deliveries.map((d) => d.key), ["dispatch:o1:n1"])
+    assert.deepEqual(andTrace.decisions.map((d) => d.id), ["prop-o1-alpha"])
+    assert.equal(andTrace.health.length, 0)
+    assert.equal(andTrace.events.some((e) => e.id.includes("dispatch:o1:n10")), false)
+
+    // Unregistered stationId denied
+    const badStation = await ctx.__test.invokeTool("pass_trace", { stationId: "foreign" }, { agent: "head-chef", sessionID: "h1" })
+    assert.equal(badStation.ok, false)
+    assert.equal(badStation.code, "denied")
+    assert.equal(badStation.reason, "unregistered_station")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("15. regression: probeMemoryStatus uses redirect:manual and reports http_redirect without following 302", async () => {
+  let targetHits = 0
+  const targetServer = http.createServer((_req, res) => {
+    targetHits++
+    res.writeHead(200)
+    res.end("secret target")
+  })
+  await new Promise((resolve) => targetServer.listen(0, "127.0.0.1", resolve))
+  const targetPort = targetServer.address().port
+
+  const redirectServer = http.createServer((_req, res) => {
+    res.writeHead(302, { Location: `http://127.0.0.1:${targetPort}/internal` })
+    res.end()
+  })
+  await new Promise((resolve) => redirectServer.listen(0, "127.0.0.1", resolve))
+  const redirectPort = redirectServer.address().port
+
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const res = await probeMemoryStatus({
+      policy: { ok: true, memory: true },
+      deps: { memoryUrl: `http://127.0.0.1:${redirectPort}/mcp` },
+    })
+    assert.equal(res.state, "degraded")
+    assert.equal(res.reason, "http_redirect")
+    assert.equal(res.httpStatus, 302)
+    assert.equal(targetHits, 0)
+
+    const { repo, dbPath } = setupHomeRepo(sb, { memory: true })
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"], memory: true },
+    })
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      kitchenHome: sb.kitchenHome,
+      memoryUrl: `http://127.0.0.1:${redirectPort}/mcp`,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+    const toolRes = await ctx.__test.invokeTool("pass_memory_status", { refresh: true }, { agent: "head-chef", sessionID: "h1" })
+    assert.equal(toolRes.state, "degraded")
+    assert.equal(toolRes.reason, "http_redirect")
+    assert.equal(targetHits, 0)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    await new Promise((resolve) => redirectServer.close(resolve))
+    await new Promise((resolve) => targetServer.close(resolve))
+    sb.cleanup()
+  }
+})
+
+test("16. regression: redactString / redactValue redact camelCase secret names and stay fast on adversarial 'at ' input", () => {
+  const camelObj = redactValue({
+    accessToken: "tok_a",
+    refreshToken: "tok_r",
+    authToken: "tok_auth",
+    clientSecret: "sec_c",
+    webhookSecret: "sec_w",
+    signingKey: "key_s",
+    sessionCookie: "cook_1",
+    botToken: "tok_b",
+    jiraToken: "tok_j",
+    slackToken: "tok_sl",
+    maxTokens: 4096,
+    monkey: "safe",
+  })
+  for (const k of [
+    "accessToken",
+    "refreshToken",
+    "authToken",
+    "clientSecret",
+    "webhookSecret",
+    "signingKey",
+    "sessionCookie",
+    "botToken",
+    "jiraToken",
+    "slackToken",
+  ]) {
+    assert.equal(camelObj[k], "[REDACTED]", `${k} should be redacted`)
+  }
+  assert.equal(camelObj.maxTokens, 4096)
+  assert.equal(camelObj.monkey, "safe")
+
+  const camelStr = redactString(
+    "accessToken=a1 clientSecret: 'c2' webhookSecret=w3 signingKey=k4 sessionCookie=sc5 jiraToken=j6 slackToken=s7 maxTokens=99",
+    { maxLen: 500 },
+  )
+  for (const secret of ["a1", "c2", "w3", "k4", "sc5", "j6", "s7"]) {
+    assert.equal(camelStr.includes(secret), false, `camelCase assignment secret leaked: ${secret} in ${camelStr}`)
+  }
+  assert.match(camelStr, /maxTokens=99/)
+
+  // Adversarial repeated "at " string must complete quickly without quadratic backtracking
+  const adversarial = "at ".repeat(20_000) + "end"
+  const startMs = Date.now()
+  const out = redactString(adversarial, { maxLen: 200 })
+  const elapsedMs = Date.now() - startMs
+  assert.ok(elapsedMs < 500, `redactString took too long on adversarial input: ${elapsedMs}ms`)
+  assert.equal(out.length, 200)
+  assert.ok(out.endsWith("...[truncated]"))
+})

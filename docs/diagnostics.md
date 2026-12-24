@@ -69,9 +69,9 @@ Stations only run while OpenCode has their project loaded. From HQ, `wakeStation
 
 ## Memory status and scoped search
 
-- `pass_memory_status` probes only the host-configured endpoint (`deps.memoryUrl` or `KITCHEN_MEMORY_URL`, defaulting to `http://127.0.0.1:8765/mcp`) or `deps.probeMemory`. Tool inputs can never supply arbitrary URLs.
+- `pass_memory_status` probes only the host-configured endpoint (`deps.memoryUrl` or `KITCHEN_MEMORY_URL`, defaulting to `http://127.0.0.1:8765/mcp`) or `deps.probeMemory` with `redirect: "manual"` (HTTP 3xx reports `degraded` / `http_redirect` without following redirects). Tool inputs can never supply arbitrary URLs.
 - Returned `endpoint` strips userinfo, query parameters, and fragments (`origin + pathname` only).
-- `pass_memory_search` pins `profile` from host policy, validates optional `stationId` against `policy.stationsById` and optional `product` against `policy.catalog`, drops any foreign-scope items returned by the adapter, clamps `limit` to `1..20`, and redacts every field.
+- `pass_memory_search` pins `profile` from host policy, validates optional `stationId` against `policy.stationsById` and optional `product` against `policy.catalog`, fails closed by dropping items without an exact matching `profile` (or requested `stationId`/`product`), caps adapter scanning at 500 items, clamps `limit` to `1..20`, and redacts every field.
 - If no read-only `deps.searchMemory` adapter is wired, `pass_memory_search` returns `code: "unavailable"` (`memory_search_adapter_unavailable`) instead of pretending there were zero matches.
 
 ## Redaction and bounds

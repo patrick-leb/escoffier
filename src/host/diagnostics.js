@@ -258,6 +258,42 @@ function isValidCompositeId(value) {
   return typeof value === "string" && SAFE_COMPOSITE_KEY_RE.test(value)
 }
 
+function containsTokenBoundary(haystack, needle) {
+  if (typeof haystack !== "string" || typeof needle !== "string" || needle.length === 0) return false
+  let from = 0
+  while (from <= haystack.length - needle.length) {
+    const idx = haystack.indexOf(needle, from)
+    if (idx === -1) return false
+    const before = idx === 0 ? ":" : haystack[idx - 1]
+    const afterIdx = idx + needle.length
+    const after = afterIdx === haystack.length ? ":" : haystack[afterIdx]
+    if (before === ":" && after === ":") return true
+    from = idx + 1
+  }
+  return false
+}
+
+function matchesOrderInEventId(evId, orderId) {
+  if (containsTokenBoundary(evId, orderId)) return true
+  const marker = `order-${orderId}-`
+  let from = 0
+  while (from <= evId.length - marker.length) {
+    const idx = evId.indexOf(marker, from)
+    if (idx === -1) return false
+    const before = idx === 0 ? ":" : evId[idx - 1]
+    if (before === ":" || before === "-") return true
+    from = idx + 1
+  }
+  return false
+}
+
+function eventMatchesAnyTaskId(evId, taskIds) {
+  for (const tid of taskIds) {
+    if (containsTokenBoundary(evId, tid)) return true
+  }
+  return false
+}
+
 function buildDoctorReport({ snap, policy, state, memoryStatus, stationFilter, ts, kitchenHome, homeDir, deps, dynamicRegs }) {
   const checks = []
   const recoveryDocs = []
@@ -1504,6 +1540,9 @@ export function registerDiagnosticsTools(
       if (stationId !== null && !isSafeId(stationId)) {
         return jsonContent({ ok: false, code: "invalid", reason: "invalid_station_id" })
       }
+      if (stationId !== null && !state.policy.stationsById.has(stationId)) {
+        return jsonContent({ ok: false, code: "denied", reason: "unregistered_station" })
+      }
       if (jobId !== null && !isSafeId(jobId)) {
         return jsonContent({ ok: false, code: "invalid", reason: "invalid_job_id" })
       }
@@ -1514,17 +1553,6 @@ export function registerDiagnosticsTools(
       const ts = now()
 
       const hasFilter = Boolean(orderId || taskId || stationId || jobId)
-      const matchString = (value) => {
-        if (!hasFilter) return true
-        if (typeof value !== "string") return false
-        if (orderId && (value.includes(`:${orderId}:`) || value.endsWith(`:${orderId}`) || value.includes(`order-${orderId}-`))) {
-          return true
-        }
-        if (taskId && value.includes(taskId)) return true
-        if (stationId && (value.includes(`:${stationId}:`) || value.endsWith(`:${stationId}`))) return true
-        if (jobId && (value.includes(`:${jobId}:`) || value.endsWith(`:${jobId}`))) return true
-        return false
-      }
 
       const matchedTasks = snap.tasks.filter((t) => {
         if (orderId && t.payload?.orderId !== orderId) return false
@@ -1538,11 +1566,15 @@ export function registerDiagnosticsTools(
       const filteredEvents = snap.events.filter((ev) => {
         if (ev.rev <= sinceRev) return false
         if (!hasFilter) return true
-        if (matchString(ev.id)) return true
-        for (const tid of matchedTaskIds) {
-          if (ev.id.includes(tid)) return true
-        }
-        return false
+        if (typeof ev.id !== "string") return false
+        // Events referencing a task that satisfies ALL active filters always match.
+        if (eventMatchesAnyTaskId(ev.id, matchedTaskIds)) return true
+        // Otherwise enforce strict AND semantics with exact token boundaries.
+        if (orderId && !matchesOrderInEventId(ev.id, orderId)) return false
+        if (taskId && !containsTokenBoundary(ev.id, taskId)) return false
+        if (stationId && !containsTokenBoundary(ev.id, stationId)) return false
+        if (jobId && !containsTokenBoundary(ev.id, jobId)) return false
+        return true
       })
       const truncated = filteredEvents.length > safeLimit
       const events = (truncated ? (sinceRev > 0 ? filteredEvents.slice(0, safeLimit) : filteredEvents.slice(-safeLimit)) : filteredEvents)
@@ -1583,11 +1615,16 @@ export function registerDiagnosticsTools(
         .filter((r) => r.space === "delivery")
         .filter((r) => {
           if (!hasFilter) return true
-          if (matchedTaskIds.has(r.key)) return true
-          if (stationId && r.data?.stationId === stationId) return true
-          if (orderId && typeof r.key === "string" && r.key.startsWith(`dispatch:${orderId}:`)) return true
-          if (taskId && r.key === taskId) return true
-          return false
+          if (jobId) return false
+          const d = r.data ?? {}
+          if (taskId && r.key !== taskId && d.taskId !== taskId) return false
+          if (stationId && d.stationId !== stationId) return false
+          if (orderId) {
+            const taskMatch = matchedTaskIds.has(r.key)
+            const prefixMatch = typeof r.key === "string" && r.key.startsWith(`dispatch:${orderId}:`)
+            if (!taskMatch && !prefixMatch) return false
+          }
+          return true
         })
         .slice(0, safeLimit)
         .map((r) => summarizeDelivery(r, homeDir))
@@ -1596,10 +1633,12 @@ export function registerDiagnosticsTools(
         .filter((r) => r.space === "decision")
         .filter((r) => {
           if (!hasFilter) return true
-          if (orderId && r.data?.proposal?.payload?.order?.id === orderId) return true
-          if (jobId && r.data?.proposal?.payload?.jobId === jobId) return true
-          if (stationId && Array.isArray(r.data?.proposal?.targets) && r.data.proposal.targets.includes(stationId)) return true
-          return false
+          if (taskId) return false
+          const p = r.data?.proposal
+          if (orderId && p?.payload?.order?.id !== orderId) return false
+          if (jobId && p?.payload?.jobId !== jobId) return false
+          if (stationId && !(Array.isArray(p?.targets) && p.targets.includes(stationId))) return false
+          return true
         })
         .slice(0, safeLimit)
         .map((r) => redactDecisionSummary(r, ts, homeDir))
@@ -1608,10 +1647,12 @@ export function registerDiagnosticsTools(
         .filter((r) => r.space === "health")
         .filter((r) => {
           if (!hasFilter) return true
-          if (jobId && r.key === `job:${jobId}`) return true
+          if (orderId || taskId) return false
+          if (stationId && jobId) return false
+          if (jobId) return r.key === `job:${jobId}`
           if (stationId) {
             const reg = state.policy.stationsById.get(stationId)
-            if (reg && r.key === projectHealthKey(reg.root)) return true
+            return Boolean(reg && (r.key === projectHealthKey(reg.root) || r.key === `station:${stationId}`))
           }
           return false
         })

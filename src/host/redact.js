@@ -1,7 +1,7 @@
 const TRUNCATION_MARKER = "...[truncated]"
 
 const SENSITIVE_KEY_RE =
-  /(?:^|[_-])(password|passwd|secret|token|apikey|api_key|authorization|cookie|privatekey|private_key|credential|signature|pem|passphrase)(?:$|[_-])/i
+  /(?:^|[_-])(?:password|passwd|secret|token|apikey|api[_-]?key|authorization|cookie|private[_-]?key|signing[_-]?key|credential|signature|pem|passphrase)(?:$|[_-])|(?:password|passwd|secret|token|apikey|api[_-]?key|private[_-]?key|signing[_-]?key|cookie|credential|signature|passphrase)$/i
 
 const PEM_BLOCK_RE =
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi
@@ -14,9 +14,11 @@ const QUERY_SECRET_RE =
 const TOKEN_PREFIX_RE =
   /\b(?:(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,}|glpat-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|sk-[A-Za-z0-9_-]{8,}|(?:AKIA|ASIA)[0-9A-Z]{12,})\b/g
 const SECRET_ASSIGN_RE =
-  /\b(password|passwd|secret|token|api_?key|private_?key|passphrase|cookie|credential|signature)\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&#]+)/gi
-const STACK_PAREN_RE = /\bat\s+(?:[^\n(]+\s+)?\((?:file:\/\/)?[^\n)]+:\d+:\d+\)/g
-const STACK_BARE_RE = /\bat\s+(?:file:\/\/)?(?:\/|[A-Za-z]:\\)[^\s:]+:\d+:\d+/g
+  /\b([A-Za-z0-9_-]*(?:password|passwd|secret|token|api[_-]?key|private[_-]?key|signing[_-]?key|passphrase|cookie|credential|signature))\b(\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&#]+)/gi
+const STACK_PAREN_RE = /\bat (?:[^\s(]{1,120} )?\((?:file:\/\/)?[^\n)]{1,260}:\d+:\d+\)/g
+const STACK_BARE_RE = /\bat (?:file:\/\/)?(?:\/|[A-Za-z]:\\)[^\s:]{1,260}:\d+:\d+/g
+
+const MAX_PRECLAMP_LEN = 16_384
 
 /**
  * Clamps a numeric input to an integer inside [min, max], returning fallback otherwise.
@@ -47,6 +49,14 @@ export function redactString(
     text = text.replace(/[\r\n\t]+/g, " ").replace(/[\u0000-\u001F\u007F]/g, "")
   }
 
+  const safeMax = clampInt(maxLen, 500, 0, 100_000)
+  if (safeMax === 0) return ""
+  const preClampLimit = Math.min(100_000, Math.max(safeMax * 4, MAX_PRECLAMP_LEN))
+  const preTruncated = text.length > preClampLimit
+  if (preTruncated) {
+    text = text.slice(0, preClampLimit)
+  }
+
   text = text
     .replace(PEM_BLOCK_RE, "[REDACTED_PEM]")
     .replace(AUTH_HEADER_RE, "$1[REDACTED]")
@@ -66,9 +76,7 @@ export function redactString(
   }
 
   text = text.trim()
-  const safeMax = clampInt(maxLen, 500, 0, 100_000)
-  if (safeMax === 0) return ""
-  if (text.length > safeMax) {
+  if (preTruncated || text.length > safeMax) {
     if (safeMax <= TRUNCATION_MARKER.length) {
       return text.slice(0, safeMax)
     }

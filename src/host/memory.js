@@ -19,6 +19,7 @@ const UNREACHABLE_CODES = new Set([
 ])
 
 const DEFAULT_MEMORY_URL = "http://127.0.0.1:8765/mcp"
+const MAX_SEARCH_ADAPTER_ITEMS = 500
 
 /**
  * Maps the 5-state memory diagnostic status to the legacy 3-state string kept on
@@ -254,10 +255,24 @@ export async function probeMemoryStatus({
   const timer = setTimeout(() => controller.abort(), effectiveTimeoutMs)
   if (typeof timer.unref === "function") timer.unref()
   try {
-    const res = await fetch(rawUrl, { method: "GET", signal: controller.signal })
+    const res = await fetch(rawUrl, { method: "GET", redirect: "manual", signal: controller.signal })
     await res.body?.cancel?.().catch(() => {})
     const latencyMs = Math.max(0, Date.now() - startMs)
     const httpStatus = Number.isInteger(res.status) ? res.status : null
+    if (httpStatus !== null && httpStatus >= 300 && httpStatus < 400) {
+      return {
+        state: "degraded",
+        legacyHealth: toLegacyMemoryHealth("degraded"),
+        configured: true,
+        backend: "http",
+        endpoint,
+        timeoutMs: effectiveTimeoutMs,
+        latencyMs,
+        httpStatus,
+        checkedAt,
+        reason: "http_redirect",
+      }
+    }
     if (httpStatus !== null && httpStatus >= 500) {
       return {
         state: "degraded",
@@ -458,32 +473,38 @@ export async function searchMemoryReadOnly({
       }
     }
 
+    const scanLimit = Math.min(rawItems.length, MAX_SEARCH_ADAPTER_ITEMS)
+    const scanTruncated = rawItems.length > MAX_SEARCH_ADAPTER_ITEMS
     let filteredOutCount = 0
     const kept = []
-    for (const item of rawItems) {
+    for (let i = 0; i < scanLimit; i++) {
+      const item = rawItems[i]
       if (!isPlainObject(item)) {
         filteredOutCount++
         continue
       }
-      if (item.profile !== undefined && item.profile !== null && item.profile !== policy.profile) {
+      // Fail closed: require exact policy profile match (drop missing/null/foreign tags).
+      if (item.profile !== policy.profile) {
         filteredOutCount++
         continue
       }
-      if (item.stationId !== undefined && item.stationId !== null) {
-        if (cleanStationId !== null && item.stationId !== cleanStationId) {
+      if (cleanStationId !== null) {
+        if (item.stationId !== cleanStationId) {
           filteredOutCount++
           continue
         }
+      } else if (item.stationId !== undefined && item.stationId !== null) {
         if (!policy.stationsById?.has(item.stationId)) {
           filteredOutCount++
           continue
         }
       }
-      if (item.product !== undefined && item.product !== null) {
-        if (cleanProduct !== null && item.product !== cleanProduct) {
+      if (cleanProduct !== null) {
+        if (item.product !== cleanProduct) {
           filteredOutCount++
           continue
         }
+      } else if (item.product !== undefined && item.product !== null) {
         if (!allowedProducts.has(item.product)) {
           filteredOutCount++
           continue
@@ -515,8 +536,8 @@ export async function searchMemoryReadOnly({
       })
     }
 
-    const truncated = kept.length > safeLimit
-    const results = truncated ? kept.slice(0, safeLimit) : kept
+    const truncated = scanTruncated || kept.length > safeLimit
+    const results = kept.length > safeLimit ? kept.slice(0, safeLimit) : kept
     return {
       ok: true,
       state: "enabled",
