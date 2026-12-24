@@ -164,7 +164,7 @@ test("lifecycle transitions, terminal holds, and truthful agent binding", async 
   snap = await projectRail({ pass, now: 1600 })
   assert.deepEqual(snap.counts, { orders: 0, cooking: 0, served: 1 })
   assert.equal(snap.cards[0].column, "served")
-  assert.equal(snap.cards[0].stage, "served")
+  assert.equal(snap.cards[0].stage, "report delivered")
   assert.equal(snap.cards[0].updatedAt, 1500)
   assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "done" }])
 })
@@ -461,7 +461,7 @@ test("pending proposals without reliable future expiresAt are rejected and never
   assert.equal(snap.total, 1)
   assert.equal(snap.cards[0].id, "ord-served-keep")
   assert.equal(snap.cards[0].column, "served")
-  assert.equal(snap.cards[0].stage, "served")
+  assert.equal(snap.cards[0].stage, "report delivered")
   assert.equal(snap.cards[0].needsApproval, false)
 })
 

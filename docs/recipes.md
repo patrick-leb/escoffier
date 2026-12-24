@@ -111,6 +111,6 @@ A board entry `42` for the registered Home repo `example/demo` can identify `git
 {"CART_FIX":"github:example/demo#42"}
 ```
 
-Check the original issue and board before recording a mapping. Work uses `jira:<lowercase-host>:<UPPERCASE-KEY>`. A direct order uses `direct:<orderId>:<nodeId>`. The Pass keeps new mappings in the `ticket` record space under `stationId:ticket`. Never use a composite source string as a directory name. Conflicting evidence should stop admission, not create a second ticket.
+Check the original issue and board before recording a mapping. Work uses `jira:<lowercase-host>:<UPPERCASE-KEY>`. A report-only order uses `direct:<orderId>:<nodeId>`; a Home chat build uses `build:<orderId>:<nodeId>`, and the host records its ticket mapping at dispatch. The Pass keeps new mappings in the `ticket` record space under `stationId:ticket`. Never use a composite source string as a directory name. Conflicting evidence should stop admission, not create a second ticket.
 
 **Next:** [Review integration safeguards](safety.md) · [Diagnose missed runs](recovery.md#missed-briefing)

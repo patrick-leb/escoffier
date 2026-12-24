@@ -149,7 +149,7 @@ test("pass_plan uses original policy catalog exclusively: observe-only api metad
     // Valid policy-only route still works cleanly even with dynamic metadata on another area
     const validPlan = await ctx.__test.invokeTool(
       "pass_plan",
-      { product: "HQ Suite", areas: ["core"], orderId: "ord-suite-core" },
+      { product: "HQ Suite", areas: ["core"], orderId: "ord-suite-core", mode: "report" },
       { agent: "head-chef", sessionID: "ses-hq-1" },
     )
     assert.equal(validPlan.ok, true)

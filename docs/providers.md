@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Trusted installation code · Tested with fake providers
 
-The default plugin has no external provider bindings. To customize it, an operator can supply a **wrapper**: a small server plugin that imports `createEscoffierPlugin` from `opencode-escoffier/host` and exports its result. The factory connects specific jobs to functions you control. The model cannot install functions through configuration.
+The default plugin has no external provider bindings, apart from read-only `gh` calls that check a pull request when a station reports a delivery done. To customize it, an operator can supply a **wrapper**: a small server plugin that imports `createEscoffierPlugin` from `opencode-escoffier/host` and exports its result. The factory connects specific jobs to functions you control. The model cannot install functions through configuration.
 
 **Start with fake data.** From the repository root, after [installing local dependencies](install.md#1-prepare-the-package), run:
 

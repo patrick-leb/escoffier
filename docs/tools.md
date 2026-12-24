@@ -54,6 +54,15 @@ If you omit the explicit absolute path or product name (for example, saying "add
 }
 ```
 
+Each node's source sets its **mode**:
+
+| Source | Mode | Finishes with |
+|---|---|---|
+| `direct:<orderId>:<nodeId>` | Report only. No file changes, no worktree. | A written summary |
+| `build:<orderId>:<nodeId>` | Changes code in an isolated worktree. Home only. | An open pull request, checked by the host |
+
+A build's source must name its own order and node, and `<orderId>-<nodeId>` must fit in 64 characters.
+
 The order contains `id` and 1–64 nodes. Each node requires all five fields shown. Use unique [safe IDs](configuration.md#private-policy-fields), registered stations, a nonblank brief of at most 2,000 characters and unique source strings up to 200 characters. `after` lists distinct node IDs within this order. No cycles, unknown predecessors or self-links. Use short order IDs: generated proposal IDs also have a 64-character dispatch limit.
 
 For a registered [Orchard catalog](orchard.md), the equivalent routing form is:
@@ -63,13 +72,16 @@ For a registered [Orchard catalog](orchard.md), the equivalent routing form is:
   "product": "Orchard",
   "areas": ["Core", "Market", "Website"],
   "orderId": "release1",
-  "brief": "Review compatibility and report findings only."
+  "brief": "Review compatibility and report findings only.",
+  "mode": "report"
 }
 ```
 
-`product`, nonempty `areas` and `orderId` are needed for routing. `brief` is optional; the default uses the product and area names. The host assigns `n1`, `n2`, …, derives `after` from direct edges and creates `direct:<orderId>:<nodeId>` sources. **Direct sources are report-only**, including routed orders. Do not use them to authorize code delivery. Tracker sources have the form `github:owner/repo#42` or `jira:site.example:CART-42` and need separate ownership and delivery evidence.
+`product`, nonempty `areas`, `orderId` and `mode` (`build` or `report`) are needed for routing. `brief` is optional; the default uses the product and area names. The host assigns `n1`, `n2`, …, derives `after` from direct edges and creates `build:` or `direct:` sources to match `mode`. **Direct sources are report-only.** Do not use them to authorize code delivery. Tracker sources have the form `github:owner/repo#42` or `jira:site.example:CART-42` and need separate ownership and delivery evidence.
 
-Planning stores a pending proposal, not a dispatch. The result includes `proposalId`, `digest`, `orderId`, `stations`, `expiresAt` and `nextAction`. A blocked route needs clarification, not a larger order guessed by the model.
+A build is `done` only when the host reads its pull request through `gh` and finds the station's repository and base branch, the reported head commit, passing CI and an internal review of that commit. The station is told never to merge; that is an instruction, not a technical block, so use branch protection if you need one. Merging stays with you, including any sensitive files. A later node starts when an earlier build's pull request is ready, **not when it is merged**. The slot is held until the station removes its worktree. The OpenCode server's environment needs a signed-in `gh`; without it, completion returns `forge_observation_unavailable`.
+
+Planning stores a pending proposal, not a dispatch. The result includes `proposalId`, `digest`, `orderId`, `stations`, `modes`, `expiresAt` and `nextAction`. A blocked route needs clarification, not a larger order guessed by the model.
 
 **`pass_dispatch`** requires `{"proposalId":"<returned proposal ID>"}`; substitute the exact ID in the originating Head session. The default plugin refuses dispatch and schedule changes with `trusted_consent_unavailable` when no independent verifier is installed. The default lifetime is five minutes from proposal creation.
 

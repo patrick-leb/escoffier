@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process"
 import os from "node:os"
 import { randomUUID } from "node:crypto"
+import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import * as service from "../service/index.js"
 import * as product from "../product/index.js"
@@ -13,6 +15,12 @@ import { registerTools } from "./tools.js"
 import { createWorker } from "./worker.js"
 
 export { consentMessage, createSignedConsentVerifier } from "./approval.js"
+
+// Read-only by construction: the evidence reader refuses any command outside its allowlist.
+async function runForge(cmd, args) {
+  const { stdout } = await promisify(execFile)(cmd, args, { timeout: 30_000, maxBuffer: 32 * 1024 * 1024 })
+  return stdout
+}
 
 // Only a trusted installation wrapper supplies ports. Never resolve code or
 // handler names from project options, manifests, or queued task payloads.
@@ -29,6 +37,7 @@ export function createEscoffierPlugin(providers) {
           service,
           product,
           providers: providers ?? {},
+          forgeRead: product.createGitHubEvidenceReader({ run: runForge }),
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,
           async openPass(options) {
             const mod = await import("../pass/index.js")

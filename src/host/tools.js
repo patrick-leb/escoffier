@@ -9,10 +9,12 @@ import {
   STATION_AGENT_ID,
   TERMINAL_OUTCOMES,
   VALID_REPORT_OUTCOMES,
+  buildTicket,
   canonicalJson,
   clampString,
   hasExactKeys,
   hasOnlyAllowedKeys,
+  isBuildSource,
   isDirectSource,
   isPlainObject,
   isSafeId,
@@ -26,6 +28,7 @@ import {
   createRegisterProjectTool,
   loadDynamicRegistrations,
 } from "./registration-tool.js"
+import { matchesRepo } from "./providers.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
   applySettingsChanges,
@@ -83,6 +86,17 @@ export function validateOrderAgainstPolicy(order, policy) {
     if (!isValidSource(node.source) || sources.has(node.source)) {
       return { ok: false, reason: "invalid_or_duplicate_source", source: node.source }
     }
+    if (isBuildSource(node.source)) {
+      if (policy.profile !== "home") {
+        return { ok: false, reason: "build_orders_home_only", nodeId: node.id }
+      }
+      if (node.source !== `build:${order.id}:${node.id}`) {
+        return { ok: false, reason: "build_source_mismatch", nodeId: node.id }
+      }
+      if (!isSafeId(buildTicket(order.id, node.id))) {
+        return { ok: false, reason: "build_order_id_too_long", nodeId: node.id }
+      }
+    }
     if (!Array.isArray(node.after) || !node.after.every((id) => isSafeId(id))) {
       return { ok: false, reason: "invalid_node_after", nodeId: node.id }
     }
@@ -135,6 +149,10 @@ export function validateOrderAgainstPolicy(order, policy) {
   }
 
   return { ok: true, order: { id: order.id, nodes: sanitizedNodes } }
+}
+
+function nodeMode(node) {
+  return isDirectSource(node.source) ? "report" : "build"
 }
 
 function assertHeadCaller(context, state) {
@@ -301,7 +319,8 @@ export async function registerTools({
     // 2. pass_plan
     editor.add({
       name: "pass_plan",
-      description: "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest.",
+      description:
+        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Each node's source sets its mode: build:<orderId>:<nodeId> changes code and ends in a pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
       input: {
         type: "object",
         properties: {
@@ -332,6 +351,11 @@ export async function registerTools({
           areas: { type: "array", items: { type: "string" } },
           orderId: { type: "string" },
           brief: { type: "string" },
+          mode: {
+            type: "string",
+            enum: ["build", "report"],
+            description: "Required when routing by product and areas: build ends in a pull request, report only returns findings.",
+          },
         },
         additionalProperties: false,
       },
@@ -385,6 +409,9 @@ export async function registerTools({
           if (!isSafeId(oid)) {
             return jsonContent({ ok: false, code: "invalid", reason: "invalid_order_id" })
           }
+          if (input.mode !== "build" && input.mode !== "report") {
+            return jsonContent({ ok: false, code: "invalid", reason: "mode_required", nextAction: "Set mode to build or report." })
+          }
           const brief = clampString(input.brief ?? `${input.product} (${input.areas.join(", ")})`, MAX_BRIEF_LEN)
           const stationToNodeId = new Map(routed.stations.map((st, idx) => [st, `n${idx + 1}`]))
           const depsByStation = new Map(routed.stations.map((st) => [st, []]))
@@ -400,7 +427,7 @@ export async function registerTools({
               return {
                 id: nid,
                 station: st,
-                source: `direct:${oid}:${nid}`,
+                source: `${input.mode === "build" ? "build" : "direct"}:${oid}:${nid}`,
                 after: depsByStation.get(st),
                 brief,
               }
@@ -420,7 +447,8 @@ export async function registerTools({
         const order = validated.order
         const proposalId = `prop-order-${order.id}-${now()}-${++proposalSeq}`
         const stations = [...new Set(order.nodes.map((n) => n.station))]
-        const summary = `Order ${order.id}: ${order.nodes.length} node(s) on station(s) [${stations.join(", ")}]`
+        const modes = order.nodes.map((n) => ({ nodeId: n.id, station: n.station, mode: nodeMode(n) }))
+        const summary = `Order ${order.id}: ${order.nodes.length} node(s) on station(s) [${stations.join(", ")}] (${[...new Set(modes.map((m) => m.mode))].join(" + ")})`
 
         const frozen = await freezeProposal({
           pass,
@@ -445,8 +473,9 @@ export async function registerTools({
           digest: frozen.digest,
           orderId: order.id,
           stations,
+          modes,
           expiresAt: frozen.proposal.expiresAt,
-          nextAction: `Present scope and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
+          nextAction: `Present scope, mode (build or report) and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
         })
       },
     })
@@ -1198,6 +1227,7 @@ export async function registerTools({
 
         const source = task.payload?.source ?? ""
         const directReportOnly = isDirectSource(source)
+        const build = isBuildSource(source)
         const safeSummary = clampString(summary, MAX_SUMMARY_LEN)
 
         // Prevent overwriting terminal delivery records; if a prior crash stranded a `sent` task
@@ -1246,7 +1276,12 @@ export async function registerTools({
         let evidence = null
 
         if (!directReportOnly) {
-          if (outcome === "claimed") {
+          if (ref !== null && !matchesRepo({ reg: stationReg, manifest }, ref)) {
+            return jsonContent({ ok: false, code: "denied", reason: "ref_outside_station_repo" })
+          }
+
+          // A chat build has no external ticket: the admitted order is the claim.
+          if (outcome === "claimed" && !build) {
             if (typeof deps.verifyClaim !== "function") {
               return jsonContent({ ok: false, code: "blocked", reason: "claim_verifier_unavailable" })
             }
@@ -1297,13 +1332,16 @@ export async function registerTools({
               humanApproved: Boolean(boardEntry?.humanApproved),
             }
             const reconciled = product.reconcile({
-              station: manifest,
+              // A finished build is an open PR, not a merge, so sensitive files are left to the person merging.
+              station: build ? { ...manifest, sensitivePaths: [] } : manifest,
               expected: ref,
               observed,
               review,
             })
             evidence = { observedState: observed.state, reconcile: reconciled }
-            if (reconciled?.action !== "external-merge" && !(observed.state === "merged" && reconciled?.action === "eligible")) {
+            const delivered = reconciled?.action === "external-merge" ||
+              (reconciled?.action === "eligible" && (build || observed.state === "merged"))
+            if (!delivered) {
               return jsonContent({
                 ok: false,
                 code: "blocked",

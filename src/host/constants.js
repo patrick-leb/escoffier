@@ -8,6 +8,7 @@ export const FORGE_REPO_RE = /^[a-z0-9][a-z0-9._-]{0,99}(?:\/[a-z0-9][a-z0-9._-]
 export const JIRA_SOURCE_RE = /^jira:([a-z0-9.-]+):([A-Z][A-Z0-9_]*-[1-9][0-9]*)$/
 export const GITHUB_SOURCE_RE = /^github:([a-z0-9._-]+\/[a-z0-9._-]+)#([1-9][0-9]*)$/
 export const DIRECT_SOURCE_RE = /^direct:([A-Za-z0-9][A-Za-z0-9_-]{0,63}):([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/
+export const BUILD_SOURCE_RE = /^build:([A-Za-z0-9][A-Za-z0-9_-]{0,63}):([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/
 export const SLACK_TEAM_RE = /^T[A-Z0-9]+$/
 export const SLACK_CHANNEL_RE = /^C[A-Z0-9]+$/
 export const VETTED_JIRA_TOOL_RE = /^[a-z0-9][a-z0-9_-]*_[a-z0-9][a-z0-9_-]*$/
@@ -100,11 +101,20 @@ export function isSafeId(value) {
 
 export function isValidSource(source) {
   if (typeof source !== "string" || source.length === 0 || source.length > 200) return false
-  return DIRECT_SOURCE_RE.test(source) || GITHUB_SOURCE_RE.test(source) || JIRA_SOURCE_RE.test(source)
+  return DIRECT_SOURCE_RE.test(source) || BUILD_SOURCE_RE.test(source) || GITHUB_SOURCE_RE.test(source) || JIRA_SOURCE_RE.test(source)
 }
 
 export function isDirectSource(source) {
   return typeof source === "string" && DIRECT_SOURCE_RE.test(source)
+}
+
+export function isBuildSource(source) {
+  return typeof source === "string" && BUILD_SOURCE_RE.test(source)
+}
+
+// Board ticket for a chat build. Lowercase, so it equals its worktree directory name.
+export function buildTicket(orderId, nodeId) {
+  return sanitizeSlug(`${orderId}-${nodeId}`)
 }
 
 export function canonicalJson(value) {

@@ -26,8 +26,8 @@ async function notifyHead(ctx, state, sessionID, text) {
   await ctx.session.prompt({ sessionID, text, delivery: "queue" })
 }
 
-function matchesRepo({ reg, manifest }, ref) {
-  return ref && ref.repo === reg.forgeRepo && ref.forge === manifest.forge?.type &&
+export function matchesRepo({ reg, manifest }, ref) {
+  return ref && ref.repo.toLowerCase() === reg.forgeRepo && ref.forge === manifest.forge?.type &&
     ref.base === manifest.forge?.baseBranch
 }
 

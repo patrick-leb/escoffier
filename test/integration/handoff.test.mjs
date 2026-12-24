@@ -275,7 +275,7 @@ test("Phase 2 B+D brigade: Core blocks Market and Website until done; independen
     // Valid product DAG for Core + Market + Website
     const plan = await coreCtx.__test.invokeTool(
       "pass_plan",
-      { product: "Orchard", areas: ["Core", "Market", "Website"], orderId: "roll1", brief: "Rollout field" },
+      { product: "Orchard", areas: ["Core", "Market", "Website"], orderId: "roll1", brief: "Rollout field", mode: "report" },
       { agent: "head-chef", sessionID: "head-1" },
     )
     assert.equal(plan.ok, true)

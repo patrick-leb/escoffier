@@ -38,7 +38,7 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 |---|---|
 | `orders` | `awaiting-approval`, `queued` |
 | `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `reserved`, `waiting` |
-| `served` | `served` (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
+| `served` | `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
 
 Selecting a card opens a read-only detail view limited strictly to the Rail privacy contract:
 

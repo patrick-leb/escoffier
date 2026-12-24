@@ -1,4 +1,4 @@
-import { ABOYEUR_AGENT_ID, STATION_AGENT_ID, clampString, isDirectSource } from "./constants.js"
+import { ABOYEUR_AGENT_ID, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
 import { safeRealpath } from "./policy.js"
 
 function findRecord(snapshot, space, key) {
@@ -204,6 +204,8 @@ export async function ensureBoundRoot({
 export function buildStationDispatchPrompt({ task, stationReg }) {
   const { orderId, nodeId, source, brief } = task.payload
   const reportOnly = isDirectSource(source)
+  const build = isBuildSource(source)
+  const ticket = build ? buildTicket(orderId, nodeId) : null
   const lines = [
     `[ESCOFFIER DISPATCH]`,
     `taskId: ${task.id}`,
@@ -211,13 +213,23 @@ export function buildStationDispatchPrompt({ task, stationReg }) {
     `nodeId: ${nodeId}`,
     `station: ${stationReg.id}`,
     `source: ${source}`,
-    `mode: ${reportOnly ? "direct-report-only" : "station-delivery"}`,
+    `mode: ${reportOnly ? "direct-report-only" : build ? "direct-build" : "station-delivery"}`,
     `brief: ${clampString(brief, 2000)}`,
     ``,
     `Instructions:`,
-    reportOnly
-      ? `- Direct report-only investigation. Do not modify source files, do not create worktrees, do not call external providers.`
-      : `- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`,
+    ...(reportOnly
+      ? [`- Direct report-only investigation. Do not modify source files, do not create worktrees, do not call external providers.`]
+      : build
+        ? [
+            `- Build this and open a pull request. There is no external ticket to claim: this order is the claim.`,
+            `- Use exactly "${ticket}" as the worktree-manager ticket. Work only in that worktree, never in the primary checkout.`,
+            `- Before reporting done: open the PR against the station's base branch, get CI green and an internal review PASS, and record the PR's full head SHA on the board (--head-sha).`,
+            `- Report done with ref { forge, repo, number, base, head } for that PR. The host checks it on the forge. If it answers delivery_not_verified, resolve the listed reasons and report again.`,
+            `- Never merge this PR, even if merge-guard allows it. Merging is the Executive Chef's decision.`,
+            `- After done is accepted, confirm the worktree is clean and its HEAD is pushed, then clean it up with --final-state PR_OPEN. The slot stays held until you do.`,
+            `- If you cannot deliver a PR, report failed with the reason. Never report done for an audit or a plan.`,
+          ]
+        : [`- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`]),
     `- Report progress and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: claimed | claim-conflict | worktree-ready | pr-open | done | failed.`,
   ]
@@ -253,6 +265,16 @@ export async function submitQueuedStationPrompt({
   const currentTask = preSnap.tasks.find((t) => t.id === task.id)
   if (!currentTask || currentTask.state !== "leased" || currentTask.fence !== task.fence || currentTask.until <= now()) {
     return { ok: false, stage: "fence", reason: "stale_lease_before_prompt" }
+  }
+
+  // The board only accepts tickets it can map back to a source. Replays return the first receipt.
+  if (isBuildSource(task.payload.source)) {
+    const key = `${stationReg.id}:${buildTicket(task.payload.orderId, task.payload.nodeId)}`
+    const mapped = await pass.apply({
+      type: "put", id: `ticket:${key}`, now: now(), space: "ticket", key, version: 0,
+      data: { source: task.payload.source },
+    })
+    if (!mapped.ok) return { ok: false, stage: "ticket", reason: "build_ticket_conflict" }
   }
 
   const text = buildStationDispatchPrompt({ task, stationReg })

@@ -275,7 +275,10 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   let stage
   if (allDone && !hasHeld && !needsApproval && !blocked) {
     column = "served"
-    stage = "served"
+    // A finished report changed no code; do not let it read as delivered work.
+    stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
+      ? "report delivered"
+      : "served"
   } else if (allRawWaiting && !hasFailed && !hasUncertain) {
     column = "orders"
     stage = needsApproval ? "awaiting-approval" : "queued"
