@@ -813,7 +813,8 @@ export function classifyNodeLane(input: {
     const isWaiting = state === "waiting" && (waitingOn === null || hasPendingDeps)
     return { lane: "orders", phase: isWaiting ? "waiting" : "queued", stage: isWaiting ? "waiting" : "queued", blocked: false, activeVerified: false, dismissed: false }
   }
-  if (held) {
+  // A running node always holds its slot, so only ended work reads "slot held".
+  if (held && state !== "sent") {
     return {
       lane: "cooking",
       phase: "merge-wait",

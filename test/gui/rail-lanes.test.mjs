@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { classifyNodeLane } from "../../src/gui/contract.ts"
 import { setupRailWindow } from "../../src/gui/rail-window.ts"
 import { collectText, createMockGuiHost, createMockView, findAll, findByKey, flushMicrotasks } from "./helpers.mjs"
 
@@ -274,4 +275,14 @@ test("Desktop GUI uses collision-free card keys for hyphenated orderId/nodeId pa
   assert.ok(k2)
   assert.notEqual(k1, k2)
   host.dispose()
+})
+
+test("Desktop lanes: a running node that holds its slot shows its real stage", () => {
+  const stage = (nodeState, over) => classifyNodeLane({ nodeState, held: true, ...over }).stage
+  assert.equal(stage("sent", { activity: { state: "active", count: 1, lastAt: AS_OF, agents: [] } }), "coding")
+  assert.equal(stage("sent", { boardState: "WAITING_REVIEW" }), "review wait")
+  assert.equal(stage("sent", { boardState: "CI_RUNNING" }), "CI wait")
+  assert.equal(stage("sent", { boardState: "CANCELLED" }), "cancelled · slot held")
+  assert.equal(stage("done"), "finishing · slot held")
+  assert.equal(stage("cancelled"), "cancelled · slot held")
 })
