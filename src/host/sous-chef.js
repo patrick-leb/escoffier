@@ -1,6 +1,7 @@
 import fs from "node:fs"
 import path from "node:path"
 import { bindingKey } from "../pass/validate.js"
+import { stationRules } from "./activation.js"
 import { TERMINAL_OUTCOMES, sha256Hex } from "./constants.js"
 import { recordNodeLanding } from "./landing.js"
 import { enqueueNotifyEvent, recordOrderOrigin, resolveOrderOrigin, sourceMode } from "./notifications.js"
@@ -15,6 +16,7 @@ export const STALL_MS = 60 * 60_000
 export const UNCERTAIN_MS = 10 * 60_000
 export const LOOK_BACK_MS = 24 * 60 * 60_000
 export const MAX_FIXES_PER_DAY = 5
+const RIGHTS_TTL_MS = 10 * 60_000
 const NODE_ID = "fix"
 
 const isSousOrder = (orderId) => orderId.startsWith(SOUS_ORDER_PREFIX)
@@ -68,7 +70,23 @@ async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
   return { stalled, all: [...updates, ...stalled, ...others] }
 }
 
-function buildBrief({ what, task, sessionID, evidence = [] }, policy) {
+const rights = new WeakMap()
+
+/** Whether this GitHub login may merge in the repository: true, false, or null when GitHub does not say. */
+async function mayMerge({ state, repo, run, at }) {
+  const known = rights.get(state)
+  if (known?.repo === repo && at - known.at < RIGHTS_TTL_MS) return known.ok
+  let ok = null
+  try {
+    ok = JSON.parse(await run(["api", `repos/${repo}`, "-X", "GET"])).permissions?.push === true
+  } catch {
+    // Offline or not signed in: ask again later.
+  }
+  rights.set(state, { repo, at, ok })
+  return ok
+}
+
+function buildBrief({ what, task, sessionID, evidence = [] }, policy, repo) {
   const { orderId, nodeId } = task?.payload ?? {}
   return [
     `The Sous Chef saw a problem while the kitchen (this project, Escoffier) was running: ${what}.`,
@@ -83,14 +101,16 @@ function buildBrief({ what, task, sessionID, evidence = [] }, policy) {
     `1. Find the root cause first. If it is not in this project's code, change nothing and report failed with the cause in the first sentence. Examples: a bug in the other project, a decision only the user can make, an outage, or something the base branch already fixes.`,
     `2. Otherwise fix the root cause with the smallest complete change, and add a regression test. Run that test without the fix and see it fail, then with the fix and see it pass. Say so in the pull request, and have the reviewer check it.`,
     `3. Never loosen or skip a test, check, permission, limit or review rule to make the problem go away.`,
-    `4. This repository can be public. Keep names, paths, code and report text of other projects out of the code, tests, commits and pull request.`,
+    `4. Open the pull request in ${repo}, never in the repository it was forked from.`,
+    `5. This repository can be public. Keep names, paths, code and report text of other projects out of the code, tests, commits and pull request.`,
   ].join("\n")
 }
 
 /**
  * Orders one fix for each problem the kitchen runs into, at the station the user chose.
  * The order id is made from the problem, so the same one is never ordered twice, and a
- * fix that fails is left to the user instead of starting another fix.
+ * fix that fails is left to the user instead of starting another fix. Only someone who can
+ * merge the fix gets one, so other users of the plugin never send unwanted pull requests.
  */
 export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps = {} }) {
   const policy = state?.policy
@@ -121,10 +141,15 @@ export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, de
   const problem = all.find((p) => !isSousOrder(p.task?.payload.orderId ?? "") && !known.has(orderIdFor(p)))
   if (!problem) return { ordered: null }
 
+  const { forgeRepo: repo } = policy.stationsById.get(station) ?? {}
+  if (!repo || stationRules(policy.manifestsById.get(station)).landing !== "merge") return { ordered: null, reason: "station_does_not_merge" }
+  const allowed = typeof deps.adminForge === "function" ? await mayMerge({ state, repo, run: deps.adminForge, at }) : null
+  if (!allowed) return { ordered: null, reason: allowed === false ? "no_merge_rights" : "merge_rights_unknown" }
+
   const id = orderIdFor(problem)
   const checked = validateOrderAgainstPolicy({
     id,
-    nodes: [{ id: NODE_ID, station, source: `build:${id}:${NODE_ID}`, after: [], brief: buildBrief(problem, policy) }],
+    nodes: [{ id: NODE_ID, station, source: `build:${id}:${NODE_ID}`, after: [], brief: buildBrief(problem, policy, repo) }],
   }, policy)
   if (!checked.ok) return { ordered: null, reason: checked.reason }
 

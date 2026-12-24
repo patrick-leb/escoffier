@@ -934,7 +934,7 @@ export async function registerTools({
                 ],
               },
               sousChef: {
-                description: "Station that holds the kitchen's own code (Escoffier). The Sous Chef orders a fix with a regression test there, by itself, for every problem the kitchen runs into. null turns it off.",
+                description: "Station that holds the kitchen's own code (Escoffier). The Sous Chef orders a fix with a regression test there, by itself, for every problem the kitchen runs into. The station must land its own changes and the user must be able to merge in its repository. null turns it off.",
                 anyOf: [{ type: "string" }, { type: "null" }],
               },
               catalog: {

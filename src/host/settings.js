@@ -660,6 +660,9 @@ export function validateSettingsChanges({
       if (!state.policy.stationsById.has(changes.sousChef)) {
         return { ok: false, reason: "unregistered_station", stationId: changes.sousChef }
       }
+      if (stationRules(state.policy.manifestsById.get(changes.sousChef)).landing !== "merge") {
+        return { ok: false, reason: "sous_chef_station_must_land_its_changes", stationId: changes.sousChef }
+      }
     }
     normalized.sousChef = changes.sousChef
     targets.push("sousChef")

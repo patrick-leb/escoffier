@@ -13,7 +13,7 @@ import { createDemoManifest, createFakeCtx, makeTempSandbox, writePrivatePolicy,
 
 const HOUR = 60 * 60_000
 
-async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyConsent } = {}) {
+async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyConsent, landing = "merge", github = async () => JSON.stringify({ permissions: { push: true } }) } = {}) {
   const sb = makeTempSandbox("escoffier-sous-")
   const repo = path.join(fs.realpathSync(sb.base), "hq")
   fs.mkdirSync(repo)
@@ -23,7 +23,7 @@ async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyCo
   }
   const { dir } = writePrivatePolicy(sb.kitchenHome, profile, {
     version: 1, profile, headRoot: repo, mode, memory: false, jobs: [], catalog: [], jiraReadTools: [],
-    locations: [{ root: repo, stations: [station("shop"), station("escoffier", profile === "home" ? { landing: "merge" } : {})] }],
+    locations: [{ root: repo, stations: [station("shop"), station("escoffier", profile === "home" ? { landing } : {})] }],
     slack: { enabled: false, team: null, channels: [] },
   })
   if (on) fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ sousChef: "escoffier" }), { mode: 0o600 })
@@ -34,7 +34,7 @@ async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyCo
   ctx.session.synthetic = async (input) => { synthetics.push(input) }
   const cleanup = await start(ctx, {
     pass, service, product, now: () => (clock.t += 10), kitchenHome: sb.kitchenHome,
-    disableTimer: true, disableEventLoop: true, ...(verifyConsent ? { verifyConsent } : {}),
+    disableTimer: true, disableEventLoop: true, adminForge: github, ...(verifyConsent ? { verifyConsent } : {}),
   })
   t.after(async () => {
     await cleanup()
@@ -200,6 +200,38 @@ test("nothing starts by itself when it is off, in another mode, on Work, or when
     await k.tick()
     assert.deepEqual(await k.fixes(), [], JSON.stringify(options))
   }
+})
+
+test("only someone who can merge the fix gets one", async (t) => {
+  const calls = []
+  let answer = { permissions: { pull: true, push: false } }
+  const k = await kitchen(t, { github: async (args) => {
+    calls.push(args)
+    if (!answer) throw new Error("offline")
+    return JSON.stringify(answer)
+  } })
+  await k.tick()
+  assert.equal(calls.length, 0, "GitHub is asked only when there is something to fix")
+  await k.order("shop-work", "failed")
+  for (const next of [null, {}, { permissions: { push: true } }]) {
+    await k.tick()
+    await k.tick()
+    assert.deepEqual(await k.fixes(), [])
+    answer = next
+    k.clock.t += 10 * 60_000
+  }
+  assert.equal(calls.length, 3, "the answer is kept for ten minutes")
+  assert.deepEqual(calls[0], ["api", "repos/example/escoffier", "-X", "GET"])
+  await k.tick()
+  const [fix] = await k.fixes()
+  assert.match(fix.nodes[0].brief, /Open the pull request in example\/escoffier/)
+
+  const waits = await kitchen(t, { landing: "pull-request" })
+  await waits.order("shop-work", "failed")
+  await waits.tick()
+  assert.deepEqual(await waits.fixes(), [])
+  const set = await waits.ctx.__test.invokeTool("pass_settings", { action: "apply", changes: { sousChef: "escoffier" } }, waits.asHead)
+  assert.equal(set.reason, "sous_chef_station_must_land_its_changes")
 })
 
 test("Head Chef turns it on and off, and only for a real station", async (t) => {
