@@ -6,6 +6,7 @@ import { TERMINAL_OUTCOMES, sha256Hex } from "./constants.js"
 import { recordNodeLanding } from "./landing.js"
 import { enqueueNotifyEvent, recordOrderOrigin, resolveOrderOrigin, sourceMode } from "./notifications.js"
 import { getPrivateProfileDir } from "./policy.js"
+import { PROBLEM_SPACE, repeatedProblems, unsavedProblemsPath } from "./problems.js"
 import { readSessionActivity } from "./rail.js"
 import { validateOrderAgainstPolicy } from "./tools.js"
 
@@ -30,7 +31,19 @@ function failedUpdate(policy, kitchenHome) {
   }
 }
 
-/** What went wrong in the kitchen, most urgent first. Reads only. */
+/** Errors of the kitchen itself that keep coming back. */
+function findKitchenErrors({ snap, policy, kitchenHome, at }) {
+  return repeatedProblems({ snap, policy, kitchenHome, at }).map(({ key, since, inFile }) => ({
+    // A bug that comes back after a quiet day gets a new fix.
+    key: `problem:${key}:${since}`,
+    what: "the same error in the kitchen itself keeps coming back",
+    evidence: [inFile
+      ? `See the error, its stack and when it happened under "${key}" in ${unsavedProblemsPath(policy, kitchenHome)}. It is in a file because the kitchen's database could not be written.`
+      : `See the error, its stack and when it happened with: sqlite3 -readonly "${policy.dbPath}" "SELECT data FROM records WHERE space='${PROBLEM_SPACE}' AND key='${key}'".`],
+  }))
+}
+
+/** Failed updates, stalled cooks and orders that went wrong. Reads only. */
 async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
   const updates = []
   const stalled = []
@@ -67,7 +80,7 @@ async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
       others.push({ ...problem, what: "an order failed" })
     }
   }))
-  return { stalled, all: [...updates, ...stalled, ...others] }
+  return { updates, stalled, others }
 }
 
 const rights = new WeakMap()
@@ -112,7 +125,7 @@ function buildBrief({ what, task, sessionID, evidence = [] }, policy, repo) {
  * fix that fails is left to the user instead of starting another fix. Only someone who can
  * merge the fix gets one, so other users of the plugin never send unwanted pull requests.
  */
-export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps = {} }) {
+export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps = {}, report }) {
   const policy = state?.policy
   const station = state?.settings?.sousChef
   // A custom consent check means a person approves every order, so nothing may start by itself.
@@ -121,15 +134,22 @@ export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, de
   }
   const at = now()
   const snap = await pass.read()
-  const { stalled, all } = await findProblems({ ctx, snap, policy, kitchenHome, at })
-
-  for (const { task } of stalled) {
-    const eventKey = `task:${task.id}:stalled`
-    if (snap.records.some((r) => r.space === "notify" && r.key === eventKey)) continue
-    await enqueueNotifyEvent({
-      pass, now, eventKey, orderId: task.payload.orderId, nodeId: task.payload.nodeId, taskId: task.id,
-      stationId: task.target, kind: "cook_stalled", reason: "no_progress", mode: sourceMode(task.payload.source),
-    })
+  const errors = findKitchenErrors({ snap, policy, kitchenHome, at })
+  let all = errors
+  try {
+    const { updates, stalled, others } = await findProblems({ ctx, snap, policy, kitchenHome, at })
+    all = [...updates, ...errors, ...stalled, ...others]
+    for (const { task } of stalled) {
+      const eventKey = `task:${task.id}:stalled`
+      if (snap.records.some((r) => r.space === "notify" && r.key === eventKey)) continue
+      await enqueueNotifyEvent({
+        pass, now, eventKey, orderId: task.payload.orderId, nodeId: task.payload.nodeId, taskId: task.id,
+        stationId: task.target, kind: "cook_stalled", reason: "no_progress", mode: sourceMode(task.payload.source),
+      })
+    }
+  } catch (error) {
+    // A crash while looking must not stop the fix for that crash.
+    await report("sous-chef", error)
   }
 
   const fixes = snap.orders.filter((o) => isSousOrder(o.id))

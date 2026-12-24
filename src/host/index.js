@@ -10,6 +10,7 @@ import { registerAndVerifyAgents } from "./agents.js"
 import { registerCompactionModelTransform } from "./compaction.js"
 import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
+import { reportProblem } from "./problems.js"
 import { registerRailRpc } from "./rail.js"
 import { createRailPrReader } from "./rail-pr.js"
 import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile, sleepingProjects } from "./settings.js"
@@ -175,8 +176,9 @@ export async function start(ctx, deps = {}) {
   if (policy.ok && deps.openPass) {
     try {
       pass = await deps.openPass({ file: policy.dbPath, profile: policy.profile })
-    } catch {
+    } catch (error) {
       pass = null
+      await reportProblem({ pass, policy, kitchenHome, now, where: "open-pass", error })
     }
   }
   const service = deps.service ?? null
@@ -278,7 +280,7 @@ export async function start(ctx, deps = {}) {
         })) {
           if (eventController.signal.aborted) break
           if (ev?.type === "config.updated" || ev?.type === "session.idle") {
-            void worker.tick().catch(() => {})
+            void worker.wake().catch(() => {})
           }
         }
       } catch {
