@@ -108,7 +108,7 @@ After consuming the proposal, the host submits the order and returns `admitted` 
 
 ## Cancel or retry a stuck node
 
-**`pass_recover`** ends or restarts one node. All four fields are required:
+**`pass_recover`** ends or restarts one node, or dismisses a failed order. All four fields are required:
 
 ```json
 {"orderId":"o1","nodeId":"n1","action":"retry","reason":"The station session was deleted."}
@@ -116,8 +116,9 @@ After consuming the proposal, the host submits the order and returns `admitted` 
 
 - **`cancel`** works on a `waiting` or in-flight (`reserved`) node. The node becomes `failed` with the reason `cancelled`, and later nodes stay blocked.
 - **`retry`** works on an in-flight or `failed` node. The node goes back to `waiting` and gets a new task, `dispatch:o1:n1#2`. A late report for the old task is refused. If the station's bound session is missing or runs another agent, the station binds a new one. It never adopts a session by its title.
+- **`dismiss`** works on a `failed` node and hides its whole order from the live board and from briefings. Nothing is deleted: the order, its reason and its reports stay in `pass_status` and in the board's **History**. It is refused while other work in the order is active or a slot is still held. A retry brings the order back.
 
-It follows the same rule as dispatch: no separate prompt by default, and independent consent when `verifyConsent` is installed. Before it changes the node, it interrupts the old cook and its subagents and checks that they are idle. It never deletes a worktree. A cancelled node keeps its slot until the [verified release](recovery.md#no-free-slots); a retry is refused while earlier work may still exist. See [each refusal and what to do](recovery.md#cancel-or-retry-a-stuck-order).
+It follows the same rule as dispatch: no separate prompt by default, and independent consent when `verifyConsent` is installed. Before a cancel or retry changes the node, it interrupts the old cook and its subagents and checks that they are idle. It never deletes a worktree. A cancelled node keeps its slot until the [verified release](recovery.md#no-free-slots); a retry is refused while earlier work may still exist. See [each refusal and what to do](recovery.md#cancel-or-retry-a-stuck-order).
 
 ## Manage a schedule
 

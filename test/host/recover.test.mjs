@@ -4,6 +4,8 @@ import path from "node:path"
 import test from "node:test"
 import { start } from "../../src/host/index.js"
 import { ensureBoundRoot } from "../../src/host/sessions.js"
+import { projectRail } from "../../src/rail/projection.js"
+import { DEFAULT_RAIL_SETTINGS } from "../../src/rail/settings.js"
 import { openPass } from "../../src/pass/index.js"
 import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
@@ -364,4 +366,56 @@ test("a cancel reason longer than Pass accepts is shortened, not refused", async
   const res = await k.ctx.__test.invokeTool("pass_recover", input, { agent: "head-chef", sessionID: "head-1" })
   assert.equal(res.ok, true, JSON.stringify(res))
   assert.equal((await k.pass.read()).orders[0].nodes[0].state, "failed")
+})
+
+test("dismiss hides a failed order, keeps it in History, and a new failure shows again", async (t) => {
+  const k = await kitchen(t)
+  const board = async (query = "") => (await projectRail({
+    pass: k.pass, now: k.now(), settings: DEFAULT_RAIL_SETTINGS, query, evidence: new Map(),
+  })).cards.map((c) => [c.id, c.column, c.stage, c.blocked])
+  const status = async () => (await k.ctx.__test.invokeTool("pass_status", {}, { agent: "head-chef", sessionID: "head-1" })).orders[0]
+  const fail = async (taskId) => {
+    await k.tick()
+    await k.report(taskId, binding((await k.state()).snap).sessionID)
+    await k.tick()
+  }
+  await k.order("o1", "direct", ["n2"])
+  assert.equal((await k.recover("dismiss")).reason, "cannot_dismiss_waiting_node")
+  await fail("dispatch:o1:n1")
+  const shown = [["o1", "orders", "failed, needs you", true]]
+  assert.deepEqual((await k.state()).node, ["failed", false])
+  assert.deepEqual(await board(), shown)
+  assert.match(service.briefing(await k.pass.read(), k.now()), /Blocked .*o1:n1, o1:n2/)
+  assert.equal("dismissed" in (await status()), false)
+
+  const before = await k.pass.read()
+  assert.deepEqual(await k.recover("dismiss"), { ok: true, orderId: "o1", action: "dismiss" })
+  const after = await k.pass.read()
+  assert.deepEqual([after.orders, after.tasks], [before.orders, before.tasks])
+  assert.deepEqual(await board(), [])
+  assert.deepEqual(await board("*"), [["o1", "served", "dismissed", false]])
+  assert.doesNotMatch(service.briefing(after, k.now()), /o1/)
+  assert.equal((await status()).dismissed, true)
+  assert.equal((await k.recover("dismiss")).ok, true)
+
+  assert.equal((await k.recover("retry")).ok, true)
+  assert.equal((await board()).length, 1)
+  await fail("dispatch:o1:n1#2")
+  assert.deepEqual(await board(), shown)
+  assert.equal((await k.recover("dismiss")).ok, true)
+  assert.deepEqual(await board(), [])
+})
+
+test("dismiss is refused while a failed order still holds a slot", async (t) => {
+  const k = await kitchen(t)
+  await k.order("o1")
+  await k.tick()
+  const real = k.pass.read.bind(k.pass)
+  k.pass.read = async () => {
+    const snap = await real()
+    Object.assign(snap.orders[0].nodes[0], { state: "failed", held: true })
+    return snap
+  }
+  assert.equal((await k.recover("dismiss")).reason, "order_still_active")
+  assert.equal((await real()).records.some((r) => r.space === "dismissed"), false)
 })

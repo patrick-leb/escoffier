@@ -165,7 +165,7 @@ export type BadgeTone = "neutral" | "accent" | "subtle" | "warning" | "danger" |
 
 export function stageBadgeVariant(stage: string, column: RailColumn): BadgeTone {
   const s = stage.toLowerCase()
-  if (s.includes("cancel")) return "neutral"
+  if (s.includes("cancel") || s.includes("dismiss")) return "neutral"
   if (s.includes("fail") || s.includes("error") || s.includes("block") || s.includes("reject")) {
     return "danger"
   }

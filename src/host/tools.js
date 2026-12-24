@@ -32,6 +32,7 @@ import {
 } from "./registration-tool.js"
 import { createRecoverTool } from "./recover-tool.js"
 import { createProgressTool } from "./progress-tool.js"
+import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
@@ -275,8 +276,10 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_node_id" })
         }
 
+        const dismissals = new Map(snap.records.filter((r) => r.space === "dismissed").map((r) => [r.key, r.data]))
         const orders = (orderId ? snap.orders.filter((o) => o.id === orderId) : snap.orders).map((o) => ({
           id: o.id,
+          ...(isDismissed(o, dismissals.get(o.id)) ? { dismissed: true } : {}),
           nodes: o.nodes.map((n) => ({
             id: n.id,
             station: n.station,

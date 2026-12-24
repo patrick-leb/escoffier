@@ -1,4 +1,4 @@
-import { attemptKey, parseCookSteps, projectProgress } from "./progress.js"
+import { attemptKey, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
 import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -349,6 +349,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const blocked = hasFailed || hasUncertain
 
   const nothingActive = !hasHeld && projectedNodes.every((n) => ["done", "waiting", "failed", "cancelled"].includes(n.state))
+  const dismissed = nothingActive && !needsApproval && isDismissed(order, news.dismissals.get(order.id))
 
   let column
   let stage
@@ -358,6 +359,9 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
       ? "report delivered"
       : "served"
+  } else if (dismissed) {
+    column = "served"
+    stage = "dismissed"
   } else if (hasFailed && nothingActive) {
     // Nobody cooks it any more, and unlike served work it must not expire unseen.
     column = "orders"
@@ -398,7 +402,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     createdAt,
     updatedAt,
     needsApproval,
-    blocked,
+    blocked: blocked && !dismissed,
     ...(evidence ? { startedAt: column === "cooking" && startTimes.length > 0 ? Math.min(...startTimes) : null } : {}),
     // "running" keeps the wire word "sent" for clients that already know it.
     nodes: projectedNodes.map(({ state, label, ...n }) => ({ ...n, state: label === "running" ? "sent" : label })),
@@ -730,6 +734,7 @@ export async function projectRail({
   const news = {
     deliveries: indexRecords(records, "delivery"),
     reported: indexRecords(records, "progress"),
+    dismissals: indexRecords(records, "dismissed"),
     evidence,
     asOf,
   }
@@ -776,6 +781,7 @@ export async function projectRail({
   let filtered
   if (!isHistory) {
     filtered = allCards.filter((card) => {
+      if (card.stage === "dismissed") return false
       if (card.column !== "served") return true
       if (card.updatedAt === null) return true
       return asOf - card.updatedAt <= retentionMs

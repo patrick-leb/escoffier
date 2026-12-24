@@ -1,4 +1,5 @@
 import { attemptKey } from "../pass/validate.js"
+import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isSafeId } from "./constants.js"
 import { revalidateBoundRoot } from "./sessions.js"
@@ -6,6 +7,7 @@ import { revalidateBoundRoot } from "./sessions.js"
 const IDLE_WAIT_MS = 1_500
 // Pass refuses longer cancel and retry reasons.
 const MAX_REASON_LEN = 1_000
+const ACTIONS = { cancel: ["waiting", "reserved"], retry: ["reserved", "failed"], dismiss: ["failed"] }
 const IN_FLIGHT = new Set(["leased", "sent", "uncertain"])
 
 const refuse = (reason, nextAction, extra = {}) => ({ ok: false, code: "blocked", reason, ...extra, nextAction })
@@ -112,13 +114,17 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
 
   /** Checks that change nothing. They run before consent and again after it. */
   async function inspect(snap, { orderId, nodeId, action }) {
-    const node = snap.orders.find((o) => o.id === orderId)?.nodes.find((n) => n.id === nodeId)
+    const order = snap.orders.find((o) => o.id === orderId)
+    const node = order?.nodes.find((n) => n.id === nodeId)
     if (!node) return { ok: false, code: "missing", reason: "node_not_found" }
     const taskId = `dispatch:${attemptKey(orderId, node)}`
     const task = snap.tasks.find((t) => t.id === taskId) ?? null
-    const allowed = action === "cancel" ? ["waiting", "reserved"] : ["reserved", "failed"]
-    if (!allowed.includes(node.state)) {
+    if (!ACTIONS[action].includes(node.state)) {
       return { ok: false, code: "conflict", reason: `cannot_${action}_${node.state}_node` }
+    }
+    // Hiding an order must never hide running work or a slot that is still taken.
+    if (action === "dismiss" && order.nodes.some((n) => n.held || n.state === "reserved")) {
+      return refuse("order_still_active", "Other work in this order still runs, or a slot waits for its worktree to be cleaned up. Dismiss it after that.")
     }
     if (task?.state === "leased" && task.until > now()) {
       return refuse("dispatch_in_progress", "The prompt is being sent right now. Ask again after retryAt.", { retryAt: task.until })
@@ -133,7 +139,7 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
         return refuse(safe.reason, "Earlier work may still exist, so nothing was changed. Have it saved and its worktree cleaned up, then retry.")
       }
     }
-    return { ok: true, node, task, taskId }
+    return { ok: true, order, node, task, taskId }
   }
 
   async function revise(type, { orderId, nodeId, reason }, proposalId, snap, rebind) {
@@ -143,12 +149,25 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
     return res.ok ? res : { ...res, reason: "kitchen_changed", nextAction: "Something changed during the checks. Check pass_status, then ask again." }
   }
 
+  /** Display only: the order, its task and its reports stay as they are. */
+  async function dismiss({ orderId, reason }, proposalId, snap, order) {
+    const at = now()
+    const res = await pass.apply({
+      type: "put", id: `dismiss:${proposalId}`, now: at, space: "dismissed", key: orderId,
+      version: findRecord(snap, "dismissed", orderId)?.version ?? 0,
+      data: { orderId, taskIds: failedTaskIds(order), reason, dismissedAt: at },
+    })
+    return res.ok ? { ok: true, orderId, action: "dismiss" } : { ...res, reason: "kitchen_changed", nextAction: "Check pass_status, then ask again." }
+  }
+
   async function recover(args, proposalId, approvedTaskId) {
     const { orderId, nodeId, action } = args
     let snap = await pass.read()
     const seen = await inspect(snap, args)
     if (!seen.ok) return seen
     if (seen.taskId !== approvedTaskId) return { ok: false, code: "stale", reason: "node_already_retried" }
+
+    if (action === "dismiss") return dismiss(args, proposalId, snap, seen.order)
 
     if (seen.node.state !== "failed") {
       const stopped = await stopCook(ctx, snap, seen.task)
@@ -187,13 +206,13 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
   return {
     name: "pass_recover",
     description:
-      "End (cancel) or run again (retry) one stuck order node. Cancel works on waiting or in-flight nodes; retry on in-flight or failed nodes. Stops the old cook first, never deletes a worktree, and refuses with a reason when it cannot prove that the old work is stopped and clean.",
+      "End (cancel) or run again (retry) one stuck order node, or clear a failed order off the board (dismiss). Cancel works on waiting or in-flight nodes; retry on in-flight or failed nodes. Dismiss takes any failed node and hides its whole order from the live board and briefings; nothing is deleted, and a retry brings it back. Cancel and retry stop the old cook first, never delete a worktree, and refuse with a reason when they cannot prove that the old work is stopped and clean.",
     input: {
       type: "object",
       properties: {
         orderId: { type: "string" },
         nodeId: { type: "string" },
-        action: { type: "string", enum: ["cancel", "retry"] },
+        action: { type: "string", enum: Object.keys(ACTIONS) },
         reason: { type: "string" },
       },
       required: ["orderId", "nodeId", "action", "reason"],
@@ -207,7 +226,7 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
 
       const reason = clampString(input?.reason, MAX_REASON_LEN)
       if (!hasExactKeys(input, ["orderId", "nodeId", "action", "reason"]) || !isSafeId(input.orderId) ||
-          !isSafeId(input.nodeId) || !["cancel", "retry"].includes(input.action) || !reason) {
+          !isSafeId(input.nodeId) || !Object.hasOwn(ACTIONS, input.action) || !reason) {
         return content({ ok: false, code: "invalid", reason: "invalid_recover_args" })
       }
       const args = { orderId: input.orderId, nodeId: input.nodeId, action: input.action, reason }
@@ -225,7 +244,7 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
         targets: [seen.node.station],
         payload: { ...args, taskId: seen.taskId },
         policyRev: state.policy.policyRev,
-        summary: `${args.action === "cancel" ? "Cancel" : "Retry"} node ${args.nodeId} of order ${args.orderId} on station ${seen.node.station}: ${reason}`,
+        summary: `${args.action[0].toUpperCase()}${args.action.slice(1)} node ${args.nodeId} of order ${args.orderId} on station ${seen.node.station}: ${reason}`,
         ttlMs: deps.consentTtlMs,
       })
       if (!frozen.ok) return content(frozen)

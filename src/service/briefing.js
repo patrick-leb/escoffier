@@ -1,3 +1,5 @@
+import { isDismissed } from "../rail/progress.js"
+
 const id = text => typeof text === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(text) ? text : "unknown"
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown"
 const time = value => count(value) !== "unknown" && value < 8.64e15 ? new Date(value).toISOString() : "unknown"
@@ -23,7 +25,9 @@ export function briefing(snapshot, now) {
   const since = snapshot?.lastBriefing ?? 0
   const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key.split("#")[0],r.data?.reportedAt]))
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
+  const dismissals = new Map(records.filter(r => r.space === "dismissed").map(r => [r.key,r.data]))
   for (const order of list(snapshot?.orders)) {
+    const dismissed = isDismissed({id:order.id,nodes:list(order.nodes)},dismissals.get(order.id))
     for (const node of list(order.nodes)) {
       const entry = group(node.station)
       const key = `${id(order.id)}:${id(node.id)}`
@@ -32,7 +36,7 @@ export function briefing(snapshot, now) {
         if (!Number.isSafeInteger(at) || at > now) entry.done.push(`${key} (time unknown)`)
         else if (at > since) entry.done.push(key)
       } else if (["reserved","sent","leased"].includes(node.state)) entry.active.push(key)
-      else entry.blocked.push(key)
+      else if (!dismissed) entry.blocked.push(key)
     }
   }
   const ordered = [...groups].sort(([a,left],[b,right]) =>

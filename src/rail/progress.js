@@ -35,6 +35,15 @@ const REPORTED_STEPS = { "worktree-ready": CODE_STEP, "pr-open": CHECK_STEP }
 // A retried node gets a new task named "#2", "#3" and so on.
 export const attemptKey = (orderId, { id, attempt }) => `${orderId}:${id}${attempt > 1 ? `#${attempt}` : ""}`
 
+export const failedTaskIds = (order) =>
+  order.nodes.filter((n) => n.state === "failed").map((n) => `dispatch:${attemptKey(order.id, n)}`)
+
+/** A dismissal covers the failures it names. A retry gets a new task, so a new failure shows again. */
+export const isDismissed = (order, dismissal) => {
+  const failed = failedTaskIds(order)
+  return failed.length > 0 && Array.isArray(dismissal?.taskIds) && failed.every((id) => dismissal.taskIds.includes(id))
+}
+
 /** Agent-written text as one plain line: no control, formatting or line-break characters. */
 export function plainText(value, max = Infinity) {
   if (typeof value !== "string") return ""
