@@ -398,6 +398,7 @@ export function buildNotificationEvents(snapshot, policy) {
     const eventKey = `decision:${r.key}:pending`
     eventsByKey.set(eventKey, {
       eventKey,
+      decisionId: r.key,
       kind: safeKeyPart(d.kind ?? "human_decision", 64),
       orderId: typeof d.orderId === "string" ? d.orderId : origin.orderId ?? null,
       nodeId: typeof d.nodeId === "string" ? d.nodeId : null,
@@ -406,6 +407,8 @@ export function buildNotificationEvents(snapshot, policy) {
       mode: null,
       outcome: null,
       reason: safeKeyPart(d.reason ?? "decision_required", 64),
+      question: typeof d.question === "string" ? d.question : (typeof d.summary === "string" ? d.summary : null),
+      options: Array.isArray(d.options) ? d.options : null,
       orderComplete: false,
       ref: null,
       origin,
@@ -433,6 +436,22 @@ export function formatNotificationText(event) {
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
     lines.push(`answer: ${event.answer}`)
     lines.push("Executive Chef answered your escalation. Resume the order using this answer.")
+    return lines.join("\n")
+  }
+  if (event.kind === "human_decision" && event.recipient !== SUPERVISOR_RECIPIENT && event.recipient !== ORDER_RECIPIENT) {
+    if (event.decisionId) lines.push(`decisionId: ${event.decisionId}`)
+    if (event.question) lines.push(`question: ${clampString(event.question, 400)}`)
+    if (Array.isArray(event.options) && event.options.length > 0) {
+      lines.push("options:")
+      for (const opt of event.options) {
+        const recTag = opt.recommended ? " (Recommended)" : ""
+        const desc = opt.description ? ` — ${opt.description}` : ""
+        lines.push(`- ${opt.label}${recTag}${desc}`)
+      }
+    }
+    lines.push(
+      `Use the native question tool to ask the Executive Chef (put the recommended option first plus 2 other options), then call pass_recover({ action: "answer", decisionId: "${event.decisionId ?? ""}", answer }) with their choice.`,
+    )
     return lines.join("\n")
   }
   if (event.orderId) lines.push(`orderComplete: ${event.orderComplete ? "true" : "false"}`)

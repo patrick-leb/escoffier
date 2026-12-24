@@ -66,6 +66,7 @@ export const supervisorBindingKey = (stationId) => `supervisor:${stationId}`
 
 export const REGISTER_PROJECT_TOOL = "pass_register_project"
 export const HOME_HEAD_TOOLS = Object.freeze([...HEAD_TOOLS, REGISTER_PROJECT_TOOL])
+export const HEAD_BUILTIN_TOOLS = Object.freeze(["question"])
 
 export const KITCHEN_MEMORY_TOOLS = Object.freeze([
   "kitchen-memory_memory_get_context",

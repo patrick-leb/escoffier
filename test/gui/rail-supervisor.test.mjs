@@ -236,7 +236,7 @@ test("projection: extracts supervisor state, knowledgePending count, open human_
           profile: "home",
           stationId: "core",
           orderId: "ord-held",
-          question: "Worktree has uncommitted changes. Use glpat-1234567890abcdef password=hunter2 at /Users/alice/secret.env? " + "x".repeat(250),
+          question: "Worktree has uncommitted changes. Use glpat-1234567890abcdef password=hunter2 at /Users/alice/secret.env? " + "x".repeat(450),
           options: [
             { id: "save", label: "Save & clean" },
             { id: "drop", label: "Drop changes" },
@@ -373,7 +373,8 @@ test("projection: extracts supervisor state, knowledgePending count, open human_
   assert.equal(d1.stationId, "core")
   assert.equal(d1.orderId, "ord-held")
   assert.equal(d1.reason, "worktree_dirty")
-  assert.ok(d1.question.length <= 200)
+  assert.ok(d1.question.length <= 400)
+  assert.equal(d1.question.endsWith("…"), true)
   assert.equal(d1.question.includes("glpat-1234567890abcdef"), false)
   assert.equal(d1.question.includes("hunter2"), false)
   assert.equal(d1.question.includes("/Users/alice/secret.env"), false)
@@ -756,7 +757,8 @@ test("Desktop GUI: renders calm supervisor status, knowledgePending, open decisi
   assert.match(boardText, /Worktree dirty/i)
   assert.match(boardText, /Keep uncommitted edits\?/)
   assert.match(boardText, /Pause overnight intake\?/)
-  assert.match(boardText, /ORD-HELD · core/)
+  assert.match(boardText, /ORD-HELD/)
+  assert.match(boardText, /core/)
   assert.match(boardText, /Head Chef/i)
 
   // Compact list mode (width 480) still surfaces the selected order's decision!
@@ -987,4 +989,114 @@ test("projection: prose escalation reason+summary projects to question with null
   assert.equal(projected.decisions[1].reason, null)
   assert.equal(projected.decisions[2].question, "Token issue")
   assert.equal(projected.decisions[2].reason, "redacted_reason")
+})
+
+test("structured escalation options project through RPC and render cleanly without idle noise or mid-word truncation", async () => {
+  const longWords =
+    "Choose the placement strategy for the starting anticyclone so wind at the cove blows from north to south across both departure and return approaches while preserving useful wind speed and respecting existing cove breeze overrides without collapsing high pressure lift across the subtropical ridge even when trades push weather vectors southwestward in outer waters near the archipelago channel boundary marker."
+  const projected = await projectRail({
+    pass: {
+      read: async () => ({
+        rev: 1,
+        orders: [],
+        tasks: [],
+        records: [
+          {
+            space: "decision",
+            key: "esc-structured-1",
+            version: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+            data: {
+              kind: "human_decision",
+              status: "pending",
+              stationId: "wayfarers-path",
+              orderId: "lazysail-cove-crosswind",
+              question: longWords,
+              options: [
+                { id: "opt-1", label: "Optimize for 180 deg", description: "Preserve lift & cove_breeze", recommended: true },
+                { id: "opt-2", label: "Due west (-0.8 sigma)", description: "Closer to 180 deg with trades" },
+                { id: "opt-3", label: "Broaden scope", description: "Adjust lift & cove_breeze" },
+              ],
+            },
+          },
+        ],
+      }),
+    },
+    now: 2000,
+    profile: "home",
+    stations: [{ id: "wayfarers-path", capacity: 1 }],
+  })
+
+  assert.equal(projected.decisions.length, 1)
+  const d = projected.decisions[0]
+  assert.ok(d.question.length <= 400)
+  assert.equal(d.question.endsWith("…"), true)
+  // Word-boundary check: truncation cut cleanly at a space before "…".
+  assert.equal(longWords.startsWith(`${d.question.slice(0, -1)} `), true)
+  assert.equal(d.options.length, 3)
+  assert.equal(d.options[0].recommended, true)
+  assert.equal(d.options[0].description, "Preserve lift & cove_breeze")
+
+  const host = createMockGuiHost({
+    routedSession: { id: "s1", serverId: "local", directory: "/home/kit" },
+    rpcHandler: async () => ({
+      ok: true,
+      status: 200,
+      json: {
+        asOf: 2000,
+        counts: { orders: 0, cooking: 1, served: 0 },
+        total: 1,
+        settings: { servedRetentionHours: 24, autoRefreshSeconds: 10, showAgent: true, showElapsedTime: true, highlightApprovals: true },
+        cards: [
+          {
+            id: "lazysail-cove-crosswind",
+            column: "cooking",
+            stage: "escalated",
+            stations: ["wayfarers-path"],
+            agent: "chef-de-partie",
+            createdAt: 1000,
+            updatedAt: 2000,
+            needsApproval: true,
+            blocked: true,
+            nodes: [
+              {
+                id: "n1",
+                station: "wayfarers-path",
+                state: "sent",
+                progress: {
+                  claimed: true,
+                  steps: [
+                    { text: "Inspect wind math", status: "completed", note: null },
+                    { text: "Escalated: awaiting choice", status: "stopped", note: null },
+                    { text: "Implement placement", status: "pending", note: null },
+                  ],
+                  facts: [],
+                  title: "Reposition anticyclone",
+                  pr: null,
+                  activity: { state: "idle", count: 0, lastAt: 1500, agents: [] },
+                },
+              },
+            ],
+          },
+        ],
+        stations: [{ id: "wayfarers-path", status: "running", agent: "chef-de-partie", capacity: 1, activeCount: 1, queuedCount: 0, needsApproval: true, blocked: true, active: [] }],
+        decisions: [d],
+      },
+    }),
+  })
+  setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => 2000 })
+  await flushMicrotasks()
+
+  const panelSpec = host.contributions.panels.get("rail")
+  const view = createMockView()
+  const tree = panelSpec.render(view, { sessionId: "s1", directory: "/home/kit", active: true, placement: "side", width: 900, height: 700 })
+  const txt = collectText(tree).join(" | ")
+  assert.match(txt, /1\. Optimize for 180 deg/)
+  assert.match(txt, /Recommended/)
+  assert.match(txt, /Preserve lift & cove_breeze/)
+  assert.doesNotMatch(txt, /No agent working right now/)
+  // Progress checklist is collapsed by default when an order decision is open.
+  assert.equal(findByKey(tree, "rail-steps-lazysail-cove-crosswind::n1"), null)
+  host.dispose()
 })

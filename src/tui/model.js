@@ -409,7 +409,12 @@ function sanitizeDecisionText(value, maxLen, fallback = "") {
     .replace(SECRET_TOKEN_RE, "[redacted]")
     .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
     .replace(ABS_PATH_RE, "$1[path]")
-  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+  if (redacted.length <= maxLen) return redacted
+  if (maxLen <= 1) return redacted.slice(0, maxLen)
+  const slice = redacted.slice(0, maxLen - 1)
+  const lastSpace = slice.lastIndexOf(" ")
+  const cut = lastSpace >= Math.floor(maxLen * 0.6) ? slice.slice(0, lastSpace).trimEnd() : slice.trimEnd()
+  return `${cut}…`
 }
 
 export function normalizeHoldReason(raw) {
@@ -457,9 +462,13 @@ export function normalizeDecision(raw) {
     for (const opt of raw.options) {
       if (options.length >= 8) break
       if (!isPlainObject(opt) || typeof opt.id !== "string" || !SAFE_ID_RE.test(opt.id)) continue
+      const description =
+        typeof opt.description === "string" ? sanitizeDecisionText(opt.description, 160, "") : ""
       options.push({
         id: opt.id,
         label: sanitizeDecisionText(opt.label, 80, opt.id),
+        ...(description ? { description } : {}),
+        ...(opt.recommended === true ? { recommended: true } : {}),
       })
     }
   }
@@ -467,7 +476,7 @@ export function normalizeDecision(raw) {
     id,
     stationId,
     orderId,
-    question: sanitizeDecisionText(raw.question, 200, "Decision needed"),
+    question: sanitizeDecisionText(raw.question, 400, "Decision needed"),
     options,
     createdAt: asFiniteNumberOrNull(raw.createdAt),
     reason: asSafeCode(raw.reason),

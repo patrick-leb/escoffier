@@ -188,11 +188,15 @@ export function OrderDetail(props: OrderDetailProps) {
                   {`Decision needed${decision.reason ? ` (${formatHoldReason(decision.reason)})` : ""}: ${decision.question}`}
                 </text>
                 <Show when={Array.isArray(decision.options) && decision.options.length > 0}>
-                  <text fg={colors().textMuted}>
-                    {`Options: ${decision.options.map((o: any) => o.label).join(" · ")}`}
-                  </text>
+                  <For each={decision.options}>
+                    {(opt: any, idx) => (
+                      <text fg={colors().textMuted}>
+                        {`  ${idx() + 1}. ${opt.label}${opt.recommended ? " (Recommended)" : ""}${opt.description ? ` — ${opt.description}` : ""}`}
+                      </text>
+                    )}
+                  </For>
                 </Show>
-                <text fg={colors().textFaint}>Read-only — answer through Head Chef.</text>
+                <text fg={colors().textFaint}>Answer in Head Chef.</text>
               </box>
             )}
           </For>

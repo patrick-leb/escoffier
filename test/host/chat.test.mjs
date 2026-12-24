@@ -29,11 +29,13 @@ test("Head Chef chat retains deny-by-default permissions and command isolation",
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_knowledge", "pass_register_project"]
+    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_knowledge", "pass_register_project", "question"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "escoffier_consent", resource: "*", effect: "ask" },
     { action: "escoffier_register_project", resource: "*", effect: "ask" },
   ])
+  const questionInvoke = await ctx.__test.invokeTool("question", {}, { agent: head.id }).catch((e) => e)
+  assert.doesNotMatch(String(questionInvoke?.message ?? ""), /Denied: head-chef/)
   for (const tool of ["shell", "execute", "edit", "memory_store_message", "websearch"]) {
     await assert.rejects(ctx.__test.invokeTool(tool, {}, { agent: head.id }), /Denied: head-chef/)
   }
@@ -48,7 +50,7 @@ test("Head Chef on Work HQ does not grant pass_register_project or Home registra
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_knowledge"]
+    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_knowledge", "question"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "escoffier_consent", resource: "*", effect: "ask" },
   ])

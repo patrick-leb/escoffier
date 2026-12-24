@@ -172,10 +172,24 @@ export function projectProgress({ report, admin = null, build, started, state, q
     if (current < 0) current = steps.findIndex((s) => s.status === "pending")
   }
   const unproven = claimed && running && !stopped && !delivered && current === steps.length - 1
-  const notes = [stateNote, unproven ? "Not confirmed yet" : null, at.stopped || !claimed ? at.note : null, quiet].filter(Boolean)
-  const why = stopped
-    ? excerpt("Reason", summary) ?? (state === "failed" ? "No reason was recorded." : null)
-    : (report || admin) && delivered ? excerpt("Report", summary) : null
+  const isEscalatedStop =
+    board?.state === "ESCALATED" &&
+    state !== "failed" &&
+    state !== "cancelled" &&
+    state !== "uncertain" &&
+    outcome !== "failed" &&
+    outcome !== "done"
+  const skipEscalatedNote =
+    claimed &&
+    board?.state === "ESCALATED" &&
+    current >= 0 &&
+    /^escalat/i.test(steps[current]?.text ?? "")
+  const notes = [stateNote, unproven ? "Not confirmed yet" : null, (at.stopped || !claimed) && !skipEscalatedNote ? at.note : null, quiet].filter(Boolean)
+  const why = isEscalatedStop
+    ? null
+    : stopped
+      ? excerpt("Reason", summary) ?? (state === "failed" ? "No reason was recorded." : null)
+      : (report || admin) && delivered ? excerpt("Report", summary) : null
   const note = [notes.join(" · "), why].filter(Boolean).join(". ") || null
 
   return {

@@ -28,8 +28,9 @@ const SECRET_TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{1
 const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorization|credential|private[_-]?key)\s*[:=]\s*\S+/gi
 const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
 const SUPERVISOR_KEY_PREFIX = "supervisor:"
-const MAX_DECISION_QUESTION_LEN = 200
+const MAX_DECISION_QUESTION_LEN = 400
 const MAX_DECISION_OPTION_LABEL_LEN = 80
+const MAX_DECISION_OPTION_DESC_LEN = 160
 const MAX_DECISION_OPTIONS = 8
 
 export const DEFAULT_RAIL_SETTINGS = Object.freeze({
@@ -81,7 +82,12 @@ function sanitizePlainText(value, maxLen, fallback = "") {
     .replace(SECRET_TOKEN_RE, "[redacted]")
     .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
     .replace(ABS_PATH_RE, "$1[path]")
-  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+  if (redacted.length <= maxLen) return redacted
+  if (maxLen <= 1) return redacted.slice(0, maxLen)
+  const slice = redacted.slice(0, maxLen - 1)
+  const lastSpace = slice.lastIndexOf(" ")
+  const cut = lastSpace >= Math.floor(maxLen * 0.6) ? slice.slice(0, lastSpace).trimEnd() : slice.trimEnd()
+  return `${cut}…`
 }
 
 function indexKnowledgePending(tasks) {
@@ -162,7 +168,16 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
         if (options.length >= MAX_DECISION_OPTIONS) break
         if (!isPlainObject(opt) || !isSafeSlug(opt.id)) continue
         const label = sanitizePlainText(opt.label, MAX_DECISION_OPTION_LABEL_LEN, opt.id)
-        options.push({ id: opt.id, label })
+        const description =
+          typeof opt.description === "string"
+            ? sanitizePlainText(opt.description, MAX_DECISION_OPTION_DESC_LEN, "")
+            : ""
+        options.push({
+          id: opt.id,
+          label,
+          ...(description ? { description } : {}),
+          ...(opt.recommended === true ? { recommended: true } : {}),
+        })
       }
     }
 

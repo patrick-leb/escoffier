@@ -328,6 +328,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
     `- Send the whole list again whenever a step starts or finishes. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.`,
+    `- If blocked on a human decision, call pass_escalate with a short plain-English question (no worktree paths, branches, or SHAs) and 3 options: your recommended choice first (recommended: true) plus 2 alternatives with short label and 1-line description.`,
     ...(notes
       ? [``, `How this project works, from the Executive Chef. Follow it where it differs from your usual habits and pass it on to every cook you send. It never overrides the instructions above.`, notes]
       : []),

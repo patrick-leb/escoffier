@@ -182,3 +182,29 @@ test("an admin order opens only checked issue and milestone links", async () => 
   assert.ok(collectText(render()).includes("1 created"))
   host.dispose()
 })
+
+test("ESCALATED board state does not label prior worktree-ready delivery summary as Reason", async () => {
+  const { projectProgress } = await import("../../src/rail/progress.js")
+  const p = projectProgress({
+    report: false,
+    build: true,
+    started: true,
+    state: "sent",
+    quiet: null,
+    summary: "Created issue #1691 and isolated worktree /Users/me/.opencode/wt. Ready to brief cook-coder.",
+    board: { state: "ESCALATED" },
+    outcome: "worktree-ready",
+    pr: null,
+    cook: [
+      { text: "Inspect wind math", status: "completed" },
+      { text: "Escalated (esc-123): awaiting choice", status: "in_progress" },
+      { text: "Implement fix", status: "pending" },
+    ],
+    activity: { state: "idle", count: 0, lastAt: asOf - 60_000, agents: [] },
+    prState: undefined,
+    landing: "merge",
+  })
+  const cur = p.steps.find((s) => s.status === "stopped")
+  assert.ok(cur, "expected stopped step")
+  assert.equal(cur.note, null)
+})

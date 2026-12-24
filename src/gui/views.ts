@@ -1114,14 +1114,22 @@ function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSett
 }
 
 function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: string): any {
-  const optionsText = decision.options.length > 0
-    ? `Options: ${decision.options.map((o) => o.label).join(" · ")}`
-    : null
   const reasonText = decision.reason ? formatHoldReason(decision.reason) : null
   const scopeParts: string[] = []
-  if (decision.orderId) scopeParts.push(decision.orderId)
-  if (decision.stationId) scopeParts.push(decision.stationId)
+  if (keyPrefix !== "rail-order-decision") {
+    if (decision.orderId) scopeParts.push(decision.orderId)
+    if (decision.stationId) scopeParts.push(decision.stationId)
+  }
   const scopeText = scopeParts.join(" · ")
+  const optionRows = decision.options.map((opt, idx) =>
+    ui.col({ key: `${keyPrefix}-${decision.id}-opt-${opt.id || idx}`, w: "full", gap: 1, pl: 8 }, [
+      ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
+        ui.text(`${idx + 1}. ${opt.label}`, { size: 11, weight: "medium", color: "text-strong", wrap: true }),
+        opt.recommended ? ui.badge({ text: "Recommended", variant: "accent" }) : null,
+      ]),
+      opt.description ? ui.text(opt.description, { size: 11, color: "text-weak", wrap: true }) : null,
+    ]),
+  )
   return ui.frame(
     {
       key: `${keyPrefix}-${decision.id}`,
@@ -1145,8 +1153,8 @@ function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: st
         scopeText ? ui.text(scopeText, { size: 11, mono: true, color: "text-weak" }) : null,
       ]),
       ui.text(decision.question, { size: 12, color: "text-strong", wrap: true }),
-      optionsText ? ui.text(optionsText, { size: 11, color: "text-weak", wrap: true }) : null,
-      ui.text("Read-only — answer through Head Chef.", { size: 11, color: "text-weaker" }),
+      ...optionRows,
+      ui.text("Answer in Head Chef", { size: 11, color: "text-weaker" }),
     ],
   )
 }
@@ -1439,7 +1447,7 @@ function renderInspector(
 
   if (tasks.length === 1) {
     const item = tasks[0]
-    const defaultOpen = item.lane !== "served" && item.progress !== null
+    const defaultOpen = item.lane !== "served" && item.progress !== null && orderDecisions.length === 0
     const toggleKey = defaultOpen ? `closed:${item.key}` : item.key
     const toggled = Boolean(state?.expandedCards.has(toggleKey))
     const expanded = toggled !== defaultOpen
@@ -1707,7 +1715,7 @@ function renderChecklist(
         step.note
           ? ui.text(step.note, { size: 11, color: step.status === "stopped" ? "text-base" : "text-weak", wrap: true })
           : null,
-        ...(here ? activityLines : []),
+        ...(current && !opts.completed ? activityLines : []),
       ]),
     ])
   }
