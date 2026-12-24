@@ -21,7 +21,7 @@ This uses [`pass_register_project`](tools.md#register-a-project) (`path` and `pr
 1. Review the product, path, station, and short digest in the native `escoffier_register_project` prompt and choose **Allow once** (saved or automatic approvals are rejected).
 2. Without restarting, confirm the entry appears in [`pass_status`](tools.md#read-status) (`stations` with `bindingStatus: "observe-only"` and `products`) and the Rail [**Stations**](rail.md#live-stations) view after a live refresh.
 
-**Limits:** Home Head Chef only (Home profile at `headRoot`). It saves persistent local observe-only metadata (`dispatchable: false`). It does not grant permissions, trigger automatic dispatch, or edit the target repository; `pass_plan` blocks dispatch for observe-only entries until they are added to private policy with a station manifest. For policy-managed stations or monorepo scoping, follow the manifest recipe above.
+**Limits:** Home Head Chef only (Home profile at `headRoot`). It saves persistent local observe-only metadata (`dispatchable: false`). It does not grant permissions, trigger automatic dispatch, or edit the target repository; `pass_plan` blocks dispatch for observe-only entries until you [turn the station on](tools.md#turn-a-station-on). For policy-managed stations or monorepo scoping, follow the manifest recipe above.
 
 ## Split a feature across stations
 

@@ -99,7 +99,7 @@ export async function loadDynamicRegistrations({ kitchenHome, policy, deps = {} 
   try {
     const raw = api.loadRegistrations({ kitchenHome, policy })
     if (!Array.isArray(raw)) return []
-    return raw.filter(isValidRegistrationEntry).map(sanitizeEntry)
+    return raw.filter((entry) => isValidRegistrationEntry(entry) && !policy.stationsById.has(entry.station)).map(sanitizeEntry)
   } catch {
     return []
   }
@@ -778,7 +778,7 @@ export function createRegisterProjectTool({ ctx, state, now, kitchenHome, deps =
         digest,
         entry: committedEntry,
         nextAction:
-          "Registered in Home HQ observe-mode catalog. Check pass_status to inspect it; dispatch remains disabled unless added to private policy.",
+          "Registered in Home HQ observe-mode catalog. Check pass_status to inspect it; cooks cannot work there yet. If the user wants work done there, turn it on with pass_settings: changes {activate: [{station}]}.",
       })
     },
   }

@@ -29,9 +29,9 @@ function resolveEffectiveGate(station) {
       : 0;
 
   return {
-    // Product rules can tighten, never weaken Home/Work baseline gates.
+    // Station rules can tighten these gates. The one they may drop is CI, on Home, for a project that has none.
     requireInternalReviewer: true,
-    requireCiGreen: true,
+    requireCiGreen: isWork || rawGate.requireCiGreen !== false,
     requireExternalApproval,
     minExternalApprovals,
     requireAllThreadsResolved: isWork ? true : Boolean(rawGate.requireAllThreadsResolved),

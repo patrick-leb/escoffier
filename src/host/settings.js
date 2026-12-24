@@ -2,6 +2,7 @@ import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
+import { addToPolicy, checkStationRules, describeRules, planActivations, stationRules, withStationRules } from "./activation.js"
 import { validateCompactionOptions } from "./compaction.js"
 import {
   clampString,
@@ -42,10 +43,9 @@ export const MAX_INSTRUCTIONS_LEN = 8_000
 
 const VALID_MODEL_AGENT_SET = new Set(VALID_MODEL_AGENTS)
 const SETTINGS_FILE_KEYS = new Set(["models", "instructions", "rail", "compaction"])
-const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "catalog", "jobs", "station"])
+const CHANGE_SCOPE_KEYS = new Set(["models", "instructions", "policy", "rail", "compaction", "catalog", "jobs", "station", "activate"])
 const POLICY_PATCH_KEYS = new Set(["mode", "memory"])
 const STATION_CHANGE_KEYS = ["id", "patch"]
-const STATION_PATCH_KEYS = new Set(["maxConcurrentWorktrees"])
 
 const PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
@@ -57,6 +57,9 @@ export function getPrivateSettingsPath(profile, kitchenHome) {
 
 // Each loaded project runs its own copy of the plugin, and cooks work in their station's project.
 const settingsReaders = serverWide("settingsReaders", () => new Set())
+
+/** Loaded projects that no policy covered yet: canonical folder -> start again with the policy as it is now. */
+export const sleepingProjects = serverWide("sleepingProjects", () => new Map())
 
 /** Keeps this project's agents in step with settings applied from another one. Returns an unsubscribe. */
 export function followSettings({ ctx, state, profile, kitchenHome }) {
@@ -435,6 +438,7 @@ export function validateSettingsChanges({
   state,
   options = {},
   availableModels = null,
+  kitchenHome = null,
 }) {
   if (!state?.policy?.ok) {
     return { ok: false, reason: "policy_disabled" }
@@ -519,7 +523,9 @@ export function validateSettingsChanges({
 
   // 2. policy / catalog / jobs (validated together against policy.json schema + project options intersection)
   const needsPolicyWrite =
-    changes.policy !== undefined || changes.catalog !== undefined || changes.jobs !== undefined
+    changes.policy !== undefined || changes.catalog !== undefined || changes.jobs !== undefined ||
+    changes.activate !== undefined
+  let activation = null
 
   if (needsPolicyWrite) {
     const rawRes = readRawPolicyFile(state.policy.policyPath)
@@ -586,6 +592,17 @@ export function validateSettingsChanges({
       )
     }
 
+    if (changes.activate !== undefined) {
+      activation = planActivations({ activate: changes.activate, policy: state.policy, kitchenHome })
+      if (!activation.ok) return activation
+      addToPolicy(candidatePolicy, activation.plans)
+      normalized.activate = activation.plans.map(({ station, asked }) => ({ station, ...asked }))
+      targets.push(...activation.plans.map((p) => `station:${p.station}`))
+      for (const { station, reg, rules } of activation.plans) {
+        summaryParts.push(`station.${station}=lets cooks work in ${reg.root} (${[reg.forgeRepo, ...describeRules(rules)].join(", ")})`)
+      }
+    }
+
     const validatedDoc = validatePolicyDocument(candidatePolicy, state.policy.profile)
     if (!validatedDoc.ok) {
       return { ok: false, reason: validatedDoc.reason }
@@ -645,22 +662,15 @@ export function validateSettingsChanges({
     if (!stationReg) {
       return { ok: false, reason: "unregistered_station", stationId: id }
     }
-    if (!isPlainObject(patch) || !hasOnlyAllowedKeys(patch, STATION_PATCH_KEYS) || Object.keys(patch).length === 0) {
-      return { ok: false, reason: "invalid_station_patch" }
-    }
-    const limit = patch.maxConcurrentWorktrees
-    if (!Number.isInteger(limit) || limit < 1 || limit > 64) {
-      return { ok: false, reason: "invalid_station_concurrency" }
-    }
+    const checked = checkStationRules(patch, state.policy.profile)
+    if (!checked.ok) return checked
+    if (Object.keys(checked.rules).length === 0) return { ok: false, reason: "invalid_station_patch" }
     const manifestCheck = inspectStationManifestForWrite(stationReg, state.policy.profile)
     if (!manifestCheck.ok) return manifestCheck
 
-    normalized.station = {
-      id,
-      patch: { maxConcurrentWorktrees: limit },
-    }
+    normalized.station = { id, patch: checked.rules }
     targets.push(`station:${id}`)
-    summaryParts.push(`station.${id}.maxConcurrentWorktrees=${limit}`)
+    summaryParts.push(...describeRules(checked.rules).map((rule) => `station.${id}.${rule}`))
   }
 
   const rawSummary = `Update Escoffier settings (${state.policy.profile}): ${summaryParts.join(", ")}`
@@ -679,6 +689,7 @@ export function validateSettingsChanges({
     normalized,
     targets: targets.sort(),
     summary,
+    activations: activation?.plans ?? [],
   }
 }
 
@@ -688,7 +699,7 @@ export function getEffectiveSettings({ state, availableModels = null }) {
     id: st.id,
     root: st.root,
     manifest: st.manifest,
-    maxConcurrentWorktrees: policy.manifestsById.get(st.id)?.maxConcurrentWorktrees ?? null,
+    ...stationRules(policy.manifestsById.get(st.id)),
   }))
 
   return {
@@ -797,12 +808,13 @@ export async function applySettingsChanges({
     state,
     options: ctx?.options ?? {},
     availableModels,
+    kitchenHome,
   })
   if (!validated.ok) {
     return { ok: false, code: "invalid", ...validated }
   }
 
-  const { normalized } = validated
+  const { normalized, activations } = validated
 
   // 4. Stage ALL file writes & snapshots in memory BEFORE writing any file
   const stagedWrites = []
@@ -907,7 +919,16 @@ export async function applySettingsChanges({
   const needsPolicyWrite =
     normalized.policy !== undefined ||
     normalized.catalog !== undefined ||
-    normalized.jobs !== undefined
+    normalized.jobs !== undefined ||
+    activations.length > 0
+
+  // Station files go first, so the policy never names a file that is not there yet.
+  for (const { reg, manifest } of activations) {
+    if (!manifest) continue
+    const filePath = path.join(reg.root, reg.manifest)
+    const target = { filePath, mode: 0o644, confineRoot: reg.root }
+    stagedWrites.push({ ...target, scope: "station", data: manifest, newDir: true, snapshot: { ...target, existed: false } })
+  }
 
   if (needsPolicyWrite) {
     const rawRes = readRawPolicyFile(state.policy.policyPath)
@@ -919,6 +940,7 @@ export async function applySettingsChanges({
     if (normalized.policy?.memory !== undefined) nextPolicy.memory = normalized.policy.memory
     if (normalized.catalog !== undefined) nextPolicy.catalog = structuredClone(normalized.catalog)
     if (normalized.jobs !== undefined) nextPolicy.jobs = structuredClone(normalized.jobs)
+    addToPolicy(nextPolicy, activations)
 
     const docCheck = validatePolicyDocument(nextPolicy, profile)
     if (!docCheck.ok) {
@@ -948,10 +970,7 @@ export async function applySettingsChanges({
     if (!manifestCheck.ok) {
       return { ok: false, code: "denied", reason: manifestCheck.reason }
     }
-    const nextManifest = {
-      ...manifestCheck.manifest,
-      maxConcurrentWorktrees: normalized.station.patch.maxConcurrentWorktrees,
-    }
+    const nextManifest = withStationRules(manifestCheck.manifest, normalized.station.patch)
 
     stagedWrites.push({
       scope: "station",
@@ -974,6 +993,7 @@ export async function applySettingsChanges({
   let reloadedPolicy = null
   try {
     for (const item of stagedWrites) {
+      if (item.newDir) fs.mkdirSync(path.dirname(item.filePath), { recursive: true, mode: 0o755 })
       writeFile(item.filePath, item.data, {
         mode: item.mode,
         confineRoot: item.confineRoot,
@@ -1001,9 +1021,10 @@ export async function applySettingsChanges({
       }
       // Verify reloaded state matches staged station/policy mutations (no concurrent disk drift)
       const stationConsistent =
-        !needsStationWrite ||
-        reloaded.manifestsById.get(normalized.station.id)?.maxConcurrentWorktrees ===
-          normalized.station.patch.maxConcurrentWorktrees
+        activations.every((a) => reloaded.stationsById.has(a.station)) &&
+        (!needsStationWrite ||
+          Object.entries(normalized.station.patch).every(([key, value]) =>
+            stationRules(reloaded.manifestsById.get(normalized.station.id))[key] === value))
       if (!stationConsistent) {
         const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
         return {
@@ -1049,6 +1070,15 @@ export async function applySettingsChanges({
     }
     mergePersistedSettingsIntoPolicy(reloadedPolicy, state.settings)
     state.policy = reloadedPolicy
+    if (needsStationWrite) {
+      // The station's own copy of the plugin writes its cooks' prompts and checks their pull requests.
+      const { id } = normalized.station
+      for (const { state: other } of settingsReaders) {
+        if (other.policy?.policyPath === reloadedPolicy.policyPath && other.policy.manifestsById?.has(id)) {
+          other.policy.manifestsById.set(id, reloadedPolicy.manifestsById.get(id))
+        }
+      }
+    }
   } else if (nextSettingsState) {
     if (nextSettingsState.rail !== null) {
       state.policy.rail = nextSettingsState.rail
@@ -1065,6 +1095,13 @@ export async function applySettingsChanges({
 
   // 7. Refresh host transforms and report any reload failures clearly
   const reloadErrors = []
+  for (const { station, reg } of activations) {
+    try {
+      await sleepingProjects.get(reg.root)?.()
+    } catch (err) {
+      reloadErrors.push({ target: `station:${station}`, reason: clampString(err?.message || "station_start_failed", 200) })
+    }
+  }
   if (normalized.models !== undefined || normalized.instructions !== undefined) {
     const settingsPath = getPrivateSettingsPath(profile, kitchenHome)
     const others = [...settingsReaders].filter((r) => r.state !== state && r.path === settingsPath)
@@ -1106,6 +1143,15 @@ export async function applySettingsChanges({
     ok: true,
     policyRev: state.policy.policyRev,
     settings: getEffectiveSettings({ state, availableModels }),
+    ...(activations.length > 0
+      ? {
+          activated: activations.map(({ station, reg, manifest, rules }) => ({
+            station,
+            ...rules,
+            ...(manifest ? { newFile: path.join(reg.root, reg.manifest) } : {}),
+          })),
+        }
+      : {}),
     ...(reloadErrors.length > 0 ? { reloadErrors } : {}),
   }
 }

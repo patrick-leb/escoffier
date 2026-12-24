@@ -35,7 +35,28 @@ If you omit the explicit absolute path or product name (for example, saying "add
 - **Inputs (closed object, no extra keys):** Required `path` (explicit absolute path to an existing local Git repository root, without symlinks or overlap with `headRoot`, kitchen home, policy locations, or existing registrations, and with an unambiguous `github.com` remote) and `product` (display name up to 64 characters; apostrophes and punctuation are preserved). Optional `station` (safe ID slug) and `area` (safe ID slug; defaults to `main`).
 - **Confirmation:** Requires per-request native approval via the forced-ask `escoffier_register_project` permission prompt—choose **Allow once** only for the matching product, path, station, and short digest. Auto-allow and saved approvals are rejected. When permission hooks are unavailable, the host falls back to an interactive confirmation form bound to the same metadata and digest (never after a permission rejection).
 - **Result and live refresh:** Returns `ok`, `registered`, `alreadyRegistered`, `mode` (`"observe"`), `dispatchable` (`false`), `digest`, `entry`, and `nextAction` (identical existing registrations return `alreadyRegistered: true` without re-prompting). Without restarting, check [`pass_status`](#read-status) (`stations` and `products`) and the **Stations** view in [The Rail](rail.md#live-stations) on the next refresh to confirm the entry appears.
-- **Limits:** Home Head Chef only (rejected on Work and non-HQ locations). Stores persistent local observe-only metadata. It never grants permissions, enables automatic dispatch, creates bindings, jobs or plans, runs shell commands, or edits the target repository. `pass_plan` can preview a routed observe-only entry, but blocks dispatch (`observe_only_registration_cannot_dispatch`) until that station is added to private policy with a station manifest.
+- **Limits:** Home Head Chef only (rejected on Work and non-HQ locations). Stores persistent local observe-only metadata. It never grants permissions, enables automatic dispatch, creates bindings, jobs or plans, runs shell commands, or edits the target repository. `pass_plan` can preview a routed observe-only entry, but blocks dispatch (`observe_only_registration_cannot_dispatch`) until the station is turned on.
+
+## Turn a station on
+
+Ask Home Head Chef, for example “Let cooks work in Harbor Lights”. It calls `pass_settings` with `{"action":"apply","changes":{"activate":[{"station":"harbor-lights"}]}}`. For each registered station this writes `.opencode/stations/<station>.json` into the project and adds the station to the private policy and catalog. It takes effect without a restart. If one station fails a check, nothing changes.
+
+- **Defaults:** two worktrees at once, internal review required, pull requests to the project's default branch. Green CI is required only if a workflow in `.github/workflows` runs on pull requests. The result lists the rules each station got. If the default branch cannot be read, the call is refused with `base_branch_unknown`; pass `baseBranch`. A station file that already exists is used as it is, never replaced.
+- **Own rules:** add any of the rules below to an `activate` item to choose them from the start.
+- **Commit the file:** it is new and untracked in the project. If it is lost, only that station stops, `pass_status` lists it in `brokenStations`, and turning it on again writes a new one.
+
+## Give a station its own rules
+
+Projects differ, so each station has its own rules. Tell Home Head Chef, for example “Harbor Lights has no CI, run `npm test` instead, and every commit needs an issue number”. It calls `pass_settings` with `{"action":"apply","changes":{"station":{"id":"harbor-lights","patch":{...}}}}`:
+
+| Rule | What it does |
+|---|---|
+| `requireCi` | `true`: a build order is done only when CI is green. `false`: CI is not looked at, even if a check fails; cooks run the project's own checks and list them in the pull request. Work stations cannot turn it off. |
+| `baseBranch` | The branch pull requests go to. |
+| `maxConcurrentWorktrees` | How many tickets the station works on at once (1 to 64). |
+| `notes` | Up to 4,000 characters on how the project works. Cooks get them with every new order. New notes replace old ones; `null` removes them. |
+
+Rules live in the station's file in the project and apply to the next order, without a restart. Internal review is always required. `{"action":"get"}` shows the rules of every station.
 
 ## Plan before dispatch
 
@@ -126,7 +147,7 @@ It follows the same rule as dispatch: no separate prompt by default, and indepen
 
 ## Manage kitchen settings
 
-**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `instructions` (extra standing instructions of up to 8,000 characters, added after the built-in prompt of `cooks`, `cook-coder`, `cook-fixer`, `cook-reviewer`, `chef-de-partie` or `explore`; `null` removes them; Head and Sous cannot be changed), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, and `station` (`{id, patch: {maxConcurrentWorktrees}}`). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent. Model and instruction changes also reach every project already loaded in this server, without a restart.
+**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `instructions` (extra standing instructions of up to 8,000 characters, added after the built-in prompt of `cooks`, `cook-coder`, `cook-fixer`, `cook-reviewer`, `chef-de-partie` or `explore`; `null` removes them; Head and Sous cannot be changed), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, `station` (`{id, patch}`, see [station rules](#give-a-station-its-own-rules)) and `activate` ([turn stations on](#turn-a-station-on)). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent. Model and instruction changes also reach every project already loaded in this server, without a restart.
 
 ## Report to the station or Head
 

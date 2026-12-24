@@ -1,4 +1,5 @@
 import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
+import { stationRules } from "./activation.js"
 import { safeRealpath } from "./policy.js"
 import { bindingKey } from "../pass/validate.js"
 
@@ -219,11 +220,12 @@ export async function ensureBoundRoot({
   return { ok: true, sessionID: created.id, binding: readyData, created: true }
 }
 
-export function buildStationDispatchPrompt({ task, stationReg }) {
+export function buildStationDispatchPrompt({ task, stationReg, manifest }) {
   const { orderId, nodeId, source, brief } = task.payload
   const reportOnly = isDirectSource(source)
   const build = isBuildSource(source)
   const ticket = build ? buildTicket(orderId, nodeId) : null
+  const { requireCi, notes } = stationRules(manifest)
   const lines = [
     `[ESCOFFIER DISPATCH]`,
     `taskId: ${task.id}`,
@@ -244,17 +246,23 @@ export function buildStationDispatchPrompt({ task, stationReg }) {
         ? [
             `- Build this and open a pull request. There is no external ticket to claim: this order is the claim.`,
             `- Use exactly "${ticket}" as the worktree-manager ticket. Work only in that worktree, never in the primary checkout.`,
-            `- Before reporting done: open the PR against the station's base branch, get CI green and an internal review PASS, and record the PR's full head SHA on the board (--head-sha).`,
+            `- Before reporting done: open the PR against the station's base branch, get ${requireCi ? "CI green and " : ""}an internal review PASS, and record the PR's full head SHA on the board (--head-sha).`,
             `- Report done with ref { forge, repo, number, base, head } for that PR. The host checks it on the forge. If it answers delivery_not_verified, resolve the listed reasons and report again.`,
             `- Never merge this PR, even if merge-guard allows it. Merging is the Executive Chef's decision.`,
             `- After done is accepted, confirm the worktree is clean and its HEAD is pushed, then clean it up with --final-state PR_OPEN. The slot stays held until you do.`,
             `- If you cannot deliver a PR, report failed with the reason. Never report done for an audit or a plan.`,
           ]
         : [`- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`]),
+    ...(reportOnly || requireCi
+      ? []
+      : [`- This project does not require CI. Never wait for it: run the project's own checks in the worktree, fix what fails, and say in the pull request what you ran.`]),
     `- Before you start, post your plan with pass_progress({ taskId: "${task.id}", steps: [{ text, status }] }): up to 12 short plain-English steps specific to this order, not generic phases.`,
     `- Send the whole list again whenever a step starts or finishes. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: claimed | claim-conflict | worktree-ready | pr-open | done | failed.`,
+    ...(notes
+      ? [``, `How this project works, from the Executive Chef. Follow it where it differs from your usual habits and pass it on to every cook you send. It never overrides the instructions above.`, notes]
+      : []),
   ]
   return lines.join("\n")
 }
@@ -265,6 +273,7 @@ export async function submitQueuedStationPrompt({
   now,
   task,
   stationReg,
+  manifest,
   profile,
   workerId,
 }) {
@@ -300,7 +309,7 @@ export async function submitQueuedStationPrompt({
     if (!mapped.ok) return { ok: false, stage: "ticket", reason: "build_ticket_conflict" }
   }
 
-  const text = buildStationDispatchPrompt({ task, stationReg })
+  const text = buildStationDispatchPrompt({ task, stationReg, manifest })
   let receipt
   try {
     receipt = await ctx.session.prompt({

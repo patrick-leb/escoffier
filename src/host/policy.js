@@ -808,9 +808,18 @@ export function loadAndIntersectPolicy({
   // Load and verify every registered station manifest
   const manifestsById = new Map()
   const manifestDigests = {}
-  for (const [stationId, stationReg] of validated.policy.stationsById.entries()) {
+  const brokenStations = []
+  for (const [stationId, stationReg] of [...validated.policy.stationsById]) {
     const loaded = loadStationManifest(stationReg, profile, homeDir)
-    if (!loaded.ok) return loaded
+    if (!loaded.ok && stationReg.root === canonicalDir) return loaded
+    if (!loaded.ok) {
+      // A lost file in another project must not stop every other station.
+      brokenStations.push({ id: stationId, reason: loaded.reason })
+      validated.policy.stationsById.delete(stationId)
+      validated.policy.catalog = validated.policy.catalog.filter((c) => c.station !== stationId)
+      validated.policy.jobs = validated.policy.jobs.filter((j) => !j.stations.includes(stationId))
+      continue
+    }
     manifestsById.set(stationId, loaded.manifest)
     manifestDigests[stationId] = loaded.manifestDigest
   }
@@ -839,6 +848,7 @@ export function loadAndIntersectPolicy({
     policyRev,
     manifestsById,
     manifestDigests,
+    brokenStations,
     ...intersected.effective,
   }
 }

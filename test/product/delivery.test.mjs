@@ -635,3 +635,20 @@ test("evaluateCleanup: refuses dirty, ignored, untracked, mismatched branch/head
   assert.equal(outsideRoot.action, "refuse");
   assert.ok(outsideRoot.reasons.includes("outside-registered-root"));
 });
+
+test("reconcile: a Home station may turn the CI gate off, Work may not, and review stays required", () => {
+  const off = (station) => ({ ...station, approvalGate: { ...station.approvalGate, requireCiGreen: false } });
+  const home = (ci, verdict = "PASS") => reconcile({
+    station: off(HOME_STATION),
+    expected: EXPECTED_HOME,
+    observed: makeObserved({ forge: "github", repo: "example/demo", number: 7, head: EXPECTED_HOME.head, ci }),
+    review: makeReview({
+      head: EXPECTED_HOME.head,
+      boardEntry: { ticket: "7", state: "MERGE_CHECK", headSha: EXPECTED_HOME.head, internalReviewVerdict: verdict, counters: {}, errorSignatures: {} },
+    }),
+  }).action;
+  assert.equal(home("unknown"), "eligible");
+  assert.equal(home("unknown", "PENDING"), "wait");
+  const work = reconcile({ station: off(WORK_STATION), expected: EXPECTED_WORK, observed: makeObserved({ ci: "unknown" }), review: makeReview() });
+  assert.deepEqual(work, { action: "wait", reasons: ["ci-unknown"] });
+});

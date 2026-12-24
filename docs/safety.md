@@ -50,12 +50,13 @@ Only a current, verified, low-risk fact approved for public disclosure may be po
 
 | Gate | Home | Work |
 |---|---|---|
-| Internal reviewer PASS and green CI on current head | Required | Required |
+| Internal reviewer PASS on current head | Required | Required |
+| Green CI on current head | Required, unless [turned off for that station](tools.md#give-a-station-its-own-rules) | Required |
 | Independent external approval and all threads resolved | Follow any stronger station rules | Required, including configured minimum |
 | Shared paths | Affected tests and explicit audit | Same |
 | Sensitive paths | Your approval for this exact change | Same |
 
-Require complete, fresh evidence for the intended repository, base, revision and diff. An approval cannot turn failing CI green. New commits invalidate earlier evidence. Missing information or a tripped circuit breaker stops automatic delivery.
+Require complete, fresh evidence for the intended repository, base, revision and diff. Where CI is required, an approval cannot turn failing CI green. New commits invalidate earlier evidence. Missing information or a tripped circuit breaker stops automatic delivery.
 
 If someone merges outside the kitchen, verify the actual merge receipt, target and change, including squash merges. Never merge twice. Missing historical evidence or bypassed gates need your review. A closed, unmerged change is not delivery. Keep unresolved cleanup visible even after a verified merge.
 

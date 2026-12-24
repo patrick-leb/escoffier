@@ -217,6 +217,13 @@ function assertHeadCaller(context, state) {
   return { ok: true }
 }
 
+const STATION_RULES_SCHEMA = {
+  maxConcurrentWorktrees: { type: "integer" },
+  requireCi: { type: "boolean", description: "Home only. False when the project has no CI on pull requests, or its checks run locally." },
+  baseBranch: { type: "string", description: "Branch that pull requests go to." },
+  notes: { type: ["string", "null"], description: "How this project works, in the user's words, up to 4,000 characters: checks to run, commit rules, what to leave alone. Cooks get it with every order. Replaces the old notes; null removes them." },
+}
+
 export async function registerTools({
   ctx,
   pass,
@@ -378,6 +385,7 @@ export async function registerTools({
           policyRev: policy.policyRev,
           rev: snap.rev,
           stations,
+          ...(policy.brokenStations.length > 0 ? { brokenStations: policy.brokenStations } : {}),
           products,
           orders,
           tasks,
@@ -473,7 +481,7 @@ export async function registerTools({
                     edges: previewRouted.edges || [],
                     observeOnlyStations,
                     nextAction:
-                      "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched until added to private policy with a station manifest.",
+                      "Registered observe-only projects can be previewed in the catalog, but cannot be dispatched. If the user wants work done there, turn the station on with pass_settings: changes {activate: [{station}]}.",
                   })
                 }
               }
@@ -795,7 +803,7 @@ export async function registerTools({
     // 6. pass_settings (Head Chef ONLY; apply requires verified escoffier_consent)
     editor.add({
       name: "pass_settings",
-      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, catalog, jobs, or station concurrency after explicit verified human consent (action='apply').",
+      description: "Inspect current Escoffier kitchen settings (action='get') or apply validated changes to models, extra cook instructions, policy, rail, compaction, catalog, jobs, or one station's own rules (station), or turn observe-only stations on (activate), after explicit verified human consent (action='apply').",
       input: {
         type: "object",
         properties: {
@@ -884,6 +892,19 @@ export async function registerTools({
                   additionalProperties: false,
                 },
               },
+              activate: {
+                type: "array",
+                description: "Registered observe-only stations that cooks may now work in. Writes a station file into each project and adds it to the private policy. Rules left out are detected from the project or get a default.",
+                items: {
+                  type: "object",
+                  properties: {
+                    station: { type: "string" },
+                    ...STATION_RULES_SCHEMA,
+                  },
+                  required: ["station"],
+                  additionalProperties: false,
+                },
+              },
               station: {
                 type: "object",
                 properties: {
@@ -891,7 +912,7 @@ export async function registerTools({
                   patch: {
                     type: "object",
                     properties: {
-                      maxConcurrentWorktrees: { type: "integer" },
+                      ...STATION_RULES_SCHEMA,
                     },
                     additionalProperties: false,
                   },
@@ -938,6 +959,7 @@ export async function registerTools({
           state,
           options: ctx?.options ?? {},
           availableModels,
+          kitchenHome,
         })
         if (!validated.ok) {
           return jsonContent({ ok: false, code: "invalid", ...validated })
@@ -1002,6 +1024,7 @@ export async function registerTools({
           digest: consent.digest,
           policyRev: applied.policyRev,
           settings: applied.settings,
+          ...(applied.activated ? { activated: applied.activated } : {}),
           ...(applied.reloadErrors ? { reloadErrors: applied.reloadErrors } : {}),
         })
       },

@@ -275,6 +275,7 @@ export function createWorker({
           now,
           task,
           stationReg,
+          manifest: policy.manifestsById.get(stationId),
           profile: policy.profile,
           workerId,
         })

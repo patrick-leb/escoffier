@@ -263,6 +263,8 @@ function resolveHomeHqPolicy(policy, { allowNonHomeHqEmpty = false } = {}) {
     }
   }
 
+  for (const { id } of policy.brokenStations ?? []) stationIds.add(id.toLowerCase())
+
   if (policy.locationRoots instanceof Set || Array.isArray(policy.locationRoots)) {
     for (const locRoot of policy.locationRoots) {
       addLocationRoot(locRoot)
@@ -800,19 +802,22 @@ function validatePersistedEntry(rawEntry, boundPolicy, kitchenHome, seen) {
   if (pathsOverlap(rawEntry.root, canonicalKitchenHome)) {
     throw registrationError("corrupt_registry")
   }
-  for (const locRoot of boundPolicy.locationRoots) {
-    if (pathsOverlap(rawEntry.root, locRoot)) {
+  // A station that was turned on stays registered, so it can be turned on again if its file is lost.
+  if (!(boundPolicy.locationRoots.has(rawEntry.root) && boundPolicy.stationIds.has(station))) {
+    for (const locRoot of boundPolicy.locationRoots) {
+      if (pathsOverlap(rawEntry.root, locRoot)) {
+        throw registrationError("corrupt_registry")
+      }
+    }
+    if (boundPolicy.stationIds.has(station)) {
       throw registrationError("corrupt_registry")
     }
-  }
-  if (boundPolicy.stationIds.has(station)) {
-    throw registrationError("corrupt_registry")
-  }
-  if (boundPolicy.catalogKeys.has(`${product}\0${area}`)) {
-    throw registrationError("corrupt_registry")
-  }
-  if (boundPolicy.forgeRepos.has(normalizedForgeRepo)) {
-    throw registrationError("corrupt_registry")
+    if (boundPolicy.catalogKeys.has(`${product}\0${area}`)) {
+      throw registrationError("corrupt_registry")
+    }
+    if (boundPolicy.forgeRepos.has(normalizedForgeRepo)) {
+      throw registrationError("corrupt_registry")
+    }
   }
 
   // Revalidate uniqueness and non-overlap within registry

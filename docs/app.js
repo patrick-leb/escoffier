@@ -303,7 +303,7 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
         {
           speaker: "Setup & Safety Boundary",
           role: "you",
-          text: "Station leads, line cooks, and permissions are never installed automatically by loading Escoffier. For code-delivery tickets, internal review PASS, green CI, external review, and sensitive-path merge gates all run before completion."
+          text: "Station leads, line cooks, and permissions are never installed automatically by loading Escoffier. For code-delivery tickets, internal review PASS, green CI where the station requires it, external review, and sensitive-path merge gates all run before completion."
         }
       ],
       code: `{

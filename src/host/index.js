@@ -7,10 +7,10 @@ import * as service from "../service/index.js"
 import * as product from "../product/index.js"
 import { registerAndVerifyAgents } from "./agents.js"
 import { registerCompactionModelTransform } from "./compaction.js"
-import { loadAndIntersectPolicy, resolveKitchenHome } from "./policy.js"
+import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { registerRailRpc } from "./rail.js"
-import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile } from "./settings.js"
+import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile, sleepingProjects } from "./settings.js"
 import { registerTools } from "./tools.js"
 import { createWorker } from "./worker.js"
 
@@ -32,8 +32,8 @@ export function createEscoffierPlugin(providers) {
     id: "escoffier",
     async setup(ctx) {
       let pass
-      try {
-        const cleanup = await start(ctx, {
+      const boot = () =>
+        start(ctx, {
           service,
           product,
           providers: providers ?? {},
@@ -46,7 +46,17 @@ export function createEscoffierPlugin(providers) {
             return pass
           },
         })
+      try {
+        let cleanup = await boot()
+        const root = safeRealpath(ctx.location?.directory)
+        const wake = async () => {
+          await cleanup()
+          cleanup = await boot()
+          if (cleanup.controller.state.policy.ok) sleepingProjects.delete(root)
+        }
+        if (root && !cleanup.controller.state.policy.ok) sleepingProjects.set(root, wake)
         return async () => {
+          if (sleepingProjects.get(root) === wake) sleepingProjects.delete(root)
           try {
             await cleanup()
           } finally {
