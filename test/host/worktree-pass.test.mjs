@@ -190,7 +190,39 @@ test("safe cleanup removes ignored node_modules without --force and holds on .en
   assert.equal(cleanRes.record.data.state, "cleaned")
 })
 
-test("saveDirtyWorktreeBranch commits and pushes failed work on isolated branch", async (t) => {
+test("held worktree refusal is idempotent (no hot-loop event writes) and unreadable board.json fails closed", async (t) => {
+  const { sb, stationReg, manifest } = setupFixture(t)
+  const pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+  t.after(() => pass.close())
+
+  const wtPath = path.join(fs.realpathSync(sb.kitchenHome), "worktrees", "demo", "held-loop")
+  fs.mkdirSync(wtPath, { recursive: true })
+  const rec = (await pass.apply({
+    type: "put", id: "wt:held:1", now: 10, space: WORKTREE_SPACE, key: worktreeKey("demo", "build:h1:n1"), version: 0,
+    data: { stationId: "demo", source: "build:h1:n1", ticket: "held-loop", worktreePath: wtPath, branch: "chef/demo/held-loop", head: "a".repeat(40), state: "held", holdReason: "sensitive_ignored_file" },
+  })).value
+  const revBefore = (await pass.read()).rev
+  const refused = await cleanupHostWorktree({
+    pass, stationReg, worktreeRecord: rec, manifest, kitchenHome: sb.kitchenHome, now: () => 20,
+    inspectWorktree: async () => ({
+      verified: true, exists: true, canonicalPath: fs.realpathSync(wtPath), isSymlinkEscape: false,
+      activeCooks: 0, branch: rec.data.branch, head: rec.data.head,
+      trackedDirty: false, stagedDirty: false, untrackedFiles: [], ignoredFiles: [".env"],
+    }),
+    runGit: async () => "",
+  })
+  assert.equal(refused.ok, false)
+  assert.equal((await pass.read()).rev, revBefore)
+
+  const unreadable = collectStationOccupancy({
+    stationReg, profile: "home", kitchenHome: sb.kitchenHome, records: (await pass.read()).records,
+    readBoard: () => ({ ok: false, reason: "unreadable_board_json", stationId: "demo" }),
+  })
+  assert.equal(unreadable.ok, false)
+  assert.equal(unreadable.reason, "unreadable_board_json")
+})
+
+test("saveDirtyWorktreeBranch refuses sensitive files and commits/pushes safe failed work", async (t) => {
   const { sb, stationReg } = setupFixture(t)
   const pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
   t.after(() => pass.close())
@@ -212,14 +244,29 @@ test("saveDirtyWorktreeBranch commits and pushes failed work on isolated branch"
       state: "active",
     },
   })).value
-  const res = await saveDirtyWorktreeBranch({
+  const secretRefused = await saveDirtyWorktreeBranch({
     pass,
     stationReg,
     worktreeRecord: rec,
+    now: () => 15,
+    runGit: async (args) => {
+      if (args.includes("rev-parse")) return "chef/demo/o2-n1\n"
+      if (args.includes("status")) return "?? .env.local\n"
+      throw new Error("must never add/commit/push when sensitive file is dirty")
+    },
+  })
+  assert.equal(secretRefused.ok, false)
+  assert.equal(secretRefused.reason, "dirty_sensitive_file")
+
+  const res = await saveDirtyWorktreeBranch({
+    pass,
+    stationReg,
+    worktreeRecord: (await pass.read()).records.find((r) => r.space === WORKTREE_SPACE),
     now: () => 20,
     runGit: async (args) => {
       calls.push(args)
-      if (args.includes("status")) return "M src/foo.js\n"
+      if (args.includes("rev-parse")) return "chef/demo/o2-n1\n"
+      if (args.includes("status")) return "M  src/foo.js\n"
       return ""
     },
   })

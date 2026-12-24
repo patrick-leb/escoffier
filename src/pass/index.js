@@ -24,7 +24,9 @@ function snapshot(db) {
 function advancesDecision(previous, next) {
   if (previous?.status !== "pending" || !next?.status) return false
   if (previous.formId != null && previous.formId !== next.formId) return false
-  const frozen = ({status, formId, consumedAt, settledAt, answer, ...rest}) => JSON.stringify(rest)
+  const isHumanAnswer = previous.kind === "human_decision" && next.status !== "pending"
+  const frozen = ({status, formId, consumedAt, settledAt, answer, ...rest}) =>
+    JSON.stringify(isHumanAnswer ? rest : {...rest, answer})
   return frozen(previous) === frozen(next)
 }
 
@@ -286,6 +288,7 @@ export async function openPass({file, profile, onWrite = null}) {
         }, 50)
         if (typeof watchTimer.unref === "function") watchTimer.unref()
       })
+      watcher.on?.("error", () => {})
       if (typeof watcher.unref === "function") watcher.unref()
     } catch {
       watcher = null

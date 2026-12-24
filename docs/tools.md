@@ -69,7 +69,7 @@ With `landing` set to `merge`, a build order is done when its change is on the b
 4. It reports done again. The host accepts it only when GitHub shows the reviewed commit's pull request as merged.
 
 - **Sensitive files:** a change that touches the station's `sensitivePaths` stops at the open pull request, for you to merge. If a pull request is already merged, `pass_report` always checks `sensitivePaths` strictly—even when `landing` is `pull-request`.
-- **Bound at dispatch:** each node's landing policy is written once in Pass (`space: "landing"`, keyed by `dispatch:<orderId>:<nodeId>`). Effective landing is the intersection of that bound value, the station's current `landing` rule, and any explicit no-merge or PR-only restriction in the brief (phrases like `"no merge conflicts"` do not restrict landing). Switching a station to `merge` mid-order never broadens an order already dispatched as `pull-request`, and switching to `pull-request` always narrows it. Legacy orders without a `landing` record fail closed to `pull-request` (never `ready_to_land`).
+- **Bound at dispatch:** each node's landing policy is written once in Pass (`space: "landing"`, keyed by `dispatch:<orderId>:<nodeId>`). Effective landing is the intersection of that bound value and the station's current `landing` rule. Pass optional typed `landing: "pull-request"` on a `pass_plan` node (or product-route form) to narrow a `merge`-enabled station monotonically; `landing: "merge"` never broadens a `pull-request` station. Legacy orders without a `landing` record fail closed to `pull-request` (never `ready_to_land`).
 - **Outside the merge button:** GitHub marks a pull request as merged when its commits reach the base branch. A process that rewrites commits (rebase or squash) outside GitHub leaves it open, so the order cannot finish as done.
 - **Settings in your shell profile:** cooks do not load it. If a command needs variables from `~/.zshrc`, say so in the notes, for example “run it with `zsh -ic '…'`”.
 
@@ -92,7 +92,7 @@ With `landing` set to `merge`, a build order is done when its change is on the b
 }
 ```
 
-Each node's source sets its **mode**:
+Each node sets its **mode** via explicit `source` prefix or typed `mode` (`"build"`, `"report"`, or `"admin"`) and optional `landing` (`"pull-request"` or `"merge"` for build nodes):
 
 | Source | Mode | Finishes with |
 |---|---|---|

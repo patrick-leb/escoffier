@@ -118,7 +118,6 @@ export async function verifyDelivery({
   const check = (station) => product.reconcile({ station, expected: ref, observed, review })
   const landingInfo = computeEffectiveLanding({
     manifest,
-    brief,
     boundRecord: landingRecord,
   })
   const lands = build && landingInfo.landing === "merge"
@@ -161,10 +160,14 @@ export function validateOrderAgainstPolicy(order, policy) {
   const nodeIds = new Set()
   const sources = new Set()
   const sanitizedNodes = []
+  const nodeLandings = {}
 
   for (const node of order.nodes) {
-    const { allow, ...plain } = isPlainObject(node) ? node : {}
-    if (!hasExactKeys(plain, ["id", "station", "source", "after", "brief"])) {
+    if (!isPlainObject(node)) {
+      return { ok: false, reason: "invalid_node_shape" }
+    }
+    const { allow, mode, landing, source: rawSource, ...plain } = node
+    if (!hasExactKeys(plain, ["id", "station", "after", "brief"])) {
       return { ok: false, reason: "invalid_node_shape" }
     }
     if (!isSafeId(node.id) || nodeIds.has(node.id)) {
@@ -173,23 +176,43 @@ export function validateOrderAgainstPolicy(order, policy) {
     if (!policy.stationsById.has(node.station)) {
       return { ok: false, reason: "unregistered_station", station: node.station }
     }
-    if (!isValidSource(node.source) || sources.has(node.source)) {
-      return { ok: false, reason: "invalid_or_duplicate_source", source: node.source }
+    if (mode !== undefined && !Object.hasOwn(MODE_SOURCES, mode)) {
+      return { ok: false, reason: "invalid_node_mode", nodeId: node.id }
     }
-    if (isBuildSource(node.source)) {
+    const derivedSource = rawSource ?? (mode !== undefined ? `${MODE_SOURCES[mode]}:${order.id}:${node.id}` : null)
+    if (!isValidSource(derivedSource) || sources.has(derivedSource)) {
+      return { ok: false, reason: "invalid_or_duplicate_source", source: derivedSource }
+    }
+    if (mode !== undefined && rawSource !== undefined) {
+      const actualMode = isDirectSource(derivedSource) ? "report" : isAdminSource(derivedSource) ? "admin" : "build"
+      if (actualMode !== mode) {
+        return { ok: false, reason: "node_mode_source_mismatch", nodeId: node.id }
+      }
+    }
+    if (landing !== undefined) {
+      if (landing !== "pull-request" && landing !== "merge") {
+        return { ok: false, reason: "invalid_node_landing", nodeId: node.id }
+      }
+      if (isDirectSource(derivedSource) || isAdminSource(derivedSource)) {
+        return { ok: false, reason: "landing_is_for_build_only", nodeId: node.id }
+      }
+      nodeLandings[node.id] = landing
+    }
+    const nodeSource = derivedSource
+    if (isBuildSource(nodeSource)) {
       if (policy.profile !== "home") {
         return { ok: false, reason: "build_orders_home_only", nodeId: node.id }
       }
-      if (node.source !== `build:${order.id}:${node.id}`) {
+      if (nodeSource !== `build:${order.id}:${node.id}`) {
         return { ok: false, reason: "build_source_mismatch", nodeId: node.id }
       }
       if (!isSafeId(buildTicket(order.id, node.id))) {
         return { ok: false, reason: "build_order_id_too_long", nodeId: node.id }
       }
     }
-    if (isAdminSource(node.source)) {
+    if (isAdminSource(nodeSource)) {
       const refused = adminUnavailable(policy, node.station) ??
-        (node.source === `admin:${order.id}:${node.id}` ? null : "admin_source_mismatch") ??
+        (nodeSource === `admin:${order.id}:${node.id}` ? null : "admin_source_mismatch") ??
         (allow === undefined ? null : invalidGrants(allow))
       if (refused) return { ok: false, reason: refused, nodeId: node.id }
     } else if (allow !== undefined) {
@@ -207,11 +230,11 @@ export function validateOrderAgainstPolicy(order, policy) {
     }
 
     nodeIds.add(node.id)
-    sources.add(node.source)
+    sources.add(nodeSource)
     sanitizedNodes.push({
       id: node.id,
       station: node.station,
-      source: node.source,
+      source: nodeSource,
       after: [...node.after],
       brief,
       ...(allow?.length > 0 ? { allow: [...allow] } : {}),
@@ -251,7 +274,11 @@ export function validateOrderAgainstPolicy(order, policy) {
     return { ok: false, reason: "cyclic_dependency" }
   }
 
-  return { ok: true, order: { id: order.id, nodes: sanitizedNodes } }
+  return {
+    ok: true,
+    order: { id: order.id, nodes: sanitizedNodes },
+    ...(Object.keys(nodeLandings).length > 0 ? { nodeLandings } : {}),
+  }
 }
 
 // An installed verifyClaim always wins. The bundled one covers GitHub issues on Home only.
@@ -530,11 +557,13 @@ export async function registerTools({
                     id: { type: "string" },
                     station: { type: "string" },
                     source: { type: "string" },
+                    mode: { type: "string", enum: ["build", "report", "admin"] },
+                    landing: { type: "string", enum: ["pull-request", "merge"] },
                     after: { type: "array", items: { type: "string" } },
                     brief: { type: "string", description: `The complete instructions, at most ${MAX_BRIEF_LEN} characters. Longer briefs are refused, never cut.` },
                     allow: ALLOW_SCHEMA,
                   },
-                  required: ["id", "station", "source", "after", "brief"],
+                  required: ["id", "station", "after", "brief"],
                   additionalProperties: false,
                 },
               },
@@ -550,6 +579,11 @@ export async function registerTools({
             type: "string",
             enum: ["build", "report", "admin"],
             description: "Required when routing by product and areas: build ends in a pull request, admin changes GitHub issues and milestones, report only returns findings.",
+          },
+          landing: {
+            type: "string",
+            enum: ["pull-request", "merge"],
+            description: "Optional for build orders: pull-request narrows a merge-enabled station to stop at a checked PR; merge never broadens a pull-request station.",
           },
           allow: ALLOW_SCHEMA,
         },
@@ -631,6 +665,7 @@ export async function registerTools({
                 after: depsByStation.get(st),
                 brief,
                 ...(input.allow === undefined ? {} : { allow: input.allow }),
+                ...(input.landing === undefined ? {} : { landing: input.landing }),
               }
             }),
           }
@@ -663,7 +698,10 @@ export async function registerTools({
           sessionID: context.sessionID,
           action: "dispatch_order",
           targets: stations,
-          payload: { order },
+          payload: {
+            order,
+            ...(validated.nodeLandings ? { nodeLandings: validated.nodeLandings } : {}),
+          },
           policyRev: policy.policyRev,
           summary,
           ttlMs: deps.consentTtlMs,
@@ -768,6 +806,7 @@ export async function registerTools({
               orderId: order.id,
               node,
               manifest: nodeManifest,
+              requestedLanding: consent.proposal.payload.nodeLandings?.[node.id] ?? null,
               reason: "dispatch",
             })
             if (!bindRes?.ok) {

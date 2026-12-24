@@ -1157,6 +1157,9 @@ export function createWorker({
     const deliveries = snap.records.filter((r) => r.space === "delivery" && r.key.split("#")[0] === taskId)
     const deliveryRecord = deliveries.find((r) => r.data?.ref) ?? deliveries.at(-1) ?? null
 
+    let activeSnap = snap
+    let activeStationOcc = stationOcc
+    let didCleanup = false
     if (
       !checkOnly &&
       node.state === "done" &&
@@ -1182,53 +1185,29 @@ export function createWorker({
       if (!cleaned.ok) {
         return { ok: false, code: "blocked", reason: cleaned.holdReason ?? "cleanup_refused", cleanup: cleaned }
       }
-      // Refresh occupancy view now that the Pass worktree record is marked cleaned.
-      const refreshed = await pass.read()
+      didCleanup = true
+      activeSnap = await pass.read()
       const nextOcc = collectProfileOccupancy({
         stationsById: new Map([[stationReg.id, stationReg]]),
         profile: policy.profile,
         kitchenHome,
-        records: refreshed.records,
+        records: activeSnap.records,
         readBoard: deps.readBoard,
       })
       if (!nextOcc.ok) return { ok: false, code: "blocked", reason: nextOcc.reason }
-      const refreshedStation = nextOcc.byStation.get(stationReg.id)
-      const safety = verifySafeForRelease({
-        source: node.source,
-        stationReg,
-        profile: policy.profile,
-        boardEntry: refreshedStation?.entriesBySource?.get(node.source)?.entry ?? null,
-        board: refreshedStation?.board ?? null,
-        boardMissing: Boolean(refreshedStation?.missing),
-        records: refreshed.records,
-        deliveryRecord,
-        expectedBranch,
-        expectedHead,
-        kitchenHome,
-        inspectGit: deps.inspectGit,
-        listGitWorktrees: deps.listGitWorktrees,
-      })
-      if (!safety.ok) return { ok: false, code: "blocked", ...safety }
-      const relRes = await pass.apply({
-        type: "release",
-        id: `release:${attemptKey(orderId, node)}`,
-        now: now(),
-        orderId,
-        nodeId,
-      })
-      return relRes.ok ? { ok: true, node: relRes.value, mode: safety.mode, cleaned: true } : relRes
+      activeStationOcc = nextOcc.byStation.get(stationReg.id)
     }
 
-    const boardEntry = stationOcc?.entriesBySource?.get(node.source)?.entry ?? null
+    const boardEntry = activeStationOcc?.entriesBySource?.get(node.source)?.entry ?? null
 
     const safety = verifySafeForRelease({
       source: node.source,
       stationReg,
       profile: policy.profile,
       boardEntry,
-      board: stationOcc?.board ?? null,
-      boardMissing: Boolean(stationOcc?.missing),
-      records: snap.records,
+      board: activeStationOcc?.board ?? null,
+      boardMissing: Boolean(activeStationOcc?.missing),
+      records: activeSnap.records,
       deliveryRecord,
       expectedBranch,
       expectedHead,
@@ -1248,7 +1227,7 @@ export function createWorker({
       orderId,
       nodeId,
     })
-    return relRes.ok ? { ok: true, node: relRes.value, mode: safety.mode } : relRes
+    return relRes.ok ? { ok: true, node: relRes.value, mode: safety.mode, ...(didCleanup ? { cleaned: true } : {}) } : relRes
   }
 
   /**
@@ -1645,7 +1624,9 @@ export function createWorker({
       ? Math.min(nextDue, fallbackAt)
       : (nextDue ?? fallbackAt)
     if (due === null) return
-    const delay = Math.max(0, Math.min(MAX_TIMEOUT_MS, Math.ceil(due - at)))
+    const delay = due <= at
+      ? MIN_LEASE_FLOOR_MS
+      : Math.min(MAX_TIMEOUT_MS, Math.ceil(due - at))
     timer = setTimeoutFn(() => {
       timer = null
       if (!stopped) void wake().catch(() => {})
