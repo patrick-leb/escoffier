@@ -14,7 +14,7 @@ When a station finishes an order, fails, stalls on an uncertain dispatch, hits a
 
 | Emits a notification | Does not emit |
 |---|---|
-| Station task terminal state (`done`, `failed`) for report-only (`direct:`), build (`build:`), and issue orders | `pass_progress` step updates |
+| Station task terminal state (`done`, `failed`) for report-only (`direct:`), build (`build:`), admin (`admin:`) and issue orders | `pass_progress` step updates |
 | Durable `delivery` records with `done`, `failed`, or `claim-conflict` | `claimed`, `worktree-ready`, and `pr-open` checkpoints |
 | Station tasks in `uncertain` state | Synchronous `pass_plan`, `pass_schedule`, `pass_settings`, or `pass_recover` proposals |
 | `delivery_not_verified` blockers from `pass_report`, deduplicated once per `(taskId, reason)` | Orders whose `origin` is missing or belongs to another profile |

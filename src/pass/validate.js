@@ -3,6 +3,7 @@ const slug = v => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.te
 const key = v => typeof v === "string" && v.length > 0 && v.length <= 512 &&
   !/[\s\p{Cc}\p{Cs}]/u.test(v)
 const integer = Number.isSafeInteger
+const nodeFields = ["id", "station", "source", "after", "brief"]
 const exact = (v, fields) => object(v) && Object.keys(v).length === fields.length &&
   fields.every(k => Object.hasOwn(v, k))
 
@@ -18,6 +19,9 @@ function copy(value, depth = 0) {
 
 // A retried node gets a new task. Its earlier task, events and reports keep the old name.
 export const attemptKey = (orderId, {id, attempt}) => `${orderId}:${id}${attempt > 1 ? `#${attempt}` : ""}`
+
+// Admin orders have no worktree, so they never share slots with the work that does.
+export const isAdmin = source => typeof source === "string" && source.startsWith("admin:")
 
 // Each order gets its own station session, so no order carries the history of another one.
 export const bindingKey = (station, orderId) => `${station}:${orderId}`
@@ -56,7 +60,9 @@ function dag(order) {
   const remaining = new Map()
   const ready = []
   for (const n of order.nodes) {
-    if (!exact(n, ["id", "station", "source", "after", "brief"]) ||
+    const granted = object(n) && Object.hasOwn(n, "allow")
+    if (!exact(n, granted ? [...nodeFields, "allow"] : nodeFields) ||
+        granted && !(isAdmin(n.source) && Array.isArray(n.allow) && n.allow.every(slug)) ||
         !slug(n.id) || !slug(n.station) || !key(n.source) ||
         children.has(n.id) || sources.has(n.source) ||
         typeof n.brief !== "string" || !n.brief.trim() || n.brief.length > 16384 ||

@@ -56,6 +56,8 @@ Display options only control presentation of those fields: `showAgent` toggles t
 
 **Per-node task lanes and order grouping.** Each order node renders once in its own lane (`orders`, `cooking` or `served`) based strictly on its own state and evidence—never a sibling's state. A `sent` node without verified active session activity or CI/review/merge evidence stays in `orders` as `awaiting pickup` rather than claiming to cook. Each task card carries a deterministic, collision-free order badge (non-color symbol + label) and shared order progress (`done/total done`, adding `· N blocked` when blocked). Click an order badge (Desktop) or press `o` (Terminal) to isolate that order across lanes; clear the filter with **Clear filter** (Desktop) or `c` / `Esc` (Terminal).
 
+**Admin orders.** A node that changes [issues and milestones](tools.md#manage-issues-and-milestones) reads `admin · updating GitHub` while it works and `admin done` at the end. It shows three steps, **Picked up by a cook**, **Updating GitHub** and **Checked on GitHub**, never pull request or merge steps. Below them are the counts (created, updated, skipped, failed, withdrawn), the reason of each failed item, and links to the first 30 items. It does not count toward the station's active worktrees.
+
 ## Progress checklist
 
 Each started or stopped node shows its steps. Done steps are ticked, the current step stands out, and later steps are dimmed. Live active, blocked, and awaiting-pickup cards show the list at once; completed (`served`) nodes collapse recorded cook checklists by default and label them **Recorded cook checklist (not updated after completion)**. In the Terminal, active cards show the current step and the detail view shows the list.

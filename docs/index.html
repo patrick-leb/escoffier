@@ -812,7 +812,7 @@
         <div class="delivery-strip">
           <h3>What about code-delivery orders (beyond report-only)?</h3>
           <p>
-            Direct sources like <code>direct:o1:n1</code> are report-only. A Home chat build (<code>build:o1:n1</code>) ends in a checked pull request that you merge, unless you let that station land its own changes. When a station handles a real tracker order (such as <code>github:owner/repo#42</code> or verified Work Jira), delivery follows a strict guarded chain—and failed checks loop back instead of silently shipping:
+            Direct sources like <code>direct:o1:n1</code> are report-only. A Home chat build (<code>build:o1:n1</code>) ends in a checked pull request that you merge, unless you let that station land its own changes. An admin order (<code>admin:o1:n1</code>) creates or updates GitHub issues and milestones, with no pull request. When a station handles a real tracker order (such as <code>github:owner/repo#42</code> or verified Work Jira), delivery follows a strict guarded chain—and failed checks loop back instead of silently shipping:
           </p>
           <ol class="pipeline-chain">
             <li class="gate">Consent, if configured</li>

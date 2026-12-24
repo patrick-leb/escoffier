@@ -38,7 +38,7 @@ Authorized order → reservation → verified claim if needed → isolated tree
   → merge check → verified merge → tracker and board reconciliation
 ```
 
-Read this left to right. An internal review failure returns to coding. A failed check or actionable review goes to a fixer, then back through review on the new revision. Repeated failures stop at the station's configured limit. Report-only work ends with the station's answer instead of opening a change.
+Read this left to right. An internal review failure returns to coding. A failed check or actionable review goes to a fixer, then back through review on the new revision. Repeated failures stop at the station's configured limit. Report-only work ends with the station's answer instead of opening a change. [Admin orders](tools.md#manage-issues-and-milestones) skip all of this too: they change GitHub issues and milestones, and end when the host has read each one back.
 
 The ledger records intent, the board records local work, and the forge proves what merged. A queued prompt, an idle session or a closed pull request alone proves none of those outcomes. [Review the delivery gates](safety.md#before-a-merge).
 

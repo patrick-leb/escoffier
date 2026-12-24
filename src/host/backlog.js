@@ -4,6 +4,7 @@ import {
   GITHUB_SOURCE_RE,
   SAFE_ID_RE,
   clampString,
+  isAdminSource,
   isPlainObject,
   sha256Hex,
 } from "./constants.js"
@@ -796,7 +797,7 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
   const occupiedSources = new Set(stationOcc?.occupied ?? [])
   for (const order of snap.orders ?? []) {
     for (const node of order.nodes ?? []) {
-      if (node.station === station.reg.id && node.held === true) {
+      if (node.station === station.reg.id && node.held === true && !isAdminSource(node.source)) {
         occupiedSources.add(node.source)
       }
     }
@@ -1620,7 +1621,7 @@ export async function preflightBacklogJob({
     const occupiedSources = new Set(stationOcc?.occupied ?? [])
     for (const order of snap.orders ?? []) {
       for (const node of order.nodes ?? []) {
-        if (node.station === station.reg.id && node.held === true) {
+        if (node.station === station.reg.id && node.held === true && !isAdminSource(node.source)) {
           occupiedSources.add(node.source)
         }
       }

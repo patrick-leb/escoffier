@@ -4,6 +4,7 @@ import {
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
   clampString,
+  isAdminSource,
   isBuildSource,
   isDirectSource,
   isPlainObject,
@@ -55,6 +56,7 @@ function safeRef(ref) {
 export function sourceMode(source) {
   if (isDirectSource(source)) return "report"
   if (isBuildSource(source)) return "build"
+  if (isAdminSource(source)) return "admin"
   return "issue"
 }
 
@@ -212,7 +214,7 @@ export async function enqueueNotifyEvent({
       kind: safeKeyPart(kind, 64),
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
-      mode: mode === "build" || mode === "report" || mode === "issue" ? mode : null,
+      mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
       ref: safeRef(ref),
       attempts: 0,

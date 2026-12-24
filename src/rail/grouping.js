@@ -157,6 +157,7 @@ export function classifyNodeLane({
   activity = null,
   prState = null,
   report = false,
+  admin = false,
   waitingOn = null,
 } = {}) {
   const activeVerified = isActiveVerified(activity)
@@ -178,6 +179,9 @@ export function classifyNodeLane({
   if (state === "done" && !held && !needsApproval) {
     if (report) {
       return { lane: "served", phase: "report-delivered", stage: "report delivered", blocked: false, activeVerified: false, dismissed: false }
+    }
+    if (admin) {
+      return { lane: "served", phase: "served", stage: "admin done", blocked: false, activeVerified: false, dismissed: false }
     }
     if (pr === "merged") {
       return { lane: "served", phase: "served", stage: "merged", blocked: false, activeVerified: false, dismissed: false }
@@ -225,6 +229,21 @@ export function classifyNodeLane({
       activeVerified: false,
       dismissed: false,
     }
+  }
+
+  if (admin && state === "sent") {
+    return {
+      lane: "cooking",
+      phase: "admin",
+      stage: activeVerified ? "admin · updating GitHub" : "admin · sent",
+      blocked: false,
+      activeVerified,
+      dismissed: false,
+    }
+  }
+
+  if (admin && held) {
+    return { lane: "cooking", phase: "admin", stage: "admin · finishing", blocked: false, activeVerified, dismissed: false }
   }
 
   if (held) {

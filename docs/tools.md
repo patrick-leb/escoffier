@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers eleven tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers twelve tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -98,8 +98,9 @@ Each node's source sets its **mode**:
 |---|---|---|
 | `direct:<orderId>:<nodeId>` | Report only. No file changes, no worktree. | A written summary |
 | `build:<orderId>:<nodeId>` | Changes code in an isolated worktree. Home only. | An open pull request, checked by the host |
+| `admin:<orderId>:<nodeId>` | [Creates or changes GitHub issues and milestones](#manage-issues-and-milestones). No file changes, no worktree, no pull request. Home only. | Receipts that the host checked on GitHub |
 
-A build's source must name its own order and node, and `<orderId>-<nodeId>` must fit in 64 characters.
+A build or admin source must name its own order and node, and `<orderId>-<nodeId>` must fit in 64 characters.
 
 The order contains `id` and 1–64 nodes. Each node requires all five fields shown. Use unique [safe IDs](configuration.md#private-policy-fields), registered stations, a nonblank brief of at most 16,384 characters (a longer one is refused with `brief_too_long`, never cut) and unique source strings up to 200 characters. `after` lists distinct node IDs within this order. No cycles, unknown predecessors or self-links. Use short order IDs: generated proposal IDs also have a 64-character dispatch limit.
 
@@ -115,7 +116,7 @@ For a registered [Orchard catalog](orchard.md), the equivalent routing form is:
 }
 ```
 
-`product`, nonempty `areas`, `orderId` and `mode` (`build` or `report`) are needed for routing. `brief` is optional; the default uses the product and area names. The host assigns `n1`, `n2`, …, derives `after` from direct edges and creates `build:` or `direct:` sources to match `mode`. **Direct sources are report-only.** Do not use them to authorize code delivery. Tracker sources have the form `github:owner/repo#42` or `jira:site.example:CART-42` and need separate ownership and delivery evidence.
+`product`, nonempty `areas`, `orderId` and `mode` (`build`, `report` or `admin`) are needed for routing. `brief` is optional; the default uses the product and area names. The host assigns `n1`, `n2`, …, derives `after` from direct edges and creates `build:`, `direct:` or `admin:` sources to match `mode`. An admin order names areas of one station only, because each station changes its own repository. **Direct sources are report-only.** Do not use them to authorize code delivery. Tracker sources have the form `github:owner/repo#42` or `jira:site.example:CART-42` and need separate ownership and delivery evidence.
 
 A tracker order starts with a claim that the host must verify, so `pass_plan` refuses one that could never pass:
 
@@ -141,6 +142,40 @@ Planning stores a pending proposal, not a dispatch. The result includes `proposa
 Reject or cancel if the scope differs. In both cases the host checks session, actor, proposal digest, loaded policy revision and expiry before consuming a decision once. A stale proposal needs a new plan. A digest identifies the proposal, **not the person responding**. See [the local client trust boundary](safety.md#an-order-is-not-an-approval).
 
 After consuming the proposal, the host submits the order and returns `admitted` and `blocked` entries from an admission pass. Match them by order and node ID. A node waiting for prerequisites may be in neither list. Dispatch loads the station's project if needed and wakes its worker right away. The worker checks the queue asynchronously; the default tick interval is 15 seconds and lease duration is 60 seconds. Follow [the task and node states](recovery.md#read-a-dispatch-record), not the presence of a consumed proposal alone.
+
+## Manage issues and milestones
+
+Ask Head Chef for the result, for example “Create a milestone Checkout 2 in the demo repo with these three issues”. It sends an **admin** order to the station that owns the repository. The chef de partie does the work; Head Chef has no GitHub tools. Creating an issue never starts work on it.
+
+```json
+{
+  "product": "demo",
+  "areas": ["app"],
+  "orderId": "checkout-backlog",
+  "mode": "admin",
+  "brief": "Create the milestone Checkout 2 and these three issues in it: …"
+}
+```
+
+An admin order can always create issues and milestones, and change the ones it created. For anything else, the node (or the routing form) needs `allow`:
+
+| `allow` | Also lets the station |
+|---|---|
+| `"update"` | Change issues and milestones that already exist: title, text, labels, assignees, milestone, due date, dependencies |
+| `"close"` | Close or reopen issues and milestones |
+
+Head Chef adds these only when you asked for that kind of change. They are part of the proposal and its digest, and they cannot change after dispatch. Nothing can be deleted.
+
+**How it runs:**
+
+- **Capacity:** it takes no worktree slot, so it runs even when every worktree is busy. Each station runs one admin order at a time.
+- **Order:** other nodes can wait for it with `after`, and it can wait for a build or a report.
+- **Repository:** always the station's registered one. The station cannot name another.
+- **No duplicates:** the host keeps a receipt for each item. Work sent again, also after a retry, updates the item it made before. If someone else already has an open issue, or any milestone, with the same title, it is left alone and listed as skipped.
+- **Done:** `pass_report` accepts `done` only after the host has read every item again on GitHub and found it as requested. An order that changed or found nothing cannot be done.
+- **Result:** `pass_status` lists each item with its number, link and status, and the counts. You get [the usual notification](notifications.md).
+
+**Limits:** 200 items per order. Same-title detection covers the newest 1,000 issues and pull requests, plus everything the order made itself. Priorities are labels, and GitHub creates a label it does not know. Projects boards, comments and label editing are not supported.
 
 ## Cancel or retry a stuck node
 
@@ -179,6 +214,22 @@ The station must be active locally. The host rechecks the ready binding, live ro
 When `outcome` is `done` and the pull request is merged, the host verifies the full `sensitivePaths` rules strictly (never waiving them when `landing` is `pull-request`). The delivery record stores flat metadata in `delivery.data.evidence` (`observedState`, `reconcile` with `.action`, `effectiveLanding`, `landingSource`, `mergeSha`, `mergeKind`), while the non-idempotent tool response nests those summary fields under `reconciliation`; idempotent replays omit `reconciliation`.
 
 All fields are required. `summary` is the complete report, up to 20,000 characters after control characters are removed. A longer one is refused with `summary_too_long` and the limit; nothing is recorded or cut, so the station can shorten it and report again. `outcome` is `claimed`, `claim-conflict`, `worktree-ready`, `pr-open`, `done` or `failed`. For tracker delivery, `pr-open` and `done` require `ref` with `forge` (`github` or `gitlab`), `repo` (1–200 characters), positive integer `number`, `base` (1–128 characters) and `head` (7–64 hexadecimal characters). Use `null` when no ref applies. The host checks a `claimed` report on the tracker and answers `claim_ownership_unverified` when the evidence is absent, incomplete or unreadable. A reported checkpoint alone proves neither ownership nor a merge. `finished: false` can mean a checkpoint or an early terminal report awaiting reconciliation.
+
+For an admin order, `outcome` is `done` or `failed` and `ref` is `null`. The evidence comes from the host's own receipts, never from the summary. See [each refusal](recovery.md#admin-orders).
+
+**`pass_admin`** creates or changes issues and milestones for an admin order, from the bound station session only. It takes `taskId` and `operations`, a list of up to 20 items such as `{"type":"issue","title":"Empty cart shows an error","milestone":"Checkout 2","labels":["P1"]}`. Leave out `number` to create, give it to change.
+
+| Field | Meaning |
+|---|---|
+| `type` | `issue` or `milestone` |
+| `number`, `title`, `body` | Which item, its title, and its text or description |
+| `withdraw` | `true` drops a receipt that was a mistake, such as a wrong number. Only with its number or title, and only if nothing exists on GitHub for it or this order wrote nothing to it. It stays listed as withdrawn. |
+| `state` | `open` or `closed`; needs a `number` and `allow: ["close"]` |
+| `milestone` | Issues: the exact title of a milestone, `null` to remove it |
+| `labels`, `assignees`, `blockedBy` | Issues: the whole list. `blockedBy` holds issue numbers in the same repository. |
+| `dueOn` | Milestones: `YYYY-MM-DD`, or `null` |
+
+The host builds every GitHub request itself, reads each item back, and answers with `counts` and `items`. An empty list shows the receipts so far. There is no field for a repository, a URL or a command.
 
 **`pass_progress`** shows the cook's plan as a checklist on [The Rail](rail.md#progress-checklist). It takes `taskId` and `steps`, a list of 1–12 `{ "text", "status" }` items. `text` is one plain line of up to 80 characters; `status` is `pending`, `in_progress` (at most one) or `completed`. Each call replaces the whole list, and an identical list changes nothing. It has the same caller checks as `pass_report`, refuses an attempt that was replaced by a retry, and can never change the state of an order or task.
 

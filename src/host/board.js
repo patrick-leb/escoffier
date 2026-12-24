@@ -2,10 +2,12 @@ import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import {
+  ADMIN_SOURCE_RE,
   DIRECT_SOURCE_RE,
   GITHUB_SOURCE_RE,
   JIRA_KEY_RE,
   JIRA_SOURCE_RE,
+  isAdminSource,
   isDirectSource,
   isPlainObject,
   isValidSource,
@@ -343,7 +345,7 @@ function collectSourceEvidence({ source, stationReg, profile, records, board }) 
     if (slug) candidateSlugs.add(slug)
   }
 
-  const directMatch = DIRECT_SOURCE_RE.exec(source)
+  const directMatch = DIRECT_SOURCE_RE.exec(source) ?? ADMIN_SOURCE_RE.exec(source)
   if (directMatch) {
     const [, orderId, nodeId] = directMatch
     for (const raw of [`${orderId}-${nodeId}`, orderId, source]) {
@@ -461,7 +463,7 @@ export function verifySafeForRelease({
     ev.archivedWorktreePaths.size > 0 ||
     deliveryRecord?.data?.ref != null ||
     ["claimed", "worktree-ready", "pr-open"].includes(deliveryRecord?.data?.outcome)
-  const isPureDirectReportOnly = isDirectSource(source) && !hasMappedEvidence
+  const isPureDirectReportOnly = (isDirectSource(source) || isAdminSource(source)) && !hasMappedEvidence
 
   if (stationDirProbe.exists) {
     for (const slug of ev.candidateSlugs) {

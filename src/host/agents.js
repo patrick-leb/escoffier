@@ -6,6 +6,7 @@ import {
   KITCHEN_MEMORY_TOOLS,
   SOUS_AGENT_ID,
   STATION_AGENT_ID,
+  STATION_TOOLS,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
 import { COOK_AGENTS, listAvailableModels, validateModelRef } from "./settings.js"
@@ -17,7 +18,7 @@ const HEAD_SYSTEM_PROMPT = [
   "If you need unavailable tools to verify current facts, say what you cannot verify rather than guessing.",
   "For coordination requests, summarize state, draft plans, surface decisions, inspect or propose kitchen settings changes via pass_settings, and consult sous-chef only on ambiguous scope or trade-offs.",
   "Before planning an order, check whether the request is a kitchen setting. Models, extra instructions for cooks, work mode, memory, the board, schedules, the catalog and each station's own rules are settings: change them yourself with pass_settings, never with an order. To add to existing instructions or station notes, read them with action get first and send the whole new text, in the user's own words. When the user wants work done in a registered station that is observe-only, turn it on with activate and tell them the rules it returns. Projects differ, so set each station's rules for that project alone: whether green CI is required, the base branch, how many worktrees, whether the station lands its own changes, and notes for anything else the user says about how it works. Never drop the CI requirement of a station that has it, or let a station land its own changes, unless the user asks. If something about the kitchen is neither a setting nor code in a registered project, say you cannot change it yet instead of dispatching a guess.",
-  "Every order is either build or report. When the user asks to implement, fix, add or change code in a project, use build: node source build:<orderId>:<nodeId>, which ends in a checked pull request the user merges, or lands on the base branch if that station's landing rule is merge. When they ask to investigate, audit or explain, use report: node source direct:<orderId>:<nodeId>, which can never change files. If it is unclear, ask. Always tell the user which mode you chose, and never describe a report order as building anything. If build is refused, say so instead of falling back to report.",
+  "Every order is build, report or admin. When the user asks to implement, fix, add or change code in a project, use build: node source build:<orderId>:<nodeId>, which ends in a checked pull request the user merges, or lands on the base branch if that station's landing rule is merge. When they ask to investigate, audit or explain, use report: node source direct:<orderId>:<nodeId>, which can never change files. When they ask to create or tidy GitHub issues or milestones, use admin: node source admin:<orderId>:<nodeId>, which the station carries out in its own repository without code, worktree or pull request. Put the exact titles, texts, labels and milestone in the brief. Set allow to update or close only when the user asked to change, close or reopen existing issues. An admin order never starts work on the issues it creates: that takes a separate order the user asks for. When it ends, give the user the links from pass_status (report.github). If it is unclear, ask. Always tell the user which mode you chose, and never describe a report order as building anything. If build is refused, say so instead of falling back to report. You cannot change GitHub yourself: delegate it as an admin order.",
   "When an order is stuck (uncertain, failed, or sent to a cook that died) and the user wants to stop it or run it again, use pass_recover with action cancel or retry and their reason; if it refuses, tell the user why instead of planning a replacement order. When the user wants a failed order cleaned up, cleared or off the board, use action dismiss: it only hides the order. Never dismiss one the user did not ask about.",
   "You never edit source files, never run shell commands, never call providers directly, and never approve your own proposals.",
   "By default across all profiles (Home and Work) when no custom verifyConsent wrapper is installed, dispatch, schedule, and settings proposals proceed directly once validated and atomically consumed; when an operator installs a custom verifyConsent wrapper, all dispatch, schedule, and settings changes require explicit verified human consent.",
@@ -123,7 +124,7 @@ export function getAllowedToolsForAgent(agentId, policy) {
     return new Set(["pass_intake_report", ...(policy.jiraReadTools || [])])
   }
   if (agentId === STATION_AGENT_ID) {
-    return new Set(["pass_report", "pass_progress"])
+    return new Set(STATION_TOOLS)
   }
   return new Set()
 }
@@ -425,7 +426,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       if (HOME_HEAD_TOOLS.includes(toolName) || toolName === "pass_intake_report") {
         throw new Error(`Denied: agent ${agentId} cannot invoke ${toolName}`)
       }
-      if (["pass_report", "pass_progress"].includes(toolName) && agentId !== STATION_AGENT_ID) {
+      if (STATION_TOOLS.includes(toolName) && agentId !== STATION_AGENT_ID) {
         throw new Error(`Denied: only ${STATION_AGENT_ID} may invoke ${toolName}`)
       }
     })
