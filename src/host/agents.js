@@ -9,6 +9,7 @@ import {
   STATION_TOOLS,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
+import { guardGeminiContextMessages, guardGeminiHttpRequest } from "./gemini-guard.js"
 import { COOK_AGENTS, listAvailableModels, validateModelRef } from "./settings.js"
 
 const HEAD_SYSTEM_PROMPT = [
@@ -313,6 +314,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
   // Defense-in-depth context hook: strip unauthorized pass_* tools
   if (ctx.session?.hook) {
     const contextReg = await ctx.session.hook("context", (event) => {
+      guardGeminiContextMessages(event)
       // Added per request because agent files load after transforms, so a transform never sees a cook's prompt.
       const { cooks, [event?.agent]: own } = state.settings?.instructions ?? {}
       const extra = [COOK_AGENTS.includes(event?.agent) && cooks, own].filter(Boolean).join("\n\n")
@@ -349,6 +351,12 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       }
     })
     registrations.push(contextReg)
+    try {
+      const httpReqReg = await ctx.session.hook("http.request", (event) => guardGeminiHttpRequest(event))
+      if (httpReqReg) registrations.push(httpReqReg)
+    } catch {
+      // Host mock or older runtime may not support http.request hook
+    }
   }
 
   // Defense-in-depth execute.before hook: block any tool call violating Escoffier agent boundaries
