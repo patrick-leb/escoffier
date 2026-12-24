@@ -1,0 +1,887 @@
+import assert from "node:assert/strict"
+import fs from "node:fs"
+import path from "node:path"
+import test from "node:test"
+import { HEAD_AGENT_ID, STATION_AGENT_ID, supervisorBindingKey } from "../../src/host/constants.js"
+import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "../../src/host/compaction.js"
+import { start } from "../../src/host/index.js"
+import {
+  NOTIFY_SPACE,
+  drainHeadNotifications,
+  drainSupervisorNotifications,
+  enqueueNotifyEvent,
+} from "../../src/host/notifications.js"
+import {
+  EXTERNAL_MERGE_BACKOFF_MS,
+  EXTERNAL_MERGE_SPACE,
+  FOLLOW_THROUGH_COOLDOWN_MS,
+  MAX_AUTO_RECOVERS,
+  MAX_IDLE_NUDGES,
+  SUPERVISOR_TOKEN_CAP,
+  checkExternalMerges,
+  createEscalateTool,
+  ensureSupervisorBinding,
+  followThroughTick,
+  nextExternalMergeDeadline,
+  nextFollowThroughDeadline,
+  recordSupervisorTelemetry,
+} from "../../src/host/supervisor.js"
+import { openPass } from "../../src/pass/index.js"
+import * as product from "../../src/product/index.js"
+import * as service from "../../src/service/index.js"
+import {
+  createDemoManifest,
+  createFakeCtx,
+  makeTempSandbox,
+  writePrivatePolicy,
+  writeStationManifest,
+} from "./helpers.mjs"
+
+const HEAD_SHA = "b".repeat(40)
+
+function attachSynthetic(ctx) {
+  const synthetics = []
+  const byId = new Map()
+  ctx.session.synthetic = async (input) => {
+    synthetics.push(input)
+    if (byId.has(input.id)) return byId.get(input.id)
+    const res = { id: input.id, sessionID: input.sessionID, delivery: input.delivery }
+    byId.set(input.id, res)
+    ctx.__test.sessionHistory.get(input.sessionID)?.push({
+      id: input.id,
+      sessionID: input.sessionID,
+      text: input.text,
+      delivery: input.delivery,
+      metadata: input.metadata,
+      synthetic: true,
+    })
+    return res
+  }
+  return synthetics
+}
+
+async function setupKitchen(t, { limit = 2, deps = {} } = {}) {
+  const sb = makeTempSandbox("escoffier-supervisor-")
+  const repo = path.join(fs.realpathSync(sb.base), "demo")
+  fs.mkdirSync(repo, { recursive: true })
+  writeStationManifest(
+    repo,
+    ".opencode/stations/demo.json",
+    createDemoManifest("demo", repo, { maxConcurrentWorktrees: limit }),
+  )
+  writePrivatePolicy(sb.kitchenHome, "home", {
+    version: 1,
+    profile: "home",
+    headRoot: repo,
+    mode: "auto",
+    memory: false,
+    locations: [
+      {
+        root: repo,
+        stations: [
+          { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+        ],
+      },
+    ],
+    jobs: [],
+    catalog: [],
+    jiraReadTools: [],
+    slack: { enabled: false, team: null, channels: [] },
+  })
+  const pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+  const clock = { t: 1_700_000_000_000 }
+  const now = () => (clock.t += 10)
+  const ctx = createFakeCtx({ directory: repo, options: { profile: "home" } })
+  const synthetics = attachSynthetic(ctx)
+  const cleanup = await start(ctx, {
+    pass,
+    service,
+    product,
+    now,
+    kitchenHome: sb.kitchenHome,
+    disableTimer: true,
+    disableEventLoop: true,
+    ...deps,
+  })
+  t.after(async () => {
+    await cleanup()
+    await pass.close()
+    sb.cleanup()
+  })
+  const { worker, state } = cleanup.controller
+  const stationReg = state.policy.stationsById.get("demo")
+
+  async function createHeadSession() {
+    const s = await ctx.session.create({ title: "Head Chef", location: { directory: repo } })
+    await ctx.session.switchAgent({ sessionID: s.id, agent: HEAD_AGENT_ID })
+    return s.id
+  }
+
+  async function planAndDispatch(order, headSessionID) {
+    const head = { agent: HEAD_AGENT_ID, sessionID: headSessionID }
+    const plan = await ctx.__test.invokeTool("pass_plan", { order }, head)
+    assert.equal(plan.ok, true, JSON.stringify(plan))
+    const dispatch = await ctx.__test.invokeTool("pass_dispatch", { proposalId: plan.proposalId }, head)
+    assert.equal(dispatch.ok, true, JSON.stringify(dispatch))
+    return { plan, dispatch }
+  }
+
+  return {
+    sb,
+    repo,
+    pass,
+    clock,
+    now,
+    ctx,
+    worker,
+    state,
+    stationReg,
+    synthetics,
+    prompts: ctx.__test.prompts,
+    invoke: ctx.__test.invokeTool,
+    createHeadSession,
+    planAndDispatch,
+    tick: () => worker.tick(),
+  }
+}
+
+test("persistent supervisor:<stationId> binding spans multiple orders and consumes zero WIP slots", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const sup1 = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  assert.equal(sup1.ok, true)
+  assert.equal(sup1.created, true)
+  assert.equal(sup1.rebound, false)
+  assert.equal(SUPERVISOR_TOKEN_CAP, DEFAULT_HQ_AUTOCOMPACT_TOKENS)
+
+  const snapAfterSup = await k.pass.read()
+  assert.equal(snapAfterSup.orders.length, 0, "supervisor must never create an order")
+  assert.equal(snapAfterSup.tasks.length, 0, "supervisor must never reserve a task slot")
+  const rec = snapAfterSup.records.find((r) => r.space === "binding" && r.key === supervisorBindingKey("demo"))
+  assert.equal(rec.data.sessionID, sup1.sessionID)
+  assert.equal(rec.data.tokenCap, DEFAULT_HQ_AUTOCOMPACT_TOKENS)
+  assert.equal(rec.data.compactions, 0)
+  assert.equal(rec.data.status, "ready")
+
+  // Order o1 still gets the full 1-slot WIP limit and its own separate session.
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Check 1" }] },
+    head,
+  )
+  await k.tick()
+  const p1 = k.prompts.find((p) => p.metadata.orderId === "o1")
+  assert.ok(p1)
+  assert.notEqual(p1.sessionID, sup1.sessionID)
+
+  // Complete o1 and run o2; supervisor session stays identical and is not recreated.
+  await k.invoke("pass_report", { taskId: "dispatch:o1:n1", outcome: "done", summary: "ok", ref: null }, {
+    agent: STATION_AGENT_ID,
+    sessionID: p1.sessionID,
+  })
+  await k.tick()
+  await k.planAndDispatch(
+    { id: "o2", nodes: [{ id: "n1", station: "demo", source: "direct:o2:n1", after: [], brief: "Check 2" }] },
+    head,
+  )
+  await k.tick()
+  const p2 = k.prompts.find((p) => p.metadata.orderId === "o2")
+  assert.ok(p2)
+  assert.notEqual(p2.sessionID, sup1.sessionID)
+  assert.notEqual(p2.sessionID, p1.sessionID)
+
+  const sup2 = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  assert.equal(sup2.ok, true)
+  assert.equal(sup2.created, false)
+  assert.equal(sup2.sessionID, sup1.sessionID)
+})
+
+test("supervisor binding keeps healthy session on transient read error, rebinds only when missing or mismatched, and tracks compaction telemetry", async (t) => {
+  const k = await setupKitchen(t)
+  const sup1 = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  assert.equal(sup1.ok, true)
+
+  // Compact telemetry + compaction trigger respecting 276k cap
+  let compactedCalls = 0
+  k.ctx.session.compact = async ({ sessionID }) => {
+    assert.equal(sessionID, sup1.sessionID)
+    compactedCalls++
+  }
+  const tel = await recordSupervisorTelemetry({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationId: "demo",
+    now: k.now,
+    lastEventAt: k.clock.t,
+    estimatedTokens: DEFAULT_HQ_AUTOCOMPACT_TOKENS + 1_000,
+  })
+  assert.equal(tel.ok, true)
+  assert.equal(compactedCalls, 1)
+  assert.equal(tel.binding.compactions, 1)
+  assert.equal(tel.binding.estimatedTokens, 0)
+
+  // Transient error must NOT rebind or replace the healthy supervisor session.
+  const realGet = k.ctx.session.get
+  k.ctx.session.get = async () => {
+    throw new Error("transient sqlite timeout")
+  }
+  const errRes = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  assert.equal(errRes.ok, false)
+  assert.equal(errRes.reason, "supervisor_session_unreadable")
+  k.ctx.session.get = realGet
+  assert.equal(
+    (await k.pass.read()).records.find((r) => r.space === "binding" && r.key === supervisorBindingKey("demo")).data.sessionID,
+    sup1.sessionID,
+  )
+
+  // Deleted session (SessionNotFoundError) triggers rebind while preserving compaction count.
+  k.ctx.__test.sessions.delete(sup1.sessionID)
+  const sup2 = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  assert.equal(sup2.ok, true)
+  assert.equal(sup2.rebound, true)
+  assert.notEqual(sup2.sessionID, sup1.sessionID)
+  assert.equal(sup2.binding.compactions, 1)
+  assert.equal(sup2.binding.rebinds, 1)
+
+  // Switched agent triggers rebind.
+  k.ctx.__test.sessions.get(sup2.sessionID).agent = "build"
+  const sup3 = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  assert.equal(sup3.ok, true)
+  assert.equal(sup3.rebound, true)
+  assert.notEqual(sup3.sessionID, sup2.sessionID)
+  assert.equal(sup3.binding.rebinds, 2)
+})
+
+test("recipient: 'supervisor' routes notifications to supervisor:<stationId>, never Head Chef, and retries until supervisor is ready", async (t) => {
+  const k = await setupKitchen(t)
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Check" }] },
+    head,
+  )
+
+  // Enqueue supervisor notification BEFORE supervisor session is bound.
+  const enqSup = await enqueueNotifyEvent({
+    pass: k.pass,
+    now: k.now,
+    eventKey: "sup:o1:n1:stalled",
+    orderId: "o1",
+    nodeId: "n1",
+    taskId: "dispatch:o1:n1",
+    stationId: "demo",
+    kind: "cook_stalled",
+    reason: "idle",
+    recipient: "supervisor",
+  })
+  assert.equal(enqSup.ok, true)
+
+  // Also enqueue default (Head) notification.
+  const enqHead = await enqueueNotifyEvent({
+    pass: k.pass,
+    now: k.now,
+    eventKey: "head:o1:n1:info",
+    orderId: "o1",
+    nodeId: "n1",
+    taskId: "dispatch:o1:n1",
+    stationId: "demo",
+    kind: "node_blocked",
+    reason: "info",
+  })
+  assert.equal(enqHead.ok, true)
+
+  await drainHeadNotifications({ ctx: k.ctx, pass: k.pass, state: k.state, now: k.now })
+  assert.equal(k.synthetics.filter((s) => s.sessionID === head).length, 1)
+  assert.equal(k.synthetics.filter((s) => s.metadata.escoffierNotificationId === "sup:o1:n1:stalled").length, 0)
+
+  const retryingRec = (await k.pass.read()).records.find((r) => r.space === NOTIFY_SPACE && r.key === "sup:o1:n1:stalled")
+  assert.equal(retryingRec.data.status, "retrying")
+  assert.equal(retryingRec.data.reason, "supervisor_not_ready")
+
+  // Bind supervisor, advance past backoff, and drain supervisor notifications.
+  const sup = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  k.clock.t += 35_000
+  const supStats = await drainSupervisorNotifications({ ctx: k.ctx, pass: k.pass, state: k.state, now: k.now })
+  assert.equal(supStats.sent, 1)
+
+  const supMsg = k.synthetics.find((s) => s.metadata.escoffierNotificationId === "sup:o1:n1:stalled")
+  assert.ok(supMsg)
+  assert.equal(supMsg.sessionID, sup.sessionID)
+  assert.equal(supMsg.metadata.recipient, "supervisor")
+  assert.notEqual(supMsg.sessionID, head)
+})
+
+test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervisor notify -> 3 recovers -> human_decision escalation (never sets humanApproved)", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const head = await k.createHeadSession()
+  await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Stuck task" }] },
+    head,
+  )
+  await k.tick()
+
+  const readActivity = async () => ({ lastAt: k.clock.t - 2 * 60 * 60_000 })
+  const step = () =>
+    followThroughTick({
+      ctx: k.ctx,
+      pass: k.pass,
+      state: k.state,
+      worker: k.worker,
+      now: k.now,
+      deps: {},
+      readActivity,
+    })
+
+  // Step 1: Idle cook nudge #1 arms a 5-min cooldown; calling again immediately skips.
+  const r1 = await step()
+  assert.equal(r1.nudged, 1)
+  const cooldownDeadline = nextFollowThroughDeadline(await k.pass.read(), k.clock.t)
+  assert.ok(cooldownDeadline >= k.clock.t + FOLLOW_THROUGH_COOLDOWN_MS - 1_000)
+  assert.equal((await step()).nudged, 0, "cooldown must prevent instant ladder collapse")
+  k.clock.t = cooldownDeadline + 1
+
+  // Step 2: Idle cook nudge #2
+  const r2 = await step()
+  assert.equal(r2.nudged, 1)
+  k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1
+
+  // Step 3: Notify supervisor (recipient: "supervisor")
+  const r3 = await step()
+  assert.equal(r3.notified, 1)
+  const supNotify = (await k.pass.read()).records.find(
+    (r) => r.space === NOTIFY_SPACE && r.data.recipient === "supervisor" && r.data.orderId === "o1",
+  )
+  assert.ok(supNotify, "supervisor notification must be enqueued")
+  k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1
+
+  // Step 4, 5, 6: Autonomous pass_recover (max 3 attempts)
+  for (let i = 1; i <= MAX_AUTO_RECOVERS; i++) {
+    const recRes = await step()
+    assert.equal(recRes.recovered, 1, `expected recover #${i}`)
+    await k.tick()
+    k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1
+  }
+
+  // Step 7: Escalate to Executive Chef via human_decision (never sets humanApproved)
+  const r7 = await step()
+  assert.equal(r7.escalated, 1)
+  const decRec = (await k.pass.read()).records.find(
+    (r) => r.space === "decision" && r.data.kind === "human_decision" && r.data.orderId === "o1",
+  )
+  assert.ok(decRec, "human_decision record must exist")
+  assert.equal(decRec.data.status, "pending")
+  assert.equal(decRec.data.humanApproved, undefined)
+  assert.equal(decRec.data.proposal?.payload?.humanApproved, undefined)
+
+  // Head Chef receives notification about human_decision.
+  await drainHeadNotifications({ ctx: k.ctx, pass: k.pass, state: k.state, now: k.now })
+  const headNotice = k.synthetics.find((s) => s.sessionID === head && s.metadata.kind === "human_decision")
+  assert.ok(headNotice)
+
+  // Subsequent ticks do not double-escalate or exceed MAX_IDLE_NUDGES / MAX_AUTO_RECOVERS.
+  const r8 = await step()
+  assert.equal(r8.nudged + r8.notified + r8.recovered + r8.escalated, 0)
+  assert.equal(MAX_IDLE_NUDGES, 2)
+  assert.equal(MAX_AUTO_RECOVERS, 3)
+})
+
+test("strict verifyConsent forces escalate-only follow-through and never bypasses consent", async (t) => {
+  let consentCalled = false
+  const k = await setupKitchen(t, {
+    limit: 1,
+    deps: {
+      verifyConsent: async () => {
+        consentCalled = true
+        return false
+      },
+    },
+  })
+  const head = await k.createHeadSession()
+  const sup = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  await k.pass.apply({
+    type: "submit",
+    id: "submit:o1",
+    now: k.now(),
+    order: { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Strict task" }] },
+  })
+  await k.tick()
+  const taskId = "dispatch:o1:n1"
+  const cookPrompt = k.prompts.find((p) => p.metadata.orderId === "o1")
+  assert.ok(cookPrompt)
+  await k.invoke("pass_report", { taskId, outcome: "failed", summary: "boom", ref: null }, {
+    agent: STATION_AGENT_ID,
+    sessionID: cookPrompt.sessionID,
+  })
+  await k.tick()
+
+  const strictDeps = {
+    verifyConsent: async () => {
+      consentCalled = true
+      return false
+    },
+  }
+  // Notify supervisor first (failed task skips cook nudge), then escalate-only (NO auto recover!).
+  const r1 = await followThroughTick({
+    ctx: k.ctx,
+    pass: k.pass,
+    state: k.state,
+    worker: k.worker,
+    now: k.now,
+    deps: strictDeps,
+    cooldownMs: 0,
+  })
+  assert.equal(r1.notified, 1)
+  assert.equal(r1.recovered, 0)
+
+  const r2 = await followThroughTick({
+    ctx: k.ctx,
+    pass: k.pass,
+    state: k.state,
+    worker: k.worker,
+    now: k.now,
+    deps: strictDeps,
+    cooldownMs: 0,
+  })
+  assert.equal(r2.escalated, 1)
+  assert.equal(r2.recovered, 0)
+  assert.equal(consentCalled, false, "must never attempt or bypass verifyConsent during autonomous follow-through")
+
+  // Omitted deps and non-auto mode also fail closed to escalate-only.
+  const prevMode = k.state.policy.mode
+  k.state.policy.mode = "observe"
+  assert.equal(
+    (await followThroughTick({ ctx: k.ctx, pass: k.pass, state: k.state, worker: k.worker, now: k.now, cooldownMs: 0 })).recovered,
+    0,
+  )
+  k.state.policy.mode = prevMode
+
+  // Verify the station supervisor tool `pass_escalate` verifies session binding and refuses bad callers.
+  const escTool = createEscalateTool({ pass: k.pass, state: k.state, now: k.now })
+  const denied = JSON.parse(
+    (await escTool.execute({ orderId: "o1", nodeId: "n1", reason: "needs input" }, { agent: "build", sessionID: "x" })).content,
+  )
+  assert.equal(denied.ok, false)
+  const spoofed = JSON.parse(
+    (await escTool.execute({ orderId: "o1", nodeId: "n1", stationId: "demo", reason: "spoof" }, { agent: STATION_AGENT_ID, sessionID: "foreign" })).content,
+  )
+  assert.equal(spoofed.reason, "unbound_station_caller")
+  const okEsc = JSON.parse(
+    (
+      await escTool.execute(
+        { orderId: "o1", nodeId: "n1", stationId: "demo", reason: "manual_question", summary: "Ship or hold?" },
+        { agent: STATION_AGENT_ID, sessionID: sup.sessionID },
+      )
+    ).content,
+  )
+  assert.equal(okEsc.ok, true)
+  const dec = (await k.pass.read()).records.find((r) => r.space === "decision" && r.key === okEsc.decisionId)
+  assert.equal(dec.data.kind, "human_decision")
+  assert.equal(dec.data.status, "pending")
+  assert.equal(dec.data.humanApproved, undefined)
+  assert.ok(head)
+})
+
+test("pass_recover action 'answer' settles pending human_decision via advancesDecision with strict validation and Head-only auth", async (t) => {
+  const k = await setupKitchen(t)
+  const head = await k.createHeadSession()
+  const sup = await ensureSupervisorBinding({
+    ctx: k.ctx,
+    pass: k.pass,
+    stationReg: k.stationReg,
+    profile: "home",
+    policy: k.state.policy,
+    workerId: "w1",
+    now: k.now,
+  })
+  const escTool = createEscalateTool({ pass: k.pass, state: k.state, now: k.now })
+  const created = JSON.parse(
+    (
+      await escTool.execute(
+        { orderId: "o1", nodeId: "n1", stationId: "demo", reason: "choose_strategy", summary: "Option A or B?" },
+        { agent: STATION_AGENT_ID, sessionID: sup.sessionID },
+      )
+    ).content,
+  )
+  assert.equal(created.ok, true)
+  const decisionId = created.decisionId
+
+  // Non-Head caller rejected.
+  await assert.rejects(
+    k.invoke("pass_recover", { action: "answer", decisionId, answer: "Option A" }, { agent: STATION_AGENT_ID, sessionID: "x" }),
+    /cannot invoke/,
+  )
+
+  // Invalid inputs rejected.
+  for (const bad of [
+    { action: "answer", decisionId, answer: "   " },
+    { action: "answer", decisionId: "bad id!", answer: "yes" },
+    { action: "answer", decisionId, answer: "yes", extra: true },
+    { action: "answer", decisionId, answer: "yes", orderId: "o1" },
+  ]) {
+    const res = await k.invoke("pass_recover", bad, { agent: HEAD_AGENT_ID, sessionID: head })
+    assert.equal(res.reason, "invalid_recover_args", JSON.stringify(bad))
+  }
+
+  // Non-existent decision rejected.
+  assert.equal(
+    (await k.invoke("pass_recover", { action: "answer", decisionId: "missing-dec", answer: "yes" }, { agent: HEAD_AGENT_ID, sessionID: head })).reason,
+    "decision_not_found",
+  )
+
+  // Non-human_decision rejected.
+  await k.pass.apply({
+    type: "put",
+    id: "dec:other",
+    now: k.now(),
+    space: "decision",
+    key: "other-dec",
+    version: 0,
+    data: { status: "pending", proposal: { proposalId: "other-dec", action: "dispatch_order", profile: "home" } },
+  })
+  assert.equal(
+    (await k.invoke("pass_recover", { action: "answer", decisionId: "other-dec", answer: "yes" }, { agent: HEAD_AGENT_ID, sessionID: head })).reason,
+    "decision_not_human_decision",
+  )
+
+  // Valid answer succeeds and sets status=consumed, answer, consumedAt, settledAt.
+  const ans = await k.invoke(
+    "pass_recover",
+    { action: "answer", decisionId, answer: "Proceed with Option A" },
+    { agent: HEAD_AGENT_ID, sessionID: head },
+  )
+  assert.equal(ans.ok, true)
+  assert.equal(ans.status, "consumed")
+  assert.equal(ans.answer, "Proceed with Option A")
+  assert.ok(Number.isFinite(ans.consumedAt))
+  assert.ok(Number.isFinite(ans.settledAt))
+
+  const stored = (await k.pass.read()).records.find((r) => r.space === "decision" && r.key === decisionId).data
+  assert.equal(stored.status, "consumed")
+  assert.equal(stored.answer, "Proceed with Option A")
+  assert.equal(stored.consumedAt, ans.consumedAt)
+  assert.equal(stored.settledAt, ans.settledAt)
+  assert.equal(stored.humanApproved, undefined)
+
+  // Station supervisor is notified that the decision was answered (without raw answer prose).
+  const supAnswerNotice = (await k.pass.read()).records.find(
+    (r) => r.space === NOTIFY_SPACE && r.data.kind === "human_decision_answered" && r.data.recipient === "supervisor",
+  )
+  assert.ok(supAnswerNotice)
+  assert.equal(supAnswerNotice.data.stationId, "demo")
+
+  // Answering a second time is rejected as already settled.
+  assert.equal(
+    (await k.invoke("pass_recover", { action: "answer", decisionId, answer: "Option B" }, { agent: HEAD_AGENT_ID, sessionID: head })).reason,
+    "decision_already_settled",
+  )
+})
+
+test("checkExternalMerges polls held open PRs via verifyDelivery with 5->60 min exponential backoff and detects merge", async (t) => {
+  let prState = "open"
+  let forgeCalls = 0
+  let boardActive = {}
+  const deps = {
+    forgeRead: async (ref) => {
+      forgeCalls++
+      return {
+        forge: ref.forge,
+        repo: ref.repo,
+        number: ref.number,
+        base: ref.base,
+        head: ref.head,
+        state: prState,
+        mergeSha: prState === "merged" ? "c".repeat(40) : null,
+        files: ["src/app.js"],
+        ci: "passed",
+        approvals: 1,
+        unresolved: 0,
+        mergeable: true,
+        complete: true,
+      }
+    },
+    readBoard: () => ({
+      ok: true,
+      missing: Object.keys(boardActive).length === 0,
+      board: { stationId: "demo", active: boardActive, history: [] },
+    }),
+  }
+  const k = await setupKitchen(t, { limit: 1, deps })
+  const head = await k.createHeadSession()
+  const ref = { forge: "github", repo: "example/demo", number: 42, base: "main", head: HEAD_SHA }
+
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "build:o1:n1", after: [], brief: "Ship PR" }] },
+    head,
+  )
+  await k.tick()
+  const p = k.prompts.find((x) => x.metadata.orderId === "o1")
+  assert.equal(
+    (await k.invoke("pass_report", { taskId: "dispatch:o1:n1", outcome: "pr-open", summary: "PR opened", ref }, {
+      agent: STATION_AGENT_ID,
+      sessionID: p.sessionID,
+    })).ok,
+    true,
+  )
+  boardActive = {
+    "o1-n1": {
+      ticket: "o1-n1",
+      source: "build:o1:n1",
+      state: "PR_OPEN",
+      headSha: HEAD_SHA,
+      internalReviewVerdict: "PASS",
+    },
+  }
+
+  // Verify exponential backoff schedule: 5m, 10m, 20m, 40m, 60m, 60m...
+  assert.deepEqual(EXTERNAL_MERGE_BACKOFF_MS, [
+    5 * 60_000,
+    10 * 60_000,
+    20 * 60_000,
+    40 * 60_000,
+    60 * 60_000,
+  ])
+
+  for (const expectedDelay of [...EXTERNAL_MERGE_BACKOFF_MS, 60 * 60_000]) {
+    const before = k.clock.t
+    const res = await checkExternalMerges({
+      pass: k.pass,
+      product,
+      state: k.state,
+      now: k.now,
+      kitchenHome: k.sb.kitchenHome,
+      deps,
+      worker: k.worker,
+    })
+    assert.equal(res.checked, 1)
+    assert.equal(res.stillOpen, 1)
+    assert.equal(res.merged, 0)
+    assert.equal(res.results[0].observedState, "open")
+
+    const snap = await k.pass.read()
+    const deadline = nextExternalMergeDeadline(snap, before)
+    assert.ok(deadline >= before + expectedDelay && deadline <= before + expectedDelay + 1_000,
+      `expected delay ~${expectedDelay}, got ${deadline - before}`)
+
+    // Before deadline, checkExternalMerges skips it without calling forgeRead.
+    const callsBefore = forgeCalls
+    const skipRes = await checkExternalMerges({
+      pass: k.pass,
+      product,
+      state: k.state,
+      now: k.now,
+      kitchenHome: k.sb.kitchenHome,
+      deps,
+      worker: k.worker,
+    })
+    assert.equal(skipRes.checked, 0)
+    assert.equal(forgeCalls, callsBefore)
+
+    k.clock.t = deadline + 1
+  }
+
+  // PR merges externally -> detected on next check, notifies supervisor.
+  prState = "merged"
+  const mergedRes = await checkExternalMerges({
+    pass: k.pass,
+    product,
+    state: k.state,
+    now: k.now,
+    kitchenHome: k.sb.kitchenHome,
+    deps,
+    worker: k.worker,
+  })
+  assert.equal(mergedRes.checked, 1)
+  assert.equal(mergedRes.merged, 1)
+
+  const snapAfter = await k.pass.read()
+  const extRec = snapAfter.records.find((r) => r.space === EXTERNAL_MERGE_SPACE && r.key === "dispatch:o1:n1")
+  assert.equal(extRec.data.status, "merged")
+  assert.equal(nextExternalMergeDeadline(snapAfter, k.clock.t), null)
+  const supNotice = snapAfter.records.find(
+    (r) => r.space === NOTIFY_SPACE && r.data.kind === "external_merge_detected" && r.data.recipient === "supervisor",
+  )
+  assert.ok(supNotice)
+})
+
+test("checkExternalMerges escalates unverified merges without releasing and stops polling closed PRs", async (t) => {
+  let prState = "merged"
+  let ci = "failed"
+  const deps = {
+    forgeRead: async (ref) => ({
+      forge: ref.forge,
+      repo: ref.repo,
+      number: ref.number,
+      base: ref.base,
+      head: ref.head,
+      state: prState,
+      mergeSha: prState === "merged" ? "d".repeat(40) : null,
+      files: ["src/auth/login.js"],
+      ci,
+      approvals: 0,
+      unresolved: 1,
+      mergeable: true,
+      complete: true,
+    }),
+    readBoard: () => ({ ok: true, missing: true, board: { stationId: "demo", active: {}, history: [] } }),
+  }
+  const k = await setupKitchen(t, { limit: 2, deps })
+  const head = await k.createHeadSession()
+  const ref1 = { forge: "github", repo: "example/demo", number: 7, base: "main", head: HEAD_SHA }
+  const ref2 = { forge: "github", repo: "example/demo", number: 8, base: "main", head: "e".repeat(40) }
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "build:o1:n1", after: [], brief: "PR 1" }] },
+    head,
+  )
+  await k.planAndDispatch(
+    { id: "o2", nodes: [{ id: "n1", station: "demo", source: "build:o2:n1", after: [], brief: "PR 2" }] },
+    head,
+  )
+  await k.tick()
+  const p1 = k.prompts.find((x) => x.metadata.orderId === "o1")
+  const p2 = k.prompts.find((x) => x.metadata.orderId === "o2")
+  await k.invoke("pass_report", { taskId: "dispatch:o1:n1", outcome: "pr-open", summary: "PR 1", ref: ref1 }, {
+    agent: STATION_AGENT_ID, sessionID: p1.sessionID,
+  })
+  await k.invoke("pass_report", { taskId: "dispatch:o2:n1", outcome: "pr-open", summary: "PR 2", ref: ref2 }, {
+    agent: STATION_AGENT_ID, sessionID: p2.sessionID,
+  })
+
+  // Unverified merged PR escalates instead of releasing.
+  const firstCheck = await checkExternalMerges({
+    pass: k.pass, product, state: k.state, now: k.now, kitchenHome: k.sb.kitchenHome, deps, worker: k.worker,
+  })
+  assert.equal(firstCheck.unverified, 2)
+  assert.equal(firstCheck.merged, 0)
+  const snap1 = await k.pass.read()
+  assert.equal(snap1.orders.find((o) => o.id === "o1").nodes[0].held, true)
+  assert.ok(snap1.records.some((r) => r.space === "decision" && r.data.reason === "external_merge_unverified"))
+
+  // Closed PR on a fresh order stops polling and notifies supervisor.
+  prState = "closed"
+  ci = "passed"
+  await k.pass.apply({
+    type: "submit", id: "submit:o3", now: k.now(),
+    order: { id: "o3", nodes: [{ id: "n1", station: "demo", source: "build:o3:n1", after: [], brief: "PR 3" }] },
+  })
+  await k.pass.apply({
+    type: "put", id: "del:o3", now: k.now(), space: "delivery", key: "dispatch:o3:n1", version: 0,
+    data: { taskId: "dispatch:o3:n1", outcome: "pr-open", ref: ref2 },
+  })
+  await k.pass.apply({
+    type: "reserve", id: "res:o3", now: k.now(), orderId: "o3", nodeId: "n1", limit: 3, occupied: [],
+  })
+  const closedCheck = await checkExternalMerges({
+    pass: k.pass, product, state: k.state, now: k.now, kitchenHome: k.sb.kitchenHome, deps, worker: k.worker,
+  })
+  assert.equal(closedCheck.closed, 1)
+  const snap2 = await k.pass.read()
+  assert.equal(snap2.records.find((r) => r.space === EXTERNAL_MERGE_SPACE && r.key === "dispatch:o3:n1").data.status, "closed")
+  assert.equal(nextExternalMergeDeadline(snap2, k.clock.t), null)
+  assert.ok(snap2.records.some((r) => r.space === NOTIFY_SPACE && r.data.kind === "external_pr_closed"))
+})
+
+test("stale-attempt guard blocks auto-recover if task changed, and non-local workers skip remote stations", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Stuck" }] },
+    head,
+  )
+  await k.tick()
+
+  // Non-local worker (empty activeLocalStationIds) must skip completely.
+  const savedLocal = k.state.policy.activeLocalStationIds
+  k.state.policy.activeLocalStationIds = new Set()
+  const remoteRes = await followThroughTick({
+    ctx: k.ctx, pass: k.pass, state: k.state, worker: k.worker, now: k.now, deps: {}, cooldownMs: 0,
+    readActivity: async () => ({ lastAt: k.clock.t - 2 * 60 * 60_000 }),
+  })
+  assert.equal(remoteRes.nudged + remoteRes.notified + remoteRes.recovered + remoteRes.escalated, 0)
+  k.state.policy.activeLocalStationIds = savedLocal
+
+  // Stale approvedTaskId refuses recovery without stopping the healthy current attempt.
+  const { executeRecoverAction } = await import("../../src/host/recover-tool.js")
+  const staleRes = await executeRecoverAction({
+    ctx: k.ctx, pass: k.pass, state: k.state, worker: k.worker, now: k.now,
+    orderId: "o1", nodeId: "n1", action: "retry", reason: "stale", proposalId: "p-stale",
+    approvedTaskId: "dispatch:o1:n1#99",
+  })
+  assert.equal(staleRes.reason, "node_already_retried")
+  const missingTaskId = await executeRecoverAction({
+    ctx: k.ctx, pass: k.pass, state: k.state, worker: k.worker, now: k.now,
+    orderId: "o1", nodeId: "n1", action: "retry", reason: "no-id", proposalId: "p-missing",
+  })
+  assert.equal(missingTaskId.reason, "missing_approved_task_id")
+  assert.equal((await k.pass.read()).orders[0].nodes[0].state, "reserved")
+})

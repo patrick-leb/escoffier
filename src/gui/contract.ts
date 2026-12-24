@@ -76,6 +76,7 @@ export interface RailNode {
   station: string
   state: string
   progress: RailProgress | null
+  holdReason?: string | null
   lane?: RailColumn
   phase?: string
   nodeStage?: string
@@ -95,7 +96,33 @@ export interface RailCard {
   startedAt: number | null
   needsApproval: boolean
   blocked: boolean
+  holdReason?: string | null
   nodes: RailNode[]
+}
+
+export interface RailSupervisor {
+  status: string
+  lastSeenAt: number | null
+  lastEventAt: number | null
+  estimatedTokens: number | null
+  compactions: number
+  lastError: string | null
+  knowledgePending: number
+}
+
+export interface RailDecisionOption {
+  id: string
+  label: string
+}
+
+export interface RailDecision {
+  id: string
+  stationId: string | null
+  orderId: string | null
+  question: string
+  options: RailDecisionOption[]
+  createdAt: number | null
+  reason: string | null
 }
 
 export interface RailStationAssignment {
@@ -118,6 +145,7 @@ export interface RailStation {
   needsApproval: boolean
   blocked: boolean
   active: RailStationAssignment[]
+  supervisor?: RailSupervisor | null
 }
 
 export interface RailStationSummary {
@@ -215,6 +243,7 @@ export interface RailSnapshot {
   cards: RailCard[]
   stations: RailStation[] | null
   automations: RailAutomation[] | null
+  decisions: RailDecision[] | null
 }
 
 export interface RailSnapshotInput {
@@ -270,8 +299,105 @@ const GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/[a-z0-9][a-z0-9._-]{0,99}\/
 const GITHUB_SOURCE_RE = /^github:([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})#([1-9][0-9]*)$/i
 const SAFE_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+const SAFE_DECISION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const SECRET_TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)\b/gi
+const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorization|credential|private[_-]?key)\s*[:=]\s*\S+/gi
+const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
 const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
 const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
+const HOLD_REASON_LABELS: Record<string, string> = {
+  worktree_dirty: "Worktree dirty",
+  dirty: "Worktree dirty",
+  sensitive_path: "Sensitive path",
+  external_pr_open: "External PR open",
+  pr_open: "External PR open",
+  waiting_recovery: "Waiting recovery",
+  unverified_release: "Release unverified",
+  slot_held: "Slot held",
+  escalated: "Escalated",
+  uncertain: "Waiting recovery",
+  head_not_pushed: "Commits not pushed",
+  redacted_reason: "Hold reason redacted",
+}
+
+function isSecretLike(value: string): boolean {
+  SECRET_TOKEN_RE.lastIndex = 0
+  SECRET_ASSIGN_RE.lastIndex = 0
+  return SECRET_TOKEN_RE.test(value) || SECRET_ASSIGN_RE.test(value)
+}
+
+function sanitizeDecisionText(value: unknown, maxLen: number, fallback = ""): string {
+  if (typeof value !== "string") return fallback
+  const cleaned = value.replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ").trim()
+  if (!cleaned) return fallback
+  const redacted = cleaned
+    .replace(SECRET_TOKEN_RE, "[redacted]")
+    .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
+    .replace(ABS_PATH_RE, "$1[path]")
+  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+}
+
+function normalizeHoldReason(raw: unknown): string | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined
+  return SAFE_CODE_RE.test(raw) && !isSecretLike(raw) ? raw : "redacted_reason"
+}
+
+export function formatHoldReason(reason: string | null | undefined): string {
+  if (!reason) return ""
+  return HOLD_REASON_LABELS[reason] ?? reason.replaceAll("_", " ")
+}
+
+function normalizeSupervisor(raw: unknown): RailSupervisor | undefined {
+  if (!isRecord(raw)) return undefined
+  const rawStatus = asString(raw.status)
+  const status = rawStatus && rawStatus.length <= 32 && SAFE_CODE_RE.test(rawStatus) && !isSecretLike(rawStatus)
+    ? rawStatus
+    : "unknown"
+  return {
+    status,
+    lastSeenAt: asNullableNumber(raw.lastSeenAt),
+    lastEventAt: asNullableNumber(raw.lastEventAt),
+    estimatedTokens: asNullableNonNegativeInt(raw.estimatedTokens),
+    compactions: asNonNegativeInt(raw.compactions, 0),
+    lastError: asSafeCode(raw.lastError),
+    knowledgePending: asNonNegativeInt(raw.knowledgePending, 0),
+  }
+}
+
+export function isSupervisorAttentionNeeded(sup: RailSupervisor | null | undefined): boolean {
+  if (!sup) return false
+  if (sup.lastError !== null) return true
+  const s = sup.status.toLowerCase()
+  return s === "error" || s === "degraded" || s === "blocked" || s === "stopped"
+}
+
+function normalizeDecision(raw: unknown): RailDecision | null {
+  if (!isRecord(raw)) return null
+  const id = asString(raw.id).trim()
+  if (!id || !SAFE_DECISION_ID_RE.test(id)) return null
+  const stationId = typeof raw.stationId === "string" && SAFE_ID_RE.test(raw.stationId) ? raw.stationId : null
+  const orderId = typeof raw.orderId === "string" && SAFE_ID_RE.test(raw.orderId) ? raw.orderId : null
+  const options: RailDecisionOption[] = []
+  if (Array.isArray(raw.options)) {
+    for (const opt of raw.options) {
+      if (options.length >= 8) break
+      if (!isRecord(opt) || typeof opt.id !== "string" || !SAFE_ID_RE.test(opt.id)) continue
+      options.push({
+        id: opt.id,
+        label: sanitizeDecisionText(opt.label, 80, opt.id),
+      })
+    }
+  }
+  return {
+    id,
+    stationId,
+    orderId,
+    question: sanitizeDecisionText(raw.question, 200, "Decision needed"),
+    options,
+    createdAt: asNullableNumber(raw.createdAt),
+    reason: asSafeCode(raw.reason),
+  }
+}
 
 export function isSafeGitHubIssueUrl(url: unknown): url is string {
   return typeof url === "string" && url.length <= 300 && GITHUB_ISSUE_URL_RE.test(url)
@@ -292,7 +418,7 @@ function asNullableNonNegativeInt(value: unknown): number | null {
 
 function asSafeCode(value: unknown): string | null {
   if (typeof value !== "string" || value.length === 0) return null
-  return SAFE_CODE_RE.test(value) ? value : "redacted_error"
+  return SAFE_CODE_RE.test(value) && !isSecretLike(value) ? value : "redacted_error"
 }
 
 function normalizeAutomationSkips(raw: unknown): RailAutomationSkips {
@@ -461,11 +587,13 @@ function normalizeNode(raw: unknown): RailNode | null {
   const dependsOn = Array.isArray(raw.dependsOn) ? raw.dependsOn.filter((d): d is string => typeof d === "string") : undefined
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d): d is string => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
+  const holdReason = normalizeHoldReason(raw.holdReason)
   return {
     id,
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
     progress: normalizeProgress(raw.progress),
+    ...(holdReason !== undefined ? { holdReason } : {}),
     ...(VALID_COLUMNS.has(lane) ? { lane: lane as RailColumn } : {}),
     ...(phase !== undefined ? { phase } : {}),
     ...(nodeStage !== undefined ? { nodeStage } : {}),
@@ -490,6 +618,7 @@ function normalizeCard(raw: unknown): RailCard | null {
     : []
 
   const agent = typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null
+  const holdReason = normalizeHoldReason(raw.holdReason)
 
   return {
     id,
@@ -502,6 +631,7 @@ function normalizeCard(raw: unknown): RailCard | null {
     startedAt: asNullableNumber(raw.startedAt),
     needsApproval: asBoolean(raw.needsApproval, false),
     blocked: asBoolean(raw.blocked, false),
+    ...(holdReason !== undefined ? { holdReason } : {}),
     nodes,
   }
 }
@@ -545,6 +675,7 @@ function normalizeStation(raw: unknown): RailStation | null {
 
   const trimmedAgent = typeof raw.agent === "string" ? raw.agent.trim() : ""
   const agent = trimmedAgent.length > 0 ? trimmedAgent : null
+  const supervisor = normalizeSupervisor(raw.supervisor)
 
   return {
     id,
@@ -556,6 +687,7 @@ function normalizeStation(raw: unknown): RailStation | null {
     needsApproval: asBoolean(raw.needsApproval, false),
     blocked: asBoolean(raw.blocked, status === "blocked"),
     active,
+    ...(supervisor !== undefined ? { supervisor } : {}),
   }
 }
 
@@ -574,6 +706,9 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
   }
   if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
     return { ok: false, error: "Snapshot has invalid automations field" }
+  }
+  if (raw.decisions !== undefined && !Array.isArray(raw.decisions)) {
+    return { ok: false, error: "Snapshot has invalid decisions field" }
   }
 
   const rawSettings = isRecord(raw.settings) ? raw.settings : {}
@@ -603,6 +738,13 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
     raw.automations === undefined
       ? null
       : raw.automations.map(normalizeAutomation).filter((a): a is RailAutomation => a !== null)
+  const decisions =
+    raw.decisions === undefined
+      ? null
+      : raw.decisions
+          .map(normalizeDecision)
+          .filter((d): d is RailDecision => d !== null)
+          .slice(0, 50)
 
   const rawCounts = isRecord(raw.counts) ? raw.counts : {}
   const counts: RailCounts = {
@@ -632,6 +774,7 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
       cards,
       stations,
       automations,
+      decisions,
     },
   }
 }

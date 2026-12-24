@@ -1,4 +1,4 @@
-import { formatFreshness, locationKey } from "./contract.ts"
+import { RAIL_RPC_ID, formatFreshness, locationKey } from "./contract.ts"
 import { createRailStore } from "./store.ts"
 import type { LocationTarget } from "./store.ts"
 import { renderKanbanPanel, renderSidebarSummary } from "./views.ts"
@@ -132,6 +132,18 @@ export function setupRailWindow(
     }),
   )
 
+  if (typeof Server.OnRpcEvent === "function") {
+    const sub = Server.OnRpcEvent(RAIL_RPC_ID, "changed", (data: any) => {
+      if (disposed) return
+      store.notifyChanged(data)
+    })
+    if (typeof sub === "function") {
+      connections.push({ Disconnect: sub })
+    } else if (sub && typeof sub.Disconnect === "function") {
+      connections.push(sub)
+    }
+  }
+
   if (ctx.FocusChanged && typeof ctx.FocusChanged.Connect === "function") {
     connections.push(
       ctx.FocusChanged.Connect((focused: boolean) => {
@@ -257,6 +269,21 @@ export function setupRailWindow(
           },
           onToggleCard: (cardId) => {
             store.toggleCard(cardId)
+          },
+          onSelectOrder: (orderId) => {
+            store.selectOrder(orderId)
+          },
+          onCloseCompactDetail: () => {
+            store.closeCompactDetail()
+          },
+          onToggleDoneSteps: (key) => {
+            store.toggleDoneSteps(key)
+          },
+          onTogglePendingSteps: (key) => {
+            store.togglePendingSteps(key)
+          },
+          onJumpToOrder: (orderId) => {
+            store.jumpToOrder(orderId)
           },
           onToggleIsolateOrder: (orderId) => {
             store.toggleIsolatedOrder(orderId)

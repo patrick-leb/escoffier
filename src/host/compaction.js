@@ -1,4 +1,5 @@
-import { hasOnlyAllowedKeys, isPlainObject } from "./constants.js"
+import { KNOWLEDGE_SPACE, hasOnlyAllowedKeys, isPlainObject, isSafeId } from "./constants.js"
+import { KNOWLEDGE_PROMPT_TAG, buildConsolidationPrompt, enqueueKnowledgeTask } from "./knowledge.js"
 
 // OpenCode v2.6.7 default automatic compaction uses a 15% free buffer with a
 // 16k-token floor (when effective window >= 32k). Capping an effective model
@@ -179,4 +180,72 @@ export async function registerCompactionModelTransform({ ctx, policy, state = nu
     return [reg]
   }
   return []
+}
+
+/**
+ * Registers the OpenCode SDK 2.5.1 pre-compaction hook (`ctx.session.hook("compaction")`)
+ * to enqueue a durable `kind: "knowledge"` consolidation task and inject a minimal
+ * ID-based diff prompt for bound station/supervisor sessions.
+ * Never throws or blocks compaction.
+ */
+export async function registerPreCompactionHook({
+  ctx,
+  pass,
+  stationIdForSession,
+  now = () => Date.now(),
+  onError = null,
+}) {
+  if (typeof ctx?.session?.hook !== "function" || !pass || typeof stationIdForSession !== "function") {
+    return []
+  }
+
+  const reportError = (error) => {
+    try {
+      onError?.(error)
+    } catch {
+      // Never let error reporting break compaction.
+    }
+  }
+
+  let reg = null
+  try {
+    reg = await ctx.session.hook("compaction", async (input) => {
+      try {
+        const sessionID = input?.sessionID
+        if (!sessionID) return
+        const stationId = await stationIdForSession(sessionID, input)
+        if (!isSafeId(stationId)) return
+
+        const snap = await pass.read()
+        const rec = snap?.records?.find((r) => r.space === KNOWLEDGE_SPACE && r.key === stationId)
+        const entries = Array.isArray(rec?.data?.entries) ? rec.data.entries : []
+
+        await enqueueKnowledgeTask({
+          pass,
+          stationId,
+          sessionID,
+          phase: "consolidate",
+          now,
+          snap,
+        })
+
+        const prompt = buildConsolidationPrompt({ stationId, entries })
+        if (!Array.isArray(input.system)) {
+          input.system = []
+        }
+        input.system.push({
+          type: "text",
+          text: prompt,
+          metadata: { escoffier: KNOWLEDGE_PROMPT_TAG, stationId },
+        })
+      } catch (error) {
+        reportError(error)
+      }
+    })
+  } catch (error) {
+    reportError(error)
+    return []
+  }
+
+  return reg && typeof reg === "object" ? [reg] : []
 }

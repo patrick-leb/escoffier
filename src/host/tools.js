@@ -33,6 +33,8 @@ import {
 } from "./registration-tool.js"
 import { createRecoverTool } from "./recover-tool.js"
 import { createProgressTool } from "./progress-tool.js"
+import { createEscalateTool } from "./supervisor.js"
+import { createKnowledgeTool } from "./knowledge.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
@@ -72,6 +74,79 @@ function isValidForgeRef(ref) {
 }
 
 /**
+ * Verify a PR/MR delivery ref against forge state, occupancy review markers,
+ * sensitive-path rules, and the node's effective landing policy.
+ */
+export async function verifyDelivery({
+  product,
+  ref,
+  manifest,
+  stationReg,
+  stationId,
+  source,
+  brief,
+  landingRecord,
+  records,
+  profile,
+  kitchenHome,
+  deps,
+  build,
+}) {
+  if (!product?.inspect || !product?.reconcile || typeof deps?.forgeRead !== "function") {
+    return { ok: false, reason: "delivery_evidence_unavailable", evidence: null, reconciled: null }
+  }
+  const observed = await product.inspect(ref, deps.forgeRead)
+  if (!observed) {
+    return { ok: false, reason: "forge_observation_unavailable", evidence: null, reconciled: null }
+  }
+  const occ = collectProfileOccupancy({
+    stationsById: new Map([[stationId, stationReg]]),
+    profile,
+    kitchenHome,
+    records,
+    readBoard: deps.readBoard,
+  })
+  const boardEntry = occ.ok
+    ? occ.byStation.get(stationId)?.entriesBySource?.get(source)?.entry ?? null
+    : null
+  const review = {
+    boardEntry,
+    head: ref.head,
+    sharedAudited: Boolean(boardEntry?.sharedAudited),
+    humanApproved: Boolean(boardEntry?.humanApproved),
+  }
+  const check = (station) => product.reconcile({ station, expected: ref, observed, review })
+  const landingInfo = computeEffectiveLanding({
+    manifest,
+    boundRecord: landingRecord,
+  })
+  const lands = build && landingInfo.landing === "merge"
+  // An open PR with sensitive files is left to the person merging; a merged PR is always checked strictly.
+  const reconciled = check(build && observed.state === "open" ? { ...manifest, sensitivePaths: [] } : manifest)
+  const evidence = {
+    observedState: observed.state,
+    reconcile: reconciled,
+    effectiveLanding: landingInfo.landing,
+    landingSource: landingInfo.source,
+    ...(observed.state === "merged"
+      ? {
+          mergeSha: observed.mergeSha,
+          mergeKind: observed.mergeSha === observed.head ? "fast-forward" : "merge-or-squash",
+        }
+      : {}),
+  }
+  const delivered = reconciled?.action === "external-merge" ||
+    (reconciled?.action === "eligible" && (build || observed.state === "merged"))
+  if (delivered && lands && observed.state === "open" && check(manifest).action === "eligible") {
+    return { ok: false, reason: "ready_to_land", evidence, reconciled }
+  }
+  if (!delivered) {
+    return { ok: false, reason: "delivery_not_verified", evidence, reconciled }
+  }
+  return { ok: true, reason: null, evidence, reconciled }
+}
+
+/**
  * Validates an order DAG against policy station registrations before proposing/submitting.
  */
 export function validateOrderAgainstPolicy(order, policy) {
@@ -85,10 +160,14 @@ export function validateOrderAgainstPolicy(order, policy) {
   const nodeIds = new Set()
   const sources = new Set()
   const sanitizedNodes = []
+  const nodeLandings = {}
 
   for (const node of order.nodes) {
-    const { allow, ...plain } = isPlainObject(node) ? node : {}
-    if (!hasExactKeys(plain, ["id", "station", "source", "after", "brief"])) {
+    if (!isPlainObject(node)) {
+      return { ok: false, reason: "invalid_node_shape" }
+    }
+    const { allow, mode, landing, source: rawSource, ...plain } = node
+    if (!hasExactKeys(plain, ["id", "station", "after", "brief"])) {
       return { ok: false, reason: "invalid_node_shape" }
     }
     if (!isSafeId(node.id) || nodeIds.has(node.id)) {
@@ -97,23 +176,43 @@ export function validateOrderAgainstPolicy(order, policy) {
     if (!policy.stationsById.has(node.station)) {
       return { ok: false, reason: "unregistered_station", station: node.station }
     }
-    if (!isValidSource(node.source) || sources.has(node.source)) {
-      return { ok: false, reason: "invalid_or_duplicate_source", source: node.source }
+    if (mode !== undefined && !Object.hasOwn(MODE_SOURCES, mode)) {
+      return { ok: false, reason: "invalid_node_mode", nodeId: node.id }
     }
-    if (isBuildSource(node.source)) {
+    const derivedSource = rawSource ?? (mode !== undefined ? `${MODE_SOURCES[mode]}:${order.id}:${node.id}` : null)
+    if (!isValidSource(derivedSource) || sources.has(derivedSource)) {
+      return { ok: false, reason: "invalid_or_duplicate_source", source: derivedSource }
+    }
+    if (mode !== undefined && rawSource !== undefined) {
+      const actualMode = isDirectSource(derivedSource) ? "report" : isAdminSource(derivedSource) ? "admin" : "build"
+      if (actualMode !== mode) {
+        return { ok: false, reason: "node_mode_source_mismatch", nodeId: node.id }
+      }
+    }
+    if (landing !== undefined) {
+      if (landing !== "pull-request" && landing !== "merge") {
+        return { ok: false, reason: "invalid_node_landing", nodeId: node.id }
+      }
+      if (isDirectSource(derivedSource) || isAdminSource(derivedSource)) {
+        return { ok: false, reason: "landing_is_for_build_only", nodeId: node.id }
+      }
+      nodeLandings[node.id] = landing
+    }
+    const nodeSource = derivedSource
+    if (isBuildSource(nodeSource)) {
       if (policy.profile !== "home") {
         return { ok: false, reason: "build_orders_home_only", nodeId: node.id }
       }
-      if (node.source !== `build:${order.id}:${node.id}`) {
+      if (nodeSource !== `build:${order.id}:${node.id}`) {
         return { ok: false, reason: "build_source_mismatch", nodeId: node.id }
       }
       if (!isSafeId(buildTicket(order.id, node.id))) {
         return { ok: false, reason: "build_order_id_too_long", nodeId: node.id }
       }
     }
-    if (isAdminSource(node.source)) {
+    if (isAdminSource(nodeSource)) {
       const refused = adminUnavailable(policy, node.station) ??
-        (node.source === `admin:${order.id}:${node.id}` ? null : "admin_source_mismatch") ??
+        (nodeSource === `admin:${order.id}:${node.id}` ? null : "admin_source_mismatch") ??
         (allow === undefined ? null : invalidGrants(allow))
       if (refused) return { ok: false, reason: refused, nodeId: node.id }
     } else if (allow !== undefined) {
@@ -131,11 +230,11 @@ export function validateOrderAgainstPolicy(order, policy) {
     }
 
     nodeIds.add(node.id)
-    sources.add(node.source)
+    sources.add(nodeSource)
     sanitizedNodes.push({
       id: node.id,
       station: node.station,
-      source: node.source,
+      source: nodeSource,
       after: [...node.after],
       brief,
       ...(allow?.length > 0 ? { allow: [...allow] } : {}),
@@ -175,7 +274,11 @@ export function validateOrderAgainstPolicy(order, policy) {
     return { ok: false, reason: "cyclic_dependency" }
   }
 
-  return { ok: true, order: { id: order.id, nodes: sanitizedNodes } }
+  return {
+    ok: true,
+    order: { id: order.id, nodes: sanitizedNodes },
+    ...(Object.keys(nodeLandings).length > 0 ? { nodeLandings } : {}),
+  }
 }
 
 // An installed verifyClaim always wins. The bundled one covers GitHub issues on Home only.
@@ -454,11 +557,13 @@ export async function registerTools({
                     id: { type: "string" },
                     station: { type: "string" },
                     source: { type: "string" },
+                    mode: { type: "string", enum: ["build", "report", "admin"] },
+                    landing: { type: "string", enum: ["pull-request", "merge"] },
                     after: { type: "array", items: { type: "string" } },
                     brief: { type: "string", description: `The complete instructions, at most ${MAX_BRIEF_LEN} characters. Longer briefs are refused, never cut.` },
                     allow: ALLOW_SCHEMA,
                   },
-                  required: ["id", "station", "source", "after", "brief"],
+                  required: ["id", "station", "after", "brief"],
                   additionalProperties: false,
                 },
               },
@@ -474,6 +579,11 @@ export async function registerTools({
             type: "string",
             enum: ["build", "report", "admin"],
             description: "Required when routing by product and areas: build ends in a pull request, admin changes GitHub issues and milestones, report only returns findings.",
+          },
+          landing: {
+            type: "string",
+            enum: ["pull-request", "merge"],
+            description: "Optional for build orders: pull-request narrows a merge-enabled station to stop at a checked PR; merge never broadens a pull-request station.",
           },
           allow: ALLOW_SCHEMA,
         },
@@ -555,6 +665,7 @@ export async function registerTools({
                 after: depsByStation.get(st),
                 brief,
                 ...(input.allow === undefined ? {} : { allow: input.allow }),
+                ...(input.landing === undefined ? {} : { landing: input.landing }),
               }
             }),
           }
@@ -587,7 +698,10 @@ export async function registerTools({
           sessionID: context.sessionID,
           action: "dispatch_order",
           targets: stations,
-          payload: { order },
+          payload: {
+            order,
+            ...(validated.nodeLandings ? { nodeLandings: validated.nodeLandings } : {}),
+          },
           policyRev: policy.policyRev,
           summary,
           ttlMs: deps.consentTtlMs,
@@ -692,6 +806,7 @@ export async function registerTools({
               orderId: order.id,
               node,
               manifest: nodeManifest,
+              requestedLanding: consent.proposal.payload.nodeLandings?.[node.id] ?? null,
               reason: "dispatch",
             })
             if (!bindRes?.ok) {
@@ -1136,8 +1251,14 @@ export async function registerTools({
     // 7. pass_register_project (Home HQ observe-mode metadata-only registration)
     editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
 
-    // pass_recover (Head Chef ONLY; ends or restarts one stuck node)
+    // pass_recover (Head Chef ONLY; ends or restarts one stuck node, or answers human decisions)
     editor.add(createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }))
+
+    // pass_knowledge (Head Chef ONLY; list/correct/forget capped per-station knowledge)
+    editor.add(createKnowledgeTool({ pass, state, now, assertHeadCaller }))
+
+    // pass_escalate (bound station/supervisor or Head Chef; opens pending human_decision)
+    editor.add(createEscalateTool({ pass, state, now }))
 
     // 8. pass_intake_report (Work aboyeur-jira ONLY)
     editor.add({
@@ -1611,62 +1732,36 @@ export async function registerTools({
             if (ref === null) {
               return jsonContent({ ok: false, code: "invalid", reason: "ref_required_for_delivery_done" })
             }
-            if (!product?.inspect || !product?.reconcile || typeof deps.forgeRead !== "function") {
-              return jsonContent({ ok: false, code: "blocked", reason: "delivery_evidence_unavailable" })
-            }
-            const observed = await product.inspect(ref, deps.forgeRead)
-            if (!observed) {
-              return jsonContent({ ok: false, code: "blocked", reason: "forge_observation_unavailable" })
-            }
-            const occ = collectProfileOccupancy({
-              stationsById: new Map([[stationId, stationReg]]),
+            const landingRecord = findRecord(snap, LANDING_SPACE, landingKey(order.id, orderNode.id))
+            const verification = await verifyDelivery({
+              product,
+              ref,
+              manifest,
+              stationReg,
+              stationId,
+              source,
+              brief: task.payload?.brief ?? orderNode.brief,
+              landingRecord,
+              records: snap.records,
               profile: state.policy.profile,
               kitchenHome,
-              records: snap.records,
-              readBoard: deps.readBoard,
+              deps,
+              build,
             })
-            const boardEntry = occ.ok
-              ? occ.byStation.get(stationId)?.entriesBySource?.get(source)?.entry ?? null
-              : null
-            const review = {
-              boardEntry,
-              head: ref.head,
-              sharedAudited: Boolean(boardEntry?.sharedAudited),
-              humanApproved: Boolean(boardEntry?.humanApproved),
-            }
-            const check = (station) => product.reconcile({ station, expected: ref, observed, review })
-            const landingRecord = findRecord(snap, LANDING_SPACE, landingKey(order.id, orderNode.id))
-            const landingInfo = computeEffectiveLanding({
-              manifest,
-              brief: task.payload?.brief ?? orderNode.brief,
-              boundRecord: landingRecord,
-            })
-            const lands = build && landingInfo.landing === "merge"
-            // An open PR with sensitive files is left to the person merging; a merged PR is always checked strictly.
-            const reconciled = check(build && observed.state === "open" ? { ...manifest, sensitivePaths: [] } : manifest)
-            evidence = {
-              observedState: observed.state,
-              reconcile: reconciled,
-              effectiveLanding: landingInfo.landing,
-              landingSource: landingInfo.source,
-              ...(observed.state === "merged"
-                ? {
-                    mergeSha: observed.mergeSha,
-                    mergeKind: observed.mergeSha === observed.head ? "fast-forward" : "merge-or-squash",
-                  }
-                : {}),
-            }
-            const delivered = reconciled?.action === "external-merge" ||
-              (reconciled?.action === "eligible" && (build || observed.state === "merged"))
-            if (delivered && lands && observed.state === "open" && check(manifest).action === "eligible") {
-              return jsonContent({
-                ok: false,
-                code: "blocked",
-                reason: "ready_to_land",
-                nextAction: "Every check passed. Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
-              })
-            }
-            if (!delivered) {
+            evidence = verification.evidence
+            const reconciled = verification.reconciled
+            if (!verification.ok) {
+              if (verification.reason === "ready_to_land") {
+                return jsonContent({
+                  ok: false,
+                  code: "blocked",
+                  reason: "ready_to_land",
+                  nextAction: "Every check passed. Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
+                })
+              }
+              if (verification.reason !== "delivery_not_verified") {
+                return jsonContent({ ok: false, code: "blocked", reason: verification.reason })
+              }
               const firstReason = Array.isArray(reconciled?.reasons) && typeof reconciled.reasons[0] === "string"
                 ? reconciled.reasons[0]
                 : (typeof reconciled?.action === "string" ? reconciled.action : null)
@@ -1701,13 +1796,15 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
         }
 
-        // Persist checkpoint/report in `delivery` space by taskId
+        // Persist checkpoint/report in `delivery` space; for terminal `sent` reports commit
+        // both the delivery record and `finish` atomically in a single Pass batch.
         const isTerminal = TERMINAL_OUTCOMES.has(verifiedOutcome)
         const earlyTerminal = isTerminal && task.state !== "sent"
-        const deliveryPut = await pass.apply({
+        const ts = now()
+        const deliveryCmd = {
           type: "put",
           id: `delivery:${taskId}:${verifiedOutcome}:${existingDelivery?.version ?? 0}`,
-          now: now(),
+          now: ts,
           space: "delivery",
           key: taskId,
           version: existingDelivery?.version ?? 0,
@@ -1720,25 +1817,27 @@ export async function registerTools({
             ref,
             evidence,
             earlyTerminal,
-            reportedAt: now(),
+            reportedAt: ts,
           },
-        })
-        if (!deliveryPut.ok) {
-          return jsonContent({ ok: false, code: deliveryPut.code, reason: "delivery_record_conflict" })
         }
 
-        // Only terminal reports invoke `finish`; retain `held: true` until safe `release`
         if (isTerminal && task.state === "sent") {
-          const finRes = await pass.apply({
+          const finishCmd = {
             type: "finish",
             id: `finish:${taskId}:${verifiedOutcome}`,
-            now: now(),
+            now: ts,
             taskId,
             state: verifiedOutcome,
             result: { outcome: verifiedOutcome, summary: safeSummary, ref },
+          }
+          const batchRes = await pass.apply({
+            type: "batch",
+            id: `report:${taskId}:${verifiedOutcome}:${existingDelivery?.version ?? 0}`,
+            now: ts,
+            commands: [deliveryCmd, finishCmd],
           })
-          if (!finRes.ok) {
-            return jsonContent({ ok: false, code: finRes.code, reason: "task_finish_failed" })
+          if (!batchRes.ok) {
+            return jsonContent({ ok: false, code: batchRes.code, reason: "delivery_commit_failed" })
           }
           wakeHead(state.policy.headRoot)
           return jsonContent({
@@ -1763,6 +1862,11 @@ export async function registerTools({
               ? "Terminal report recorded; slot eligible for direct release."
               : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
           })
+        }
+
+        const deliveryPut = await pass.apply(deliveryCmd)
+        if (!deliveryPut.ok) {
+          return jsonContent({ ok: false, code: deliveryPut.code, reason: "delivery_record_conflict" })
         }
 
         if (earlyTerminal || verifiedOutcome === "claim-conflict") {

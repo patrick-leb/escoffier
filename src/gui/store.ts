@@ -45,8 +45,13 @@ export interface LocationState {
   error: string | null
   lastErrorAt: number | null
   expandedCards: Set<string>
+  expandedCards: Set<string>
   expandedAutomations: Set<string>
   automationNotice: AutomationNotice | null
+  selectedOrderId: string | null
+  compactDetailOpen: boolean
+  expandedDoneSteps: Set<string>
+  expandedPendingSteps: Set<string>
   compactColumn: CompactColumnFilter
   activeTab: RailPanelTab
   stationFilter: StationFilter
@@ -79,6 +84,7 @@ export interface RailStoreDeps {
 
 const MAX_LOCATIONS_DEFAULT = 16
 const SEARCH_DEBOUNCE_SECONDS = 0.25
+const INVALIDATION_DEBOUNCE_SECONDS = 0.15
 
 function createLocationState(server: string | null, directory: string | null): LocationState {
   return {
@@ -95,8 +101,13 @@ function createLocationState(server: string | null, directory: string | null): L
     error: null,
     lastErrorAt: null,
     expandedCards: new Set<string>(),
+    expandedCards: new Set<string>(),
     expandedAutomations: new Set<string>(),
     automationNotice: null,
+    selectedOrderId: null,
+    compactDetailOpen: false,
+    expandedDoneSteps: new Set<string>(),
+    expandedPendingSteps: new Set<string>(),
     compactColumn: "all",
     activeTab: "board",
     stationFilter: "all",
@@ -125,6 +136,8 @@ export function createRailStore(deps: RailStoreDeps) {
   let activeKey: string | null = null
   let pollHandle: unknown = null
   let debounceHandle: unknown = null
+  let invalidationHandle: unknown = null
+  let refetchAfterCurrent = false
   let focused = true
   let disposed = false
 
@@ -140,6 +153,14 @@ export function createRailStore(deps: RailStoreDeps) {
       deps.cancelTask(debounceHandle)
       debounceHandle = null
     }
+  }
+
+  function cancelInvalidation() {
+    if (invalidationHandle !== null) {
+      deps.cancelTask(invalidationHandle)
+      invalidationHandle = null
+    }
+    refetchAfterCurrent = false
   }
 
   function touchLocation(state: LocationState) {
@@ -206,6 +227,14 @@ export function createRailStore(deps: RailStoreDeps) {
     })
   }
 
+  function settle(state: LocationState, targetKey: string) {
+    scheduleNextPoll(state)
+    if (refetchAfterCurrent && activeKey === targetKey && focused && state.directory) {
+      refetchAfterCurrent = false
+      notifyChanged()
+    }
+  }
+
   async function fetchLocation(state: LocationState): Promise<void> {
     if (disposed || !state.directory) return
 
@@ -255,7 +284,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.lastErrorAt = now()
       state.hasFetched = true
       deps.onChanged()
-      scheduleNextPoll(state)
+      settle(state, targetKey)
       return
     }
 
@@ -276,7 +305,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.error = res.error || `Request failed (${res.status || "network"})`
       state.lastErrorAt = now()
       deps.onChanged()
-      scheduleNextPoll(state)
+      settle(state, targetKey)
       return
     }
 
@@ -289,7 +318,7 @@ export function createRailStore(deps: RailStoreDeps) {
       state.error = normalized.error
       state.lastErrorAt = now()
       deps.onChanged()
-      scheduleNextPoll(state)
+      settle(state, targetKey)
       return
     }
 
@@ -310,7 +339,7 @@ export function createRailStore(deps: RailStoreDeps) {
     state.error = null
     state.lastErrorAt = null
     deps.onChanged()
-    scheduleNextPoll(state)
+    settle(state, targetKey)
   }
 
   function selectLocation(target: LocationTarget): LocationState | null {
@@ -323,6 +352,7 @@ export function createRailStore(deps: RailStoreDeps) {
         activeKey = null
         cancelPoll()
         cancelDebounce()
+        cancelInvalidation()
         deps.onChanged()
       }
       return null
@@ -335,8 +365,10 @@ export function createRailStore(deps: RailStoreDeps) {
 
     if (changedLocation) {
       state.isolatedOrderId = null
+      state.compactDetailOpen = false
       cancelPoll()
       cancelDebounce()
+      cancelInvalidation()
       deps.onChanged()
     }
 
@@ -363,7 +395,31 @@ export function createRailStore(deps: RailStoreDeps) {
     const state = getActiveState()
     if (!state || !state.directory) return Promise.resolve()
     cancelDebounce()
+    cancelInvalidation()
     return fetchLocation(state)
+  }
+
+  function notifyChanged(_event?: { profile?: string; rev?: number | null }) {
+    if (disposed || !focused) return
+    const state = getActiveState()
+    if (!state || !state.directory) return
+    if (state.loading) {
+      refetchAfterCurrent = true
+      return
+    }
+    if (invalidationHandle !== null) return
+    const targetKey = state.key
+    invalidationHandle = deps.scheduleDelay(INVALIDATION_DEBOUNCE_SECONDS, () => {
+      invalidationHandle = null
+      if (disposed || !focused || activeKey !== targetKey) return
+      const current = locations.get(targetKey)
+      if (!current || !current.directory) return
+      if (current.loading) {
+        refetchAfterCurrent = true
+        return
+      }
+      void fetchLocation(current)
+    })
   }
 
   function setQuery(query: string, opts?: { immediate?: boolean }) {
@@ -379,6 +435,7 @@ export function createRailStore(deps: RailStoreDeps) {
     state.attempt += 1
     state.loading = false
     state.error = null
+    state.compactDetailOpen = false
     cancelDebounce()
     deps.onChanged()
 
@@ -438,6 +495,58 @@ export function createRailStore(deps: RailStoreDeps) {
     } else {
       state.expandedCards.add(cardId)
     }
+    deps.onChanged()
+  }
+
+  function selectOrder(orderId: string | null) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    const next = typeof orderId === "string" && orderId.length > 0 ? orderId : null
+    state.selectedOrderId = next
+    state.compactDetailOpen = Boolean(next)
+    deps.onChanged()
+  }
+
+  function closeCompactDetail() {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || !state.compactDetailOpen) return
+    state.compactDetailOpen = false
+    deps.onChanged()
+  }
+
+  function toggleDoneSteps(key: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    if (state.expandedDoneSteps.has(key)) {
+      state.expandedDoneSteps.delete(key)
+    } else {
+      state.expandedDoneSteps.add(key)
+    }
+    deps.onChanged()
+  }
+
+  function togglePendingSteps(key: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    if (state.expandedPendingSteps.has(key)) {
+      state.expandedPendingSteps.delete(key)
+    } else {
+      state.expandedPendingSteps.add(key)
+    }
+    deps.onChanged()
+  }
+
+  function jumpToOrder(orderId: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || !orderId) return
+    state.activeTab = "board"
+    state.selectedOrderId = orderId
+    state.compactDetailOpen = true
     deps.onChanged()
   }
 
@@ -539,10 +648,12 @@ export function createRailStore(deps: RailStoreDeps) {
 
   function setFocused(isFocused: boolean) {
     if (disposed) return
+    const wasFocused = focused
     focused = isFocused
     const state = getActiveState()
     if (!focused) {
       cancelPoll()
+      cancelInvalidation()
       if (state) scheduleStaleRedraw(state)
       return
     }
@@ -550,6 +661,7 @@ export function createRailStore(deps: RailStoreDeps) {
     const autoRefresh =
       state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds
     if (
+      (!wasFocused && !state.loading) ||
       !state.hasFetched ||
       hasPendingQuery(state) ||
       state.error !== null ||
@@ -578,6 +690,7 @@ export function createRailStore(deps: RailStoreDeps) {
     disposed = true
     cancelPoll()
     cancelDebounce()
+    cancelInvalidation()
     locations.clear()
     activeKey = null
   }
@@ -587,12 +700,18 @@ export function createRailStore(deps: RailStoreDeps) {
     getActiveState,
     getStateFor,
     refreshActive,
+    notifyChanged,
     setQuery,
     setMode,
     goToOffset,
     nextPage,
     prevPage,
     toggleCard,
+    selectOrder,
+    closeCompactDetail,
+    toggleDoneSteps,
+    togglePendingSteps,
+    jumpToOrder,
     setCompactColumn,
     setActiveTab,
     setStationFilter,

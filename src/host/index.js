@@ -1,13 +1,15 @@
 import { execFile } from "node:child_process"
 import os from "node:os"
 import { randomUUID } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import * as service from "../service/index.js"
 import * as product from "../product/index.js"
 import { runAdminForge } from "./admin.js"
 import { registerAndVerifyAgents } from "./agents.js"
-import { registerCompactionModelTransform } from "./compaction.js"
+import { registerCompactionModelTransform, registerPreCompactionHook } from "./compaction.js"
+import { handleCompactionEvent } from "./knowledge.js"
 import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { reportProblem } from "./problems.js"
@@ -15,7 +17,7 @@ import { registerRailRpc } from "./rail.js"
 import { createRailPrReader } from "./rail-pr.js"
 import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile, sleepingProjects } from "./settings.js"
 import { registerTools } from "./tools.js"
-import { createWorker } from "./worker.js"
+import { createWorker, wakeScope } from "./worker.js"
 
 export { consentMessage, createSignedConsentVerifier } from "./approval.js"
 export { createGitHubBacklogBinding, preflightBacklogJob } from "./backlog.js"
@@ -57,7 +59,12 @@ export function createEscoffierPlugin(providers) {
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,
           async openPass(options) {
             const mod = await import("../pass/index.js")
-            pass = await mod.openPass(options)
+            pass = await mod.openPass({
+              ...options,
+              onWrite: (cmd, info) => {
+                wakeScope(options.profile, ctx.location?.directory, { cmd, rev: info?.rev })
+              },
+            })
             return pass
           },
         })
@@ -175,7 +182,11 @@ export async function start(ctx, deps = {}) {
   let pass = policy.ok ? deps.pass ?? null : null
   if (policy.ok && deps.openPass) {
     try {
-      pass = await deps.openPass({ file: policy.dbPath, profile: policy.profile })
+      pass = await deps.openPass({
+        file: policy.dbPath,
+        profile: policy.profile,
+        onWrite: (cmd, info) => wakeScope(policy.profile, ctx.location?.directory, { cmd, rev: info?.rev }),
+      })
     } catch (error) {
       pass = null
       await reportProblem({ pass, policy, kitchenHome, now, where: "open-pass", error })
@@ -211,6 +222,22 @@ export async function start(ctx, deps = {}) {
   const compactionRegs = await registerCompactionModelTransform({ ctx, policy, state, registrations })
   registrations.push(...compactionRegs)
 
+  // Register pre-compaction knowledge consolidation hook (never blocks compaction)
+  if (policy.ok && pass) {
+    const preCompactionRegs = await registerPreCompactionHook({
+      ctx,
+      pass,
+      stationIdForSession: async (sessionID) => {
+        const snap = await pass.read().catch(() => null)
+        const binding = snap?.records?.find((r) => r.space === "binding" && r.data?.sessionID === sessionID)
+        return binding?.data?.stationId ?? null
+      },
+      now,
+      onError: (err) => { void reportProblem({ pass, policy, kitchenHome, now, where: "pre-compaction", error: err }) },
+    })
+    registrations.push(...preCompactionRegs)
+  }
+
   if (pass && deps.providers) {
     const jobHandlers = bindProviders({ ctx, state, providers, backlogGh: deps.backlogGh })
     // An unconfigured location must not lease another installation's jobs.
@@ -234,7 +261,10 @@ export async function start(ctx, deps = {}) {
     now,
     kitchenHome,
     workerId,
-    deps,
+    deps: {
+      ...deps,
+      enableSupervisors: deps.enableSupervisors ?? (deps.disableTimer !== true),
+    },
   })
 
   // Register scoped tools (pass_status remains available to Head to inspect disabled/degraded state)
@@ -268,23 +298,70 @@ export async function start(ctx, deps = {}) {
 
   const stopSlack = await subscribeSlack({ ctx, state, providers, worker, now })
 
-  // Subscribe to relevant events as hints only (reconcile on wake/tick)
+  // Subscribe to real OpenCode SDK 2.5.1 events; resubscribe with backoff on overflow/error.
   const eventController = new AbortController()
   let eventLoopPromise = null
   if (policy.ok && pass && ctx?.event?.subscribe && deps.disableEventLoop !== true) {
+    const EVENT_TYPES = [
+      "config.updated",
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+      "session.compaction.ended",
+      "session.compaction.failed",
+    ]
     eventLoopPromise = (async () => {
-      try {
-        for await (const ev of ctx.event.subscribe({
-          types: ["config.updated", "session.idle"],
-          signal: eventController.signal,
-        })) {
-          if (eventController.signal.aborted) break
-          if (ev?.type === "config.updated" || ev?.type === "session.idle") {
+      let backoffMs = 1_000
+      while (!eventController.signal.aborted) {
+        try {
+          for await (const ev of ctx.event.subscribe({
+            types: EVENT_TYPES,
+            signal: eventController.signal,
+          })) {
+            if (eventController.signal.aborted) break
+            backoffMs = 1_000
+            if (ev?.type === "config.updated") {
+              void worker.wake().catch(() => {})
+              continue
+            }
+            const sid = ev?.data?.sessionID ?? ev?.data?.session?.id ?? null
+            if (!sid) continue
+            const snap = await pass.read().catch(() => null)
+            if (!snap) {
+              void worker.wake().catch(() => {})
+              continue
+            }
+            const binding = snap.records?.find((r) => r.space === "binding" && r.data?.sessionID === sid)
+            if (!binding) continue
+            if (ev?.type === "session.compaction.ended" || ev?.type === "session.compaction.failed") {
+              const stationId = binding.data?.stationId ?? null
+              if (stationId) {
+                try {
+                  await handleCompactionEvent({
+                    pass,
+                    ev,
+                    sessionID: sid,
+                    stationId,
+                    now,
+                    memoryWriter: deps.memoryWriter ?? null,
+                  })
+                } catch {}
+              }
+            }
+            if (typeof deps.onSessionEvent === "function") {
+              try { await deps.onSessionEvent(ev, sid) } catch {}
+            }
             void worker.wake().catch(() => {})
           }
+          if (eventController.signal.aborted) break
+        } catch {
+          if (eventController.signal.aborted) break
         }
-      } catch {
-        // Stream aborted during cleanup
+        await sleep(backoffMs, null, { signal: eventController.signal, ref: false }).catch(() => {})
+        backoffMs = Math.min(30_000, backoffMs * 2)
+        if (!eventController.signal.aborted) {
+          void worker.wake().catch(() => {})
+        }
       }
     })()
   }

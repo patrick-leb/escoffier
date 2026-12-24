@@ -7,13 +7,319 @@ import {
   GITHUB_SOURCE_RE,
   JIRA_KEY_RE,
   JIRA_SOURCE_RE,
+  WORKTREE_SPACE,
   isAdminSource,
   isDirectSource,
   isPlainObject,
   isValidSource,
   sanitizeSlug,
 } from "./constants.js"
+import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
 import { isPathInside, safeRealpath } from "./policy.js"
+
+export const worktreeKey = (stationId, source) => `${stationId}:${source}`
+
+const SENSITIVE_BASENAME_RE = /^(?:\.env(?:\..+)?|.*\.pem|.*\.key|id_rsa.*|credentials\.json|secrets?\..*)$/i
+const DISPOSABLE_IGNORED_PREFIXES = ["node_modules", ".next", "dist", "coverage"]
+
+export function isDisallowedSensitivePath(filePath, sensitivePaths = []) {
+  const norm = String(filePath ?? "").replace(/\\/g, "/").replace(/^\.\//, "")
+  if (!norm) return false
+  const base = path.posix.basename(norm)
+  if (SENSITIVE_BASENAME_RE.test(base)) return true
+  if (/(?:^|\/)\.env(?:\.[^/]+)?$/i.test(norm)) return true
+  for (const pattern of Array.isArray(sensitivePaths) ? sensitivePaths : []) {
+    if (typeof pattern !== "string" || !pattern.trim()) continue
+    const clean = pattern.replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/?\*\*$/, "").replace(/\/$/, "")
+    if (!clean) continue
+    if (norm === clean || norm.startsWith(`${clean}/`)) return true
+  }
+  return false
+}
+
+export function isSafeDisposableIgnored(filePath, sensitivePaths = []) {
+  const norm = String(filePath ?? "").replace(/\\/g, "/").replace(/^\.\//, "").replace(/\/$/, "")
+  if (!norm || norm.includes("..") || path.posix.isAbsolute(norm)) return false
+  if (isDisallowedSensitivePath(norm, sensitivePaths)) return false
+  return DISPOSABLE_IGNORED_PREFIXES.some((prefix) => norm === prefix || norm.startsWith(`${prefix}/`))
+}
+
+function defaultRunGit(args) {
+  return execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] })
+}
+
+function defaultRemoveDir(dirPath) {
+  fs.rmSync(dirPath, { recursive: true, force: false })
+}
+
+export async function prepareHostWorktree({
+  pass,
+  stationReg,
+  orderId,
+  nodeId,
+  source,
+  ticket = null,
+  baseBranch = "main",
+  kitchenHome,
+  now = () => Date.now(),
+  runGit = defaultRunGit,
+}) {
+  if (!pass || !stationReg?.id || !stationReg?.root || !source || !kitchenHome) {
+    return { ok: false, reason: "invalid_worktree_args" }
+  }
+  const stationSlug = sanitizeSlug(stationReg.id)
+  const slug = sanitizeSlug(ticket ?? `${orderId ?? "ord"}-${nodeId ?? "n1"}`)
+  if (!stationSlug || !slug) return { ok: false, reason: "invalid_worktree_slug" }
+
+  const worktreesParent = path.join(kitchenHome, "worktrees", stationSlug)
+  fs.mkdirSync(worktreesParent, { recursive: true, mode: 0o700 })
+  const realParent = safeRealpath(worktreesParent) ?? worktreesParent
+  const worktreePath = path.join(realParent, slug)
+  const branch = `chef/${stationSlug}/${slug}`
+
+  if (!isPathInside(realParent, worktreePath)) {
+    return { ok: false, reason: "unsafe_worktree_path", worktreePath }
+  }
+  try {
+    await runGit(["-C", stationReg.root, "worktree", "add", "-b", branch, worktreePath, baseBranch])
+  } catch (err) {
+    return { ok: false, reason: "git_worktree_add_failed", detail: String(err?.message ?? err).slice(0, 200) }
+  }
+
+  let head = null
+  try {
+    head = String(await runGit(["-C", worktreePath, "rev-parse", "HEAD"])).trim() || null
+  } catch {
+    head = null
+  }
+  const ts = now()
+  const key = worktreeKey(stationReg.id, source)
+  const snap = await pass.read()
+  const existing = snap.records.find((r) => r.space === WORKTREE_SPACE && r.key === key)
+  const putRes = await pass.apply({
+    type: "put",
+    id: `worktree:prepare:${key}:${ts}`,
+    now: ts,
+    space: WORKTREE_SPACE,
+    key,
+    version: existing?.version ?? 0,
+    data: {
+      stationId: stationReg.id,
+      orderId: orderId ?? null,
+      nodeId: nodeId ?? null,
+      source,
+      ticket: slug,
+      worktreePath,
+      branch,
+      head,
+      headSha: null,
+      pr: null,
+      internalReviewVerdict: null,
+      sharedAudited: false,
+      humanApproved: false,
+      state: "active",
+      holdReason: null,
+      updatedAt: ts,
+    },
+  })
+  if (!putRes.ok) return { ok: false, reason: "worktree_record_store_failed", code: putRes.code }
+  return { ok: true, worktreePath, branch, head, record: putRes.value }
+}
+
+async function updateWorktreeRecord(pass, record, patch, now, tag) {
+  const prev = record.data ?? {}
+  const next = { ...prev, ...patch }
+  // Skip no-op writes so repeated refused cleanups never trigger Pass onWrite hot loops.
+  if (
+    prev.state === next.state &&
+    (prev.holdReason ?? null) === (next.holdReason ?? null) &&
+    (prev.savedBranch ?? null) === (next.savedBranch ?? null)
+  ) {
+    return record
+  }
+  const ts = now()
+  const res = await pass.apply({
+    type: "put",
+    id: `worktree:${tag}:${record.key}:v${record.version}:${ts}`,
+    now: ts,
+    space: WORKTREE_SPACE,
+    key: record.key,
+    version: record.version,
+    data: { ...next, updatedAt: ts },
+  })
+  return res.ok ? res.value : null
+}
+
+/**
+ * Host-owned non-forcing worktree cleanup backed by `evaluateCleanup`.
+ * Permits deleting only pure disposable ignored dirs (e.g. `node_modules`) AFTER
+ * `evaluateCleanup` approves cleanup, holds on `.env*` / sensitive paths / dirty files,
+ * and NEVER invokes `git worktree remove --force`.
+ */
+export async function cleanupHostWorktree({
+  pass,
+  stationReg,
+  worktreeRecord,
+  manifest = null,
+  kitchenHome,
+  now = () => Date.now(),
+  delivered = true,
+  activeCooks = 0,
+  inspectWorktree = null,
+  runGit = defaultRunGit,
+  removeIgnoredDir = defaultRemoveDir,
+}) {
+  if (!pass || !stationReg?.id || !worktreeRecord?.data || !kitchenHome) {
+    return { ok: false, reason: "invalid_cleanup_args" }
+  }
+  const data = worktreeRecord.data
+  const worktreePath = data.worktreePath
+  const expectedParent = safeRealpath(path.join(kitchenHome, "worktrees")) ?? path.join(kitchenHome, "worktrees")
+  const sensitivePaths = manifest?.sensitivePaths ?? []
+
+  const inspector = typeof inspectWorktree === "function"
+    ? inspectWorktree
+    : createWorktreeInspector({
+        run: async (_cmd, args) => String(await runGit(args)),
+        exists: (p) => fs.existsSync(p),
+        realpath: (p) => fs.realpathSync(p),
+        countActiveCooks: () => activeCooks,
+      })
+
+  const rawObserved = await inspector(worktreePath)
+  let observedForDecision = rawObserved
+  let disposableTopDirs = []
+
+  if (
+    rawObserved?.verified &&
+    rawObserved.exists === true &&
+    Array.isArray(rawObserved.ignoredFiles) &&
+    rawObserved.ignoredFiles.length > 0
+  ) {
+    const blocked = rawObserved.ignoredFiles.filter((f) => !isSafeDisposableIgnored(f, sensitivePaths))
+    if (blocked.length > 0) {
+      const holdReason = isDisallowedSensitivePath(blocked[0], sensitivePaths)
+        ? "sensitive_ignored_file"
+        : "dirty_ignored_file"
+      await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason }, now, "hold")
+      return { ok: false, action: "refuse", holdReason, blocked }
+    }
+    disposableTopDirs = [...new Set(
+      rawObserved.ignoredFiles
+        .map((f) => String(f).replace(/^\.\//, "").split("/")[0])
+        .filter((name) => DISPOSABLE_IGNORED_PREFIXES.includes(name)),
+    )]
+    observedForDecision = { ...rawObserved, ignoredFiles: [] }
+  }
+
+  const decision = evaluateCleanup({
+    station: manifest ?? stationReg,
+    expected: {
+      delivered,
+      worktreePath,
+      registeredRoot: expectedParent,
+      branch: data.branch,
+      head: data.head,
+    },
+    observed: observedForDecision,
+    capabilities: { nonForcingCleanupSupported: true },
+  })
+
+  if (decision.action === "release") {
+    const updated = await updateWorktreeRecord(pass, worktreeRecord, { state: "cleaned", holdReason: null }, now, "clean")
+    return { ok: true, action: "release", alreadyAbsent: true, record: updated }
+  }
+  if (decision.action !== "cleanup") {
+    const holdReason = decision.reasons?.[0] ?? "cleanup_refused"
+    await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason }, now, "hold")
+    return { ok: false, action: decision.action, holdReason, reasons: decision.reasons ?? [] }
+  }
+
+  // Only remove disposable ignored dirs AFTER evaluateCleanup approved cleanup.
+  if (disposableTopDirs.length > 0) {
+    const realTree = safeRealpath(worktreePath)
+    if (!realTree || !isPathInside(expectedParent, realTree)) {
+      await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason: "outside_registered_root" }, now, "hold")
+      return { ok: false, action: "refuse", holdReason: "outside_registered_root" }
+    }
+    for (const dirName of disposableTopDirs) {
+      const target = path.join(realTree, dirName)
+      if (!isPathInside(realTree, target)) continue
+      const st = lstatSafe(target)
+      if (st.exists && !st.stat.isSymbolicLink()) {
+        await removeIgnoredDir(target)
+      }
+    }
+  }
+
+  try {
+    // NEVER pass --force!
+    await runGit(["-C", stationReg.root, "worktree", "remove", worktreePath])
+  } catch (err) {
+    const holdReason = "git_worktree_remove_failed"
+    await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason }, now, "hold")
+    return { ok: false, action: "refuse", holdReason, detail: String(err?.message ?? err).slice(0, 200) }
+  }
+
+  const updated = await updateWorktreeRecord(pass, worktreeRecord, { state: "cleaned", holdReason: null }, now, "clean")
+  return { ok: true, action: "cleanup", record: updated }
+}
+
+/**
+ * Saves dirty work from a failed run onto the worktree's isolated feature branch
+ * and pushes it so work is preserved before holding. Refuses protected branches,
+ * mismatched HEAD branches, and sensitive paths.
+ */
+export async function saveDirtyWorktreeBranch({
+  pass,
+  stationReg,
+  worktreeRecord,
+  baseBranch = "main",
+  sensitivePaths = [],
+  now = () => Date.now(),
+  runGit = defaultRunGit,
+}) {
+  const data = worktreeRecord?.data
+  if (!pass || !stationReg?.id || !data?.worktreePath || !data?.branch) {
+    return { ok: false, reason: "invalid_save_args" }
+  }
+  if (["main", "master", baseBranch].includes(data.branch)) {
+    return { ok: false, reason: "protected_branch_refused" }
+  }
+  try {
+    const currentBranch = String(await runGit(["-C", data.worktreePath, "rev-parse", "--abbrev-ref", "HEAD"])).trim()
+    if (currentBranch && currentBranch !== "HEAD" && currentBranch !== data.branch) {
+      await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason: "branch_mismatch" }, now, "save-fail")
+      return { ok: false, pushed: false, reason: "branch_mismatch", expectedBranch: data.branch, currentBranch }
+    }
+    const statusRaw = String(await runGit(["-C", data.worktreePath, "status", "--porcelain=v1", "-uall"]))
+    const dirtyLines = statusRaw.split("\n").filter((l) => l.trim().length > 0)
+    for (const line of dirtyLines) {
+      const filePart = line.slice(3).trim()
+      const candidates = filePart.includes(" -> ") ? filePart.split(" -> ") : [filePart]
+      if (candidates.some((p) => isDisallowedSensitivePath(p, sensitivePaths))) {
+        await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason: "dirty_sensitive_file" }, now, "save-fail")
+        return { ok: false, pushed: false, reason: "dirty_sensitive_file", branch: data.branch }
+      }
+    }
+    await runGit(["-C", data.worktreePath, "add", "-A"])
+    if (dirtyLines.length > 0) {
+      await runGit(["-C", data.worktreePath, "commit", "-m", `chore(wip): save failed worktree ${data.ticket ?? data.branch}`])
+    }
+    await runGit(["-C", data.worktreePath, "push", "-u", "origin", data.branch])
+  } catch (err) {
+    await updateWorktreeRecord(pass, worktreeRecord, { state: "held", holdReason: "dirty_save_failed" }, now, "save-fail")
+    return { ok: false, pushed: false, branch: data.branch, detail: String(err?.message ?? err).slice(0, 200) }
+  }
+  const updated = await updateWorktreeRecord(
+    pass,
+    worktreeRecord,
+    { state: "held", savedBranch: data.branch, holdReason: "failed_dirty_work_saved" },
+    now,
+    "saved",
+  )
+  return { ok: true, pushed: true, branch: data.branch, record: updated }
+}
 
 export function getStationBoardPath(stationId, kitchenHome) {
   return path.join(kitchenHome, "state", sanitizeSlug(stationId), "board.json")
@@ -96,23 +402,48 @@ export function collectStationOccupancy({
   records,
   readBoard = readBoardReadOnly,
 }) {
+  const occupied = []
+  const seenSources = new Set()
+  const entriesBySource = new Map()
+  const passManagedSources = new Set()
+  const passWorktreeRecords = new Map()
+
+  for (const rec of records || []) {
+    if (rec?.space !== WORKTREE_SPACE || rec?.data?.stationId !== stationReg.id) continue
+    const source = rec.data.source
+    if (typeof source !== "string" || !isValidSource(source)) continue
+    passManagedSources.add(source)
+    passWorktreeRecords.set(source, rec)
+    if (rec.data.state === "active" || rec.data.state === "held") {
+      if (seenSources.has(source)) {
+        return { ok: false, reason: "duplicate_board_source_collision", source, stationId: stationReg.id }
+      }
+      seenSources.add(source)
+      occupied.push(source)
+      entriesBySource.set(source, {
+        ticket: rec.data.ticket ?? rec.data.orderId ?? source,
+        entry: rec.data,
+        fromPass: true,
+        record: rec,
+      })
+    }
+  }
+
   const loaded = readBoard(stationReg.id, kitchenHome)
   if (!loaded.ok) return loaded
 
   const persistedTicketRecords = new Map()
-  for (const rec of records) {
+  for (const rec of records || []) {
     if (rec.space === "ticket" && typeof rec.key === "string" && typeof rec.data?.source === "string") {
       persistedTicketRecords.set(rec.key, rec.data.source)
     }
   }
 
-  const occupied = []
-  const seenSources = new Set()
-  const entriesBySource = new Map()
-
   for (const [ticket, entry] of Object.entries(loaded.board.active)) {
     const resolved = resolveBoardTicketSource(ticket, stationReg, persistedTicketRecords, profile)
     if (!resolved.ok) return resolved
+    // Authoritative Pass worktree record exists for this source: ignore legacy board.json entry.
+    if (passManagedSources.has(resolved.source)) continue
     if (!isValidSource(resolved.source)) {
       return { ok: false, reason: "invalid_resolved_board_source", ticket, source: resolved.source }
     }
@@ -129,6 +460,7 @@ export function collectStationOccupancy({
     missing: Boolean(loaded.missing),
     occupied,
     entriesBySource,
+    passWorktreeRecords,
     board: loaded.board,
   }
 }

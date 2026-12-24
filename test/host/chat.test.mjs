@@ -15,14 +15,10 @@ async function registerHead(profile = "home", { memory = false } = {}) {
 test("Head Chef treats unrelated questions as conversation, not work orders", async () => {
   const { head } = await registerHead("home")
   assert.equal(head.mode, "primary")
-  assert.match(head.system, /Answer general questions directly as ordinary conversation, even when unrelated/)
-  assert.match(head.system, /Unless the user clearly requests the action, do not create an order, call pass_\* tools, write to memory, or dispatch a station/)
-  assert.match(head.system, /unavailable tools to verify current facts, say what you cannot verify/)
-  // Such a line in a brief beats the station's own landing rule, so finished work stayed open.
-  assert.match(head.system, /never write in a brief that the work must not be merged .* unless the user asked for that/)
-  assert.match(head.system, /By default across all profiles \(Home and Work\) when no custom verifyConsent wrapper is installed/)
-  assert.match(head.system, /dispatch, schedule, and settings proposals proceed directly once validated and atomically consumed/)
-  assert.match(head.system, /when an operator installs a custom verifyConsent wrapper, all dispatch, schedule, and settings changes require explicit verified human consent/)
+  assert.match(head.system, /Answer general questions directly; do not create orders, call pass_\* tools, write to memory, or dispatch stations unless the user asks/)
+  assert.match(head.system, /typed mode and optional landing on pass_plan/)
+  assert.match(head.system, /landing: "pull-request"/)
+  assert.match(head.system, /By default proposals proceed once validated; when verifyConsent is installed, explicit verified human consent is required/)
   assert.match(head.system, /pass_register_project/)
   assert.match(head.system, /Never guess what 'this repo' means at HQ/)
   assert.match(head.system, /observe-mode metadata only/)
@@ -33,7 +29,7 @@ test("Head Chef chat retains deny-by-default permissions and command isolation",
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_register_project"]
+    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_knowledge", "pass_register_project"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "escoffier_consent", resource: "*", effect: "ask" },
     { action: "escoffier_register_project", resource: "*", effect: "ask" },
@@ -52,7 +48,7 @@ test("Head Chef on Work HQ does not grant pass_register_project or Home registra
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover"]
+    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_recover", "pass_knowledge"]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "escoffier_consent", resource: "*", effect: "ask" },
   ])

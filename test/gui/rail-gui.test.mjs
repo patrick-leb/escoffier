@@ -137,7 +137,7 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
   const collapsedTree = sidebarSpec.render(view, { server: "local", directory: "/work/orchard" })
   assert.equal(findByKey(collapsedTree, "escoffier-rail-sidebar-collapsible").props.open, false)
 
-  // Full 3-column desktop Kanban render
+  // Calm Option A desktop master-detail layout (Triage List + Order Inspector)
   const panelTree = panelSpec.render(view, {
     sessionId: "s1",
     directory: "/work/orchard",
@@ -147,10 +147,11 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
     height: 720,
   })
 
-  assert.ok(findByKey(panelTree, "rail-kanban-board"))
-  assert.ok(findByKey(panelTree, "rail-col-orders"))
-  assert.ok(findByKey(panelTree, "rail-col-cooking"))
-  assert.ok(findByKey(panelTree, "rail-col-served"))
+  assert.ok(findByKey(panelTree, "rail-split-board"))
+  assert.ok(findByKey(panelTree, "rail-triage-list"))
+  assert.ok(findByKey(panelTree, "rail-inspector"))
+  assert.equal(findByKey(panelTree, "rail-inspector-back"), null)
+  assert.equal(findByKey(panelTree, "rail-section-queued"), null)
 
   const panelTexts = collectText(panelTree)
   const hasText = (needle) => panelTexts.some((t) => t.includes(needle))
@@ -158,27 +159,38 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
   assert.ok(hasText("awaiting approval"))
   assert.ok(hasText("Approval"))
   assert.ok(hasText("ORD-2"))
-  assert.ok(hasText("blocked-ci"))
   assert.ok(hasText("ORD-3"))
   assert.ok(hasText("served"))
 
-  // Approval card uses warning border highlight
-  const approvalCard = findByKey(panelTree, "rail-card-ORD-1::n1")
-  assert.equal(approvalCard.props.border, "status-warning")
+  // Approval row uses warning border highlight and flat rows stay borderless otherwise
+  const approvalRow = findByKey(panelTree, "rail-order-row-ORD-1")
+  assert.equal(approvalRow.props.border, "status-warning")
+  const servedRow = findByKey(panelTree, "rail-order-row-ORD-3")
+  assert.equal(servedRow.props.borderWidth, 0)
 
-  // Each node renders independently in its own lane: ORD-2/n1 (done) in served, ORD-2/n2 (blocked-ci) in orders
-  assert.ok(findByKey(findByKey(panelTree, "rail-col-served"), "rail-card-ORD-2::n1"))
-  assert.ok(findByKey(findByKey(panelTree, "rail-col-orders"), "rail-card-ORD-2::n2"))
-  const ord2n1Texts = collectText(findByKey(panelTree, "rail-card-ORD-2::n1"))
-  const ord2n2Texts = collectText(findByKey(panelTree, "rail-card-ORD-2::n2"))
+  // Selecting ORD-2 updates the Order Inspector with its vertical task timeline (n1 done, n2 blocked-ci)
+  findByKey(panelTree, "rail-order-row-ORD-2").props.onPress({})
+  const ord2Tree = panelSpec.render(view, {
+    sessionId: "s1",
+    directory: "/work/orchard",
+    active: true,
+    placement: "side",
+    width: 900,
+    height: 720,
+  })
+  const inspector = findByKey(ord2Tree, "rail-inspector")
+  assert.ok(findByKey(inspector, "rail-task-ORD-2::n1"))
+  assert.ok(findByKey(inspector, "rail-task-ORD-2::n2"))
+  const ord2n1Texts = collectText(findByKey(inspector, "rail-task-ORD-2::n1"))
+  const ord2n2Texts = collectText(findByKey(inspector, "rail-task-ORD-2::n2"))
   assert.ok(ord2n1Texts.some((t) => t.includes("n1")))
   assert.ok(ord2n1Texts.includes("served"))
   assert.ok(ord2n2Texts.some((t) => t.includes("n2")))
   assert.ok(ord2n2Texts.includes("blocked-ci"))
-  assert.ok(ord2n2Texts.includes("1/2 done · 1 blocked"))
+  assert.ok(collectText(inspector).some((t) => t.includes("1 of 2 tasks done · 1 blocked")))
 
   // Read-only guarantee: no Approve / Dispatch / Cancel / Reject buttons exist
-  const buttons = findAll(panelTree, (n) => n.type === "button")
+  const buttons = findAll(ord2Tree, (n) => n.type === "button")
   for (const btn of buttons) {
     assert.doesNotMatch(
       String(btn.props.text ?? ""),
@@ -186,8 +198,8 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
     )
   }
 
-  // Responsive compact mode (< 660px) renders compact column filter
-  const compactTree = panelSpec.render(view, {
+  // Responsive compact mode (< 660px): since ORD-2 is selected, Back returns to list and clicking re-opens detail
+  const compactDetail = panelSpec.render(view, {
     sessionId: "s1",
     directory: "/work/orchard",
     active: true,
@@ -195,11 +207,12 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
     width: 480,
     height: 720,
   })
-  assert.ok(findByKey(compactTree, "rail-compact-board"))
-  const compactFilter = findByKey(compactTree, "rail-compact-filter")
-  assert.ok(compactFilter)
-  compactFilter.props.onChange({ value: "cooking" })
-  const filteredCompact = panelSpec.render(view, {
+  assert.ok(findByKey(compactDetail, "rail-compact-detail"))
+  assert.ok(findByKey(compactDetail, "rail-inspector"))
+  const backBtn = findByKey(compactDetail, "rail-inspector-back")
+  assert.ok(backBtn)
+  backBtn.props.onPress({})
+  const backToList = panelSpec.render(view, {
     sessionId: "s1",
     directory: "/work/orchard",
     active: true,
@@ -207,9 +220,19 @@ test("renders collapsible sidebar summary, 3-column Kanban, expandable nodes, an
     width: 480,
     height: 720,
   })
-  assert.equal(findByKey(filteredCompact, "rail-col-orders"), null)
-  assert.ok(findByKey(filteredCompact, "rail-col-cooking"))
-  assert.equal(findByKey(filteredCompact, "rail-col-served"), null)
+  assert.ok(findByKey(backToList, "rail-compact-board"))
+  assert.equal(findByKey(backToList, "rail-inspector"), null)
+  findByKey(backToList, "rail-order-row-ORD-2").props.onPress({})
+  const reopenedDetail = panelSpec.render(view, {
+    sessionId: "s1",
+    directory: "/work/orchard",
+    active: true,
+    placement: "side",
+    width: 480,
+    height: 720,
+  })
+  assert.ok(findByKey(reopenedDetail, "rail-compact-detail"))
+  assert.ok(findByKey(reopenedDetail, "rail-inspector"))
 
   host.dispose()
 })
@@ -534,7 +557,7 @@ test("respects display settings, disables polling at autoRefreshSeconds=0, handl
   const texts = collectText(readyTree)
   assert.equal(texts.includes("Approval"), false)
   assert.equal(texts.some((t) => t.includes("head-chef")), false)
-  assert.equal(findByKey(readyTree, "rail-card-ORD-1::n1").props.border, "border-weak")
+  assert.equal(findByKey(readyTree, "rail-order-row-ORD-1").props.borderWidth, 0)
 
   host.dispose()
 })
@@ -1232,10 +1255,16 @@ test("renders live Stations view with ALL registered stations (idle + active), c
   assert.ok(findByKey(unknownStations, "rail-stations-unknown"))
   assert.ok(collectText(unknownStations).includes("Station inventory unknown"))
 
+  // Clicking an active assignment on Stations jumps straight to that order on the Board Inspector
+  findByKey(wideStations, "rail-station-assignment-core-ORD-10-n1").props.onPress({})
+  const jumpedBoard = renderPanel(900)
+  assert.ok(findByKey(jumpedBoard, "rail-split-board"))
+  findByKey(jumpedBoard, "rail-view-tabs").props.onChange({ value: "stations" })
+
   // Switching back to Board tab preserves previous search query "ORD-1"
   findByKey(unknownStations, "rail-view-tabs").props.onChange({ value: "board" })
   const backToBoard = renderPanel(900)
-  assert.ok(findByKey(backToBoard, "rail-kanban-board"))
+  assert.ok(findByKey(backToBoard, "rail-split-board"))
   assert.equal(searchEditor.Text(), "ORD-1")
 
   host.dispose()
@@ -1338,7 +1367,7 @@ test("Stations tab isolates Home and Work station inventories and per-location t
     width: 900,
     height: 700,
   })
-  assert.ok(findByKey(homeBoard, "rail-kanban-board"))
+  assert.ok(findByKey(homeBoard, "rail-split-board"))
   findByKey(homeBoard, "rail-view-tabs").props.onChange({ value: "stations" })
 
   const homeStations = panelSpec.render(view, {
@@ -1649,7 +1678,7 @@ test("regression: unwraps { output } RPC envelope for valid snapshots and surfac
     height: 700,
   })
   assert.equal(findByKey(validTree, "rail-error"), null)
-  assert.ok(findByKey(validTree, "rail-kanban-board"))
+  assert.ok(findByKey(validTree, "rail-split-board"))
   const validTexts = collectText(validTree)
   assert.ok(validTexts.some((t) => t.includes("ORD-1")))
   assert.ok(validTexts.some((t) => t.includes("ORD-2")))
@@ -1710,9 +1739,12 @@ test("shows unpicked work as waiting for a cook and silent work as having no new
     sessionId: "s1", directory: "/home/kit", active: true, placement: "side", width: 900, height: 700,
   })
 
-  const badges = findAll(findByKey(render(), "rail-card-ORD-QUIET::n1"), (n) => n.type === "badge").map((n) => n.props)
-  assert.ok(badges.some((b) => b.text === quiet && b.variant === "warning"))
-  assert.ok(collectText(findByKey(render(), "rail-card-ORD-WAIT::n1")).includes("waiting for a cook"))
+  assert.ok(collectText(findByKey(render(), "rail-order-row-ORD-QUIET")).includes(quiet))
+  assert.ok(collectText(findByKey(render(), "rail-order-row-ORD-WAIT")).includes("waiting for a cook"))
+  const quietRow = findByKey(render(), "rail-order-row-ORD-QUIET")
+  quietRow.props.onPress({})
+  const quietInspectorTexts = collectText(findByKey(render(), "rail-inspector"))
+  assert.ok(quietInspectorTexts.some((t) => t.includes(quiet)))
 
   store.setActiveTab("stations")
   const row = (id) => collectText(findByKey(render(), `rail-station-assignment-core-${id}-n1`))

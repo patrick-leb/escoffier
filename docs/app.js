@@ -34,7 +34,7 @@
       summary:
         "Your conversational entry point at headRoot. Head Chef reads Pass status, prepares briefings, saves proposed orders, and can also just chat without creating an order.",
       can: [
-        "Call closed-schema tools: pass_status, pass_briefing, pass_plan, pass_dispatch, pass_schedule.",
+        "Call closed-schema tools: pass_status, pass_briefing, pass_plan, pass_dispatch, pass_schedule, pass_settings, pass_recover, pass_knowledge (plus pass_register_project on Home HQ).",
         "Answer ordinary conversation directly without touching repositories."
       ],
       cannot: [
@@ -101,7 +101,7 @@
       badge: "Local SQLite Ledger",
       title: "The Pass (pass.sqlite)",
       summary:
-        "The single durable local ledger living alongside your private policy. It records orders, dependency graphs, slot reservations, task leases, and pending decisions.",
+        "The single durable local ledger living alongside your private policy. It records orders, dependency graphs, slot reservations, task leases, worktrees, station knowledge, and pending decisions, waking live workers via onWrite and a single deadline timer.",
       can: [
         "Prevent double-booking: a station with two slots counts an active ticket once across board and Pass.",
         "Preserve progress across restarts and /reload without replaying side effects.",
@@ -123,11 +123,11 @@
       badge: "Escoffier 0.4 · Read-Only",
       title: "The Rail",
       summary:
-        "A thin read-only Kanban board (Orders, Cooking, Served) and live Stations view in OpenCode Desktop (experimental GUI) and OpenCode Terminal (/rail plus sidebar) powered by escoffier.rail RPC.",
+        "A thin read-only Rail over escoffier.rail RPC: calm master-detail triage list + inspector in OpenCode Desktop (with Stations & Automations tabs) and 3-column Kanban in Terminal (/rail plus sidebar), updated via changed push events.",
       can: [
-        "Display live active orders, failures (kept visible in Cooking), and searchable history (*).",
-        "Inspect registered Stations, capacity slots, and Pass reservation occupancy (cooking, queued, held, blocked, or Pass idle).",
-        "Highlight cards awaiting approval and fail closed on policy or location mismatch with server-rpc capability only."
+        "Display live active orders, failures (kept visible in Orders/Cooking), open human decisions, hold reasons, and searchable history (*).",
+        "Inspect registered Stations, supervisor telemetry, pending knowledge count, capacity slots, and Pass occupancy.",
+        "Inspect Automations status, history, and highlight cards awaiting approval (server-rpc capability only)."
       ],
       cannot: [
         "Zero approvals and zero actions—viewing or clicking a card or station never dispatches or mutates state.",

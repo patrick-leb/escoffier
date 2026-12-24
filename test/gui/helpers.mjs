@@ -132,7 +132,7 @@ const ICONS = ["archive", "checklist", "chevron-down", "chevron-left", "chevron-
 function checkStyle({ weight, icon, ...props }) {
   if (weight !== undefined && !WEIGHTS.includes(weight)) throw new Error(`unknown weight ${weight}`)
   if (icon !== undefined && !ICONS.includes(icon)) throw new Error(`unknown icon ${icon}`)
-  for (const name of ["color", "bg", "border"]) {
+  for (const name of ["color", "bg", "border", "fill"]) {
     if (typeof props[name] === "string" && !props[name].startsWith("#") && !COLOR.test(props[name])) {
       throw new Error(`unknown ${name} ${props[name]}`)
     }

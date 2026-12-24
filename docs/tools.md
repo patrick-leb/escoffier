@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers twelve tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers fourteen tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -69,7 +69,7 @@ With `landing` set to `merge`, a build order is done when its change is on the b
 4. It reports done again. The host accepts it only when GitHub shows the reviewed commit's pull request as merged.
 
 - **Sensitive files:** a change that touches the station's `sensitivePaths` stops at the open pull request, for you to merge. If a pull request is already merged, `pass_report` always checks `sensitivePaths` strictly—even when `landing` is `pull-request`.
-- **Bound at dispatch:** each node's landing policy is written once in Pass (`space: "landing"`, keyed by `dispatch:<orderId>:<nodeId>`). Effective landing is the intersection of that bound value, the station's current `landing` rule, and any explicit no-merge or PR-only restriction in the brief (phrases like `"no merge conflicts"` do not restrict landing). Switching a station to `merge` mid-order never broadens an order already dispatched as `pull-request`, and switching to `pull-request` always narrows it. Legacy orders without a `landing` record fail closed to `pull-request` (never `ready_to_land`).
+- **Bound at dispatch:** each node's landing policy is written once in Pass (`space: "landing"`, keyed by `dispatch:<orderId>:<nodeId>`). Effective landing is the intersection of that bound value and the station's current `landing` rule. Pass optional typed `landing: "pull-request"` on a `pass_plan` node (or product-route form) to narrow a `merge`-enabled station monotonically; `landing: "merge"` never broadens a `pull-request` station. Legacy orders without a `landing` record fail closed to `pull-request` (never `ready_to_land`).
 - **Outside the merge button:** GitHub marks a pull request as merged when its commits reach the base branch. A process that rewrites commits (rebase or squash) outside GitHub leaves it open, so the order cannot finish as done.
 - **Settings in your shell profile:** cooks do not load it. If a command needs variables from `~/.zshrc`, say so in the notes, for example “run it with `zsh -ic '…'`”.
 
@@ -92,7 +92,7 @@ With `landing` set to `merge`, a build order is done when its change is on the b
 }
 ```
 
-Each node's source sets its **mode**:
+Each node sets its **mode** via explicit `source` prefix or typed `mode` (`"build"`, `"report"`, or `"admin"`) and optional `landing` (`"pull-request"` or `"merge"` for build nodes):
 
 | Source | Mode | Finishes with |
 |---|---|---|
@@ -188,6 +188,7 @@ Head Chef adds these only when you asked for that kind of change. They are part 
 - **`cancel`** works on a `waiting` or in-flight (`reserved`) node. The node becomes `failed` with the reason `cancelled`, and later nodes stay blocked.
 - **`retry`** works on an in-flight or `failed` node. The node goes back to `waiting` and gets a new task, `dispatch:o1:n1#2`. A late report for the old task is refused. If the station's bound session is missing or runs another agent, the station binds a new one. It never adopts a session by its title.
 - **`dismiss`** works on a `failed` node and hides its whole order from the live board and from briefings. Nothing is deleted: the order, its reason and its reports stay in `pass_status` and in the board's **History**. It is refused while other work in the order is active or a slot is still held. A retry brings the order back.
+- **`answer`** resolves a pending `human_decision` record in Pass (`space: "decision"`). Pass `action: "answer"`, `decisionId`, and `answer` (exact keys only; Head Chef only). It settles the decision via `advancesDecision` and notifies the station supervisor without forwarding raw answer text.
 
 It follows the same rule as dispatch: no separate prompt by default, and independent consent when `verifyConsent` is installed. Before a cancel or retry changes the node, it interrupts the old cook and its subagents and checks that they are idle. It never deletes a worktree. A cancelled node keeps its slot until the [verified release](recovery.md#no-free-slots); a retry is refused while earlier work may still exist. See [each refusal and what to do](recovery.md#cancel-or-retry-a-stuck-order).
 
@@ -232,6 +233,10 @@ For an admin order, `outcome` is `done` or `failed` and `ref` is `null`. The evi
 The host builds every GitHub request itself, reads each item back, and answers with `counts` and `items`. An empty list shows the receipts so far. There is no field for a repository, a URL or a command.
 
 **`pass_progress`** shows the cook's plan as a checklist on [The Rail](rail.md#progress-checklist). It takes `taskId` and `steps`, a list of 1–12 `{ "text", "status" }` items. `text` is one plain line of up to 80 characters; `status` is `pending`, `in_progress` (at most one) or `completed`. Each call replaces the whole list, and an identical list changes nothing. It has the same caller checks as `pass_report`, refuses an attempt that was replaced by a retry, and can never change the state of an order or task.
+
+**`pass_knowledge`** lets Head Chef inspect and maintain one capped, secret-scrubbed knowledge record per station (`space: "knowledge"`). It requires `action` (`"list"`, `"correct"`, or `"forget"`) and `stationId`. Optional fields are `scope`, `query`, `limit`, `entryId`, `text`, `userDecision`, `kind`, and `topic`. Corrections preserve provenance and use compare-and-swap retries; `userDecision: true` entries are protected from automatic compaction overwrites.
+
+**`pass_escalate`** lets a bound station or supervisor session (or Head Chef at `headRoot`) open a pending `human_decision` record in Pass (`space: "decision"`). It requires `reason` and accepts optional `orderId`, `nodeId`, `taskId`, `stationId`, and `summary`. It never grants approval automatically; Head Chef resolves pending human decisions via `pass_recover` with `action: "answer"`.
 
 **`pass_intake_report`** requires the bound Work `aboyeur-jira` session and an active local agent run:
 

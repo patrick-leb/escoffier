@@ -77,6 +77,36 @@ const PROGRESS_SCHEMA = {
 
 // Optional on the wire: older servers do not send it, and older clients ignore it.
 const NULLABLE_NONNEG_INT = { anyOf: [{ type: "integer", minimum: 0 }, { type: "null" }] }
+const NULLABLE_HOLD_REASON = { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] }
+
+const SUPERVISOR_SCHEMA = closed({
+  status: { type: "string", maxLength: 32 },
+  lastSeenAt: NULLABLE_NUMBER,
+  lastEventAt: NULLABLE_NUMBER,
+  estimatedTokens: NULLABLE_NONNEG_INT,
+  compactions: { type: "integer", minimum: 0 },
+  lastError: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+  knowledgePending: { type: "integer", minimum: 0 },
+})
+
+const DECISION_OPTION_SCHEMA = closed({
+  id: { type: "string", maxLength: 64 },
+  label: { type: "string", maxLength: 80 },
+})
+
+const DECISIONS_SCHEMA = {
+  type: "array",
+  maxItems: 50,
+  items: closed({
+    id: { type: "string", maxLength: 128 },
+    stationId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    question: { type: "string", maxLength: 200 },
+    options: { type: "array", maxItems: 8, items: DECISION_OPTION_SCHEMA },
+    createdAt: NULLABLE_NUMBER,
+    reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+  }),
+}
 const AUTOMATION_SKIPS_SCHEMA = closed({
   pull_request: { type: "integer", minimum: 0 },
   assigned: { type: "integer", minimum: 0 },
@@ -253,6 +283,7 @@ export const RailRpc = Rpc.define({
                 startedAt: NULLABLE_NUMBER,
                 needsApproval: { type: "boolean" },
                 blocked: { type: "boolean" },
+                holdReason: NULLABLE_HOLD_REASON,
                 nodes: {
                   type: "array",
                   items: {
@@ -261,6 +292,7 @@ export const RailRpc = Rpc.define({
                       id: { type: "string" },
                       station: { type: "string" },
                       state: { type: "string" },
+                      holdReason: NULLABLE_HOLD_REASON,
                       progress: PROGRESS_SCHEMA,
                       lane: { type: "string", enum: ["orders", "cooking", "served"] },
                       phase: { type: "string" },
@@ -337,6 +369,7 @@ export const RailRpc = Rpc.define({
                     additionalProperties: false,
                   },
                 },
+                supervisor: SUPERVISOR_SCHEMA,
               },
               required: [
                 "id",
@@ -353,6 +386,7 @@ export const RailRpc = Rpc.define({
             },
           },
           automations: AUTOMATIONS_SCHEMA,
+          decisions: DECISIONS_SCHEMA,
         },
         required: ["asOf", "settings", "counts", "total", "cards", "stations"],
         additionalProperties: false,
@@ -364,5 +398,17 @@ export const RailRpc = Rpc.define({
       },
     },
   },
-  events: {},
+  events: {
+    changed: {
+      schema: {
+        type: "object",
+        properties: {
+          profile: { type: "string", maxLength: 32 },
+          rev: NULLABLE_NONNEG_INT,
+        },
+        required: ["profile", "rev"],
+        additionalProperties: false,
+      },
+    },
+  },
 })

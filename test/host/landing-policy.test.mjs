@@ -5,7 +5,6 @@ import test from "node:test"
 import { start } from "../../src/host/index.js"
 import {
   LANDING_SPACE,
-  briefForbidsLanding,
   computeEffectiveLanding,
   landingKey,
   recordNodeLanding,
@@ -165,31 +164,44 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true, wra
   }
 }
 
-test("briefForbidsLanding matches explicit no-merge/PR-only instructions without false positives", () => {
-  assert.equal(briefForbidsLanding("Checked PR only; no merge."), true)
-  assert.equal(briefForbidsLanding("Open a PR-only fix"), true)
-  assert.equal(briefForbidsLanding("Deliver as pull request only"), true)
-  assert.equal(briefForbidsLanding("Do not merge this change"), true)
-  assert.equal(briefForbidsLanding("Don't merge yet"), true)
-  assert.equal(briefForbidsLanding("Don’t merge yet"), true)
-  assert.equal(briefForbidsLanding("Never merge directly"), true)
-  assert.equal(briefForbidsLanding("Stop without merging"), true)
-  assert.equal(briefForbidsLanding("No merging allowed"), true)
-  assert.equal(briefForbidsLanding("Do not auto-merge this PR"), true)
-  assert.equal(briefForbidsLanding("Don't auto-merge"), true)
-  assert.equal(briefForbidsLanding("No auto-merge please"), true)
-  assert.equal(briefForbidsLanding("Do not land on main"), true)
-  assert.equal(briefForbidsLanding("Don't land this"), true)
-  assert.equal(briefForbidsLanding("Never land without approval"), true)
-  assert.equal(briefForbidsLanding("Leave the PR open for review"), true)
-  assert.equal(briefForbidsLanding("Leave this pull request open"), true)
+test("typed landing on pass_plan narrows monotonically and never broadens a pull-request station", async (t) => {
+  const kMerge = await setupKitchen(t, { landing: "merge" })
+  const explicitPlan = await kMerge.headCall("pass_plan", {
+    order: {
+      id: "typed-pr",
+      nodes: [{ id: "n1", station: "shop", mode: "build", landing: "pull-request", after: [], brief: "Implement feature with explicit PR-only landing." }],
+    },
+  })
+  assert.equal(explicitPlan.ok, true)
+  assert.equal((await kMerge.headCall("pass_dispatch", { proposalId: explicitPlan.proposalId })).ok, true)
+  const snap = await kMerge.pass.read()
+  const rec = snap.records.find((r) => r.space === LANDING_SPACE && r.key === landingKey("typed-pr", "n1"))
+  assert.equal(rec.data.landing, "pull-request")
+  assert.equal(rec.data.requestedLanding, "pull-request")
 
-  assert.equal(briefForbidsLanding("Ensure there are no merge conflicts before opening the PR."), false)
-  assert.equal(briefForbidsLanding("Confirm no merging conflicts on rebase."), false)
-  assert.equal(briefForbidsLanding("Leave open issues untouched."), false)
-  assert.equal(briefForbidsLanding("Add feature and land it"), false)
-  assert.equal(briefForbidsLanding(""), false)
-  assert.equal(briefForbidsLanding(null), false)
+  const kPr = await setupKitchen(t, { landing: "pull-request" })
+  const broaden = await kPr.headCall("pass_plan", {
+    product: "Shop",
+    areas: ["main"],
+    orderId: "no-broaden",
+    brief: "Try requesting merge on a pull-request station",
+    mode: "build",
+    landing: "merge",
+  })
+  assert.equal(broaden.ok, true)
+  assert.equal((await kPr.headCall("pass_dispatch", { proposalId: broaden.proposalId })).ok, true)
+  const prRec = (await kPr.pass.read()).records.find((r) => r.space === LANDING_SPACE && r.key === landingKey("no-broaden", "n1"))
+  assert.equal(prRec.data.landing, "pull-request")
+  assert.equal(prRec.data.requestedLanding, "merge")
+
+  const mismatch = await kPr.headCall("pass_plan", {
+    order: {
+      id: "bad-mode",
+      nodes: [{ id: "n1", station: "shop", source: "github:example/shop#9", mode: "report", after: [], brief: "Mismatch" }],
+    },
+  })
+  assert.equal(mismatch.ok, false)
+  assert.equal(mismatch.reason, "node_mode_source_mismatch")
 })
 
 test("dispatch-time pull-request or PR-only brief stays pull-request even after station switches to merge", async (t) => {
@@ -216,14 +228,15 @@ test("dispatch-time pull-request or PR-only brief stays pull-request even after 
   assert.equal(done1.ok, true, JSON.stringify(done1))
   assert.equal(done1.finished, true)
 
-  // Case B: dispatched when station is merge WITH explicit PR-only brief
+  // Case B: dispatched when station is merge WITH explicit typed landing: "pull-request"
   const k2 = await setupKitchen(t, { landing: "merge" })
   const p2 = await k2.headCall("pass_plan", {
     product: "Shop",
     areas: ["main"],
     orderId: "o2",
-    brief: "Checked PR only; no merge.",
+    brief: "Implement feature B.",
     mode: "build",
+    landing: "pull-request",
   })
   assert.equal((await k2.headCall("pass_dispatch", { proposalId: p2.proposalId })).ok, true)
   await k2.shopWorker.tick()
@@ -335,8 +348,8 @@ test("legacy pre-binding order without landing record fails closed to pull-reque
 
   // Unit assertion as well
   assert.deepEqual(
-    computeEffectiveLanding({ manifest: { landing: "merge", profile: "home" }, brief: "Ship it", boundRecord: null }),
-    { landing: "pull-request", source: "legacy", boundLanding: "pull-request", currentLanding: "merge", briefRestricted: false },
+    computeEffectiveLanding({ manifest: { landing: "merge", profile: "home" }, boundRecord: null }),
+    { landing: "pull-request", source: "legacy", boundLanding: "pull-request", currentLanding: "merge" },
   )
 })
 

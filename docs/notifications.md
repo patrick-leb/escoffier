@@ -7,8 +7,8 @@ When a station finishes an order, fails, stalls on an uncertain dispatch, hits a
 1. **Origin capture:** When `pass_dispatch` submits an order, the host writes a write-once `origin` record in The Pass (`space: "origin"`, `key: <orderId>`) storing only safe identifiers: `orderId`, `sessionID`, `root`, `profile`, `actor`, and `proposalId`. No briefs, summaries, or secrets are stored.
 2. **Pre-upgrade fallback:** If an order has no `origin` record, `resolveOrderOrigin` falls back to a consumed `dispatch_order` decision record whose `proposal.profile` matches the active profile. Live session revalidation still checks that the session sits at `policy.headRoot` and runs as `head-chef`.
 3. **Durable outbox:** Because OpenCode's event stream (`ctx.event.subscribe`) is live-only without replay, notification state lives in The Pass (`space: "notify"`, keyed by `eventKey`).
-4. **HQ worker drain:** Each Head location worker tick calls `drainHeadNotifications`, capped at `8` events per tick (`NOTIFY_MAX_PER_TICK`). Non-Head station workers return immediately with zero `ctx.session.*` calls.
-5. **Immediate wake:** `pass_report` calls `wakeHead(policy.headRoot)` when recording terminal outcomes (`done` / `failed`), `earlyTerminal` reports, `claim-conflict`, or `delivery_not_verified` blockers so the Head worker drains right away.
+4. **HQ worker & supervisor drain:** Each Head location worker tick calls `drainHeadNotifications`, capped at `8` events per tick (`NOTIFY_MAX_PER_TICK`). Non-Head station workers return immediately with zero `ctx.session.*` calls for Head Chef. Notifications created with `recipient: "supervisor"` are drained directly to the station's persistent `supervisor:<stationId>` session (`drainSupervisorNotifications`) and never routed to Head Chef.
+5. **Event-driven wake:** Pass `onWrite` (plus cross-process `fs.watch` on `pass.sqlite`) immediately wakes all live workers for the profile whenever `pass_report` records terminal outcomes (`done` / `failed`), `earlyTerminal` reports, `claim-conflict`, `delivery_not_verified` blockers, `external_merge_detected`, or `human_decision_answered` events (which omit raw answer prose).
 
 ## Which events notify
 
@@ -20,6 +20,7 @@ When a station finishes an order, fails, stalls on an uncertain dispatch, hits a
 | Station tasks in `uncertain` state | Synchronous `pass_plan`, `pass_schedule`, `pass_settings`, or `pass_recover` proposals |
 | `delivery_not_verified` blockers from `pass_report`, deduplicated once per `(taskId, reason)` | Orders whose `origin` is missing or belongs to another profile |
 | Pending async `decision` records explicitly marked with `notifyOrigin: true`, `kind: "human_decision"`, or `kind: "slack_escalation"` with `origin.sessionID` | `ready_to_land` (the station lands the PR itself and reports `done` again) |
+| `external_merge_detected` and `human_decision_answered` events (`recipient: "supervisor"`) | Raw human decision answers or delivery summaries |
 
 Each terminal event sets `orderComplete: true` when every node in `order.nodes` is in `done` or `failed`. Single-node orders emit one event rather than a separate order-complete wake.
 

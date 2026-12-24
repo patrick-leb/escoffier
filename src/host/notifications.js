@@ -2,6 +2,7 @@ import {
   FORGE_REPO_RE,
   HEAD_AGENT_ID,
   RETRY_DELAYS_MS,
+  STATION_AGENT_ID,
   TERMINAL_OUTCOMES,
   clampString,
   isAdminSource,
@@ -9,13 +10,16 @@ import {
   isDirectSource,
   isPlainObject,
   sha256Hex,
+  supervisorBindingKey,
 } from "./constants.js"
+import { safeRealpath } from "./policy.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
 export const ORIGIN_SPACE = "origin"
 export const NOTIFY_SPACE = "notify"
 export const NOTIFY_MAX_PER_TICK = 8
 export const NOTIFY_MAX_ATTEMPTS = 4
+export const SUPERVISOR_RECIPIENT = "supervisor"
 
 const TERMINAL_NOTIFY_STATUSES = new Set([
   "delivered",
@@ -191,9 +195,13 @@ export async function enqueueNotifyEvent({
   ref = null,
   mode = null,
   orderComplete = false,
+  recipient = null,
 }) {
   if (!pass || typeof eventKey !== "string" || !KEY_RE.test(eventKey) || typeof kind !== "string" || !kind) {
     return { ok: false, code: "invalid", reason: "invalid_notify_event" }
+  }
+  if (recipient !== null && recipient !== "head" && recipient !== SUPERVISOR_RECIPIENT) {
+    return { ok: false, code: "invalid", reason: "invalid_notify_recipient" }
   }
   const ts = now()
   const res = await pass.apply({
@@ -207,6 +215,7 @@ export async function enqueueNotifyEvent({
       eventKey,
       status: "pending",
       source: "explicit",
+      ...(recipient === SUPERVISOR_RECIPIENT ? { recipient: SUPERVISOR_RECIPIENT } : {}),
       orderId: typeof orderId === "string" ? orderId : null,
       nodeId: typeof nodeId === "string" ? nodeId : null,
       taskId: typeof taskId === "string" ? taskId : null,
@@ -444,24 +453,28 @@ function classifyDeliveryError(err) {
  * (with server-side `^msg_` idempotency) and falling back to `ctx.session.prompt` when
  * `synthetic` is unavailable.
  */
-export async function drainHeadNotifications({
+async function drainNotifications({
   ctx,
   pass,
   state,
   now,
   maxPerTick = NOTIFY_MAX_PER_TICK,
+  includeHead = true,
+  includeSupervisor = true,
 }) {
   const stats = { sent: 0, skipped: 0, unavailable: 0, failed: 0 }
-  if (
-    !pass ||
-    !state?.policy?.ok ||
-    !state.policy.isHeadLocation ||
-    state.enabledAgents?.[HEAD_AGENT_ID] !== true
-  ) {
-    return stats
-  }
+  if (!pass || !state?.policy?.ok) return stats
 
   const policy = state.policy
+  const canHead = includeHead && policy.isHeadLocation && state.enabledAgents?.[HEAD_AGENT_ID] === true
+  const canSupervisor =
+    includeSupervisor &&
+    (policy.activeLocalStationIds?.size ?? 0) > 0 &&
+    // `state.enabledAgents` tracks head-chef and aboyeur-jira only; local stations register chef-de-partie implicitly.
+    state.enabledAgents?.[STATION_AGENT_ID] !== false
+  if (!canHead && !canSupervisor) return stats
+
+  const currentDir = safeRealpath(ctx?.location?.directory) ?? ctx?.location?.directory ?? null
   const snap = await pass.read()
   const notifyRecords = new Map()
   for (const r of snap.records) {
@@ -469,15 +482,21 @@ export async function drainHeadNotifications({
   }
 
   const candidates = new Map()
-  for (const ev of buildNotificationEvents(snap, policy)) {
-    candidates.set(ev.eventKey, ev)
+  if (canHead) {
+    for (const ev of buildNotificationEvents(snap, policy)) {
+      candidates.set(ev.eventKey, ev)
+    }
   }
   for (const rec of notifyRecords.values()) {
     const d = rec.data
     if (!d || d.source !== "explicit") continue
+    const recipient = d.recipient === SUPERVISOR_RECIPIENT ? SUPERVISOR_RECIPIENT : null
+    if (recipient === SUPERVISOR_RECIPIENT && !canSupervisor) continue
+    if (recipient !== SUPERVISOR_RECIPIENT && !canHead) continue
     if (candidates.has(rec.key)) continue
     candidates.set(rec.key, {
       eventKey: rec.key,
+      recipient,
       kind: d.kind ?? "node_blocked",
       orderId: d.orderId ?? null,
       nodeId: d.nodeId ?? null,
@@ -488,7 +507,9 @@ export async function drainHeadNotifications({
       reason: d.reason ?? null,
       orderComplete: Boolean(d.orderComplete),
       ref: safeRef(d.ref ?? null),
-      origin: d.orderId ? resolveOrderOrigin(snap, d.orderId, policy.profile) : null,
+      origin: recipient === SUPERVISOR_RECIPIENT
+        ? null
+        : (d.orderId ? resolveOrderOrigin(snap, d.orderId, policy.profile) : null),
     })
   }
 
@@ -498,6 +519,7 @@ export async function drainHeadNotifications({
     const base = existing?.data ?? {
       eventKey: event.eventKey,
       source: "projected",
+      ...(event.recipient === SUPERVISOR_RECIPIENT ? { recipient: SUPERVISOR_RECIPIENT } : {}),
       orderId: event.orderId ?? null,
       nodeId: event.nodeId ?? null,
       taskId: event.taskId ?? null,
@@ -529,6 +551,29 @@ export async function drainHeadNotifications({
     return res.ok ? { ok: true, record: res.value } : { ok: false, record: null }
   }
 
+  async function retryOrUnavailable(existing, event, reason, attempts, sessionID = null) {
+    if (attempts < NOTIFY_MAX_ATTEMPTS) {
+      const delay = RETRY_DELAYS_MS[Math.min(Math.max(0, attempts - 1), RETRY_DELAYS_MS.length - 1)]
+      await persistNotify(existing, event, {
+        status: "retrying",
+        reason,
+        attempts,
+        sessionID,
+        nextAttemptAt: now() + delay,
+      })
+      stats.failed++
+    } else {
+      await persistNotify(existing, event, {
+        status: "unavailable",
+        reason,
+        attempts,
+        sessionID,
+        nextAttemptAt: null,
+      })
+      stats.unavailable++
+    }
+  }
+
   let processed = 0
   for (const event of candidates.values()) {
     if (processed >= maxPerTick) break
@@ -544,23 +589,65 @@ export async function drainHeadNotifications({
       continue
     }
 
-    processed++
-    const origin = event.origin ?? (event.orderId ? resolveOrderOrigin(snap, event.orderId, policy.profile) : null)
+    const isSupervisor = event.recipient === SUPERVISOR_RECIPIENT
+    let targetSessionID = null
+    let expectedRoot = policy.headRoot
+    let expectedAgent = HEAD_AGENT_ID
+    let targetBinding = null
 
-    if (!origin || !origin.sessionID) {
-      await persistNotify(existing, event, { status: "skipped", reason: "origin_missing" })
-      stats.skipped++
-      continue
-    }
-    if (origin.profile !== policy.profile) {
-      await persistNotify(existing, event, { status: "skipped", reason: "profile_mismatch" })
-      stats.skipped++
-      continue
-    }
-    if (origin.root && origin.root !== policy.headRoot) {
-      await persistNotify(existing, event, { status: "skipped", reason: "root_mismatch" })
-      stats.skipped++
-      continue
+    if (isSupervisor) {
+      const stationId = event.stationId
+      const stationReg = stationId ? policy.stationsById?.get(stationId) : null
+      if (!stationId || !stationReg) {
+        processed++
+        await persistNotify(existing, event, { status: "skipped", reason: "supervisor_station_missing" })
+        stats.skipped++
+        continue
+      }
+      if (!policy.activeLocalStationIds?.has(stationId) || (currentDir && stationReg.root !== currentDir)) {
+        continue
+      }
+      processed++
+      expectedRoot = stationReg.root
+      expectedAgent = STATION_AGENT_ID
+      const supRec = findRecord(snap, "binding", supervisorBindingKey(stationId))
+      const supData = supRec?.data
+      if (!supData || supData.status !== "ready" || !supData.sessionID) {
+        await retryOrUnavailable(existing, event, "supervisor_not_ready", (existing?.data?.attempts ?? 0) + 1)
+        continue
+      }
+      if (supData.profile !== policy.profile) {
+        await persistNotify(existing, event, { status: "skipped", reason: "profile_mismatch" })
+        stats.skipped++
+        continue
+      }
+      targetSessionID = supData.sessionID
+      targetBinding = supData
+    } else {
+      const origin = event.origin ?? (event.orderId ? resolveOrderOrigin(snap, event.orderId, policy.profile) : null)
+      processed++
+      if (!origin || !origin.sessionID) {
+        await persistNotify(existing, event, { status: "skipped", reason: "origin_missing" })
+        stats.skipped++
+        continue
+      }
+      if (origin.profile !== policy.profile) {
+        await persistNotify(existing, event, { status: "skipped", reason: "profile_mismatch" })
+        stats.skipped++
+        continue
+      }
+      if (origin.root && origin.root !== policy.headRoot) {
+        await persistNotify(existing, event, { status: "skipped", reason: "root_mismatch" })
+        stats.skipped++
+        continue
+      }
+      targetSessionID = origin.sessionID
+      targetBinding = {
+        sessionID: targetSessionID,
+        root: policy.headRoot,
+        agent: HEAD_AGENT_ID,
+        profile: policy.profile,
+      }
     }
 
     const useSynthetic = typeof ctx?.session?.synthetic === "function"
@@ -572,7 +659,7 @@ export async function drainHeadNotifications({
     ) {
       let messages = null
       try {
-        const res = await ctx.session?.context?.({ sessionID: existing.data.sessionID ?? origin.sessionID })
+        const res = await ctx.session?.context?.({ sessionID: existing.data.sessionID ?? targetSessionID })
         messages = Array.isArray(res) ? res : Array.isArray(res?.data) ? res.data : []
       } catch {
         messages = null
@@ -602,30 +689,29 @@ export async function drainHeadNotifications({
 
     const live = await revalidateBoundRoot({
       ctx,
-      binding: {
-        sessionID: origin.sessionID,
-        root: policy.headRoot,
-        agent: HEAD_AGENT_ID,
-        profile: policy.profile,
-      },
-      expectedRoot: policy.headRoot,
-      expectedAgent: HEAD_AGENT_ID,
+      binding: targetBinding,
+      expectedRoot,
+      expectedAgent,
     })
     if (!live.ok) {
-      await persistNotify(existing, event, {
-        status: "unavailable",
-        reason: live.reason,
-        sessionID: origin.sessionID,
-        nextAttemptAt: null,
-      })
-      stats.unavailable++
+      if (isSupervisor && (live.reason === "bound_session_missing" || live.reason === "bound_session_not_found")) {
+        await retryOrUnavailable(existing, event, live.reason, (existing?.data?.attempts ?? 0) + 1, targetSessionID)
+      } else {
+        await persistNotify(existing, event, {
+          status: "unavailable",
+          reason: live.reason,
+          sessionID: targetSessionID,
+          nextAttemptAt: null,
+        })
+        stats.unavailable++
+      }
       continue
     }
     if (live.session?.time?.archived != null) {
       await persistNotify(existing, event, {
         status: "unavailable",
         reason: "session_archived",
-        sessionID: origin.sessionID,
+        sessionID: targetSessionID,
         nextAttemptAt: null,
       })
       stats.unavailable++
@@ -637,7 +723,7 @@ export async function drainHeadNotifications({
       await persistNotify(existing, event, {
         status: "failed",
         reason: "session_transport_unavailable",
-        sessionID: origin.sessionID,
+        sessionID: targetSessionID,
         nextAttemptAt: null,
       })
       stats.failed++
@@ -646,11 +732,13 @@ export async function drainHeadNotifications({
 
     const transport = useSynthetic ? "synthetic" : "prompt"
     const messageID = useSynthetic
-      ? (existing?.data?.messageID ?? notificationMessageID({
-          profile: policy.profile,
-          sessionID: origin.sessionID,
-          eventKey: event.eventKey,
-        }))
+      ? (existing?.data?.sessionID === targetSessionID && existing?.data?.messageID
+          ? existing.data.messageID
+          : notificationMessageID({
+              profile: policy.profile,
+              sessionID: targetSessionID,
+              eventKey: event.eventKey,
+            }))
       : null
     const attempts = (existing?.data?.attempts ?? 0) + 1
 
@@ -658,7 +746,7 @@ export async function drainHeadNotifications({
       status: "sending",
       transport,
       messageID,
-      sessionID: origin.sessionID,
+      sessionID: targetSessionID,
       attempts,
       lastAttemptAt: now(),
       nextAttemptAt: null,
@@ -673,12 +761,13 @@ export async function drainHeadNotifications({
       nodeId: event.nodeId ?? null,
       taskId: event.taskId ?? null,
       kind: event.kind,
+      ...(isSupervisor ? { recipient: SUPERVISOR_RECIPIENT } : {}),
     }
 
     try {
       if (useSynthetic) {
         await ctx.session.synthetic({
-          sessionID: origin.sessionID,
+          sessionID: targetSessionID,
           id: messageID,
           text,
           description: formatNotificationDescription(event),
@@ -690,7 +779,7 @@ export async function drainHeadNotifications({
         // Fallback for older hosts without `ctx.session.synthetic`: lacks server-side `id`
         // idempotency and synthetic labeling, and runs `prompt` hooks.
         await ctx.session.prompt({
-          sessionID: origin.sessionID,
+          sessionID: targetSessionID,
           text,
           delivery: "queue",
           metadata,
@@ -744,4 +833,33 @@ export async function drainHeadNotifications({
   }
 
   return stats
+}
+
+/**
+ * Drains durable Head Chef notifications from the HQ worker using `ctx.session.synthetic`
+ * (with server-side `^msg_` idempotency) and falling back to `ctx.session.prompt` when
+ * `synthetic` is unavailable. Also drains `recipient: "supervisor"` notifications for
+ * active local stations on this worker.
+ */
+export async function drainHeadNotifications({
+  ctx,
+  pass,
+  state,
+  now,
+  maxPerTick = NOTIFY_MAX_PER_TICK,
+}) {
+  return drainNotifications({ ctx, pass, state, now, maxPerTick, includeHead: true, includeSupervisor: true })
+}
+
+/**
+ * Drains durable `recipient: "supervisor"` notifications for active local stations.
+ */
+export async function drainSupervisorNotifications({
+  ctx,
+  pass,
+  state,
+  now,
+  maxPerTick = NOTIFY_MAX_PER_TICK,
+}) {
+  return drainNotifications({ ctx, pass, state, now, maxPerTick, includeHead: false, includeSupervisor: true })
 }

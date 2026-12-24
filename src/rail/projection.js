@@ -20,6 +20,17 @@ const ASSIGNMENT_STATUS_RANK = {
 export const MAX_RAIL_PAGE_SIZE = 60
 export const MAX_RAIL_STATIONS = 256
 export const MAX_RAIL_STATION_ACTIVE = 256
+export const MAX_RAIL_DECISIONS = 50
+
+const SAFE_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+const SAFE_DECISION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const SECRET_TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)\b/gi
+const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorization|credential|private[_-]?key)\s*[:=]\s*\S+/gi
+const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
+const SUPERVISOR_KEY_PREFIX = "supervisor:"
+const MAX_DECISION_QUESTION_LEN = 200
+const MAX_DECISION_OPTION_LABEL_LEN = 80
+const MAX_DECISION_OPTIONS = 8
 
 export const DEFAULT_RAIL_SETTINGS = Object.freeze({
   servedRetentionHours: 24,
@@ -45,6 +56,148 @@ function isApprovedPublicRole(value) {
 
 function isReliableTimestamp(value) {
   return Number.isSafeInteger(value) && value >= 0
+}
+
+function isSecretLike(value) {
+  SECRET_TOKEN_RE.lastIndex = 0
+  SECRET_ASSIGN_RE.lastIndex = 0
+  return SECRET_TOKEN_RE.test(value) || SECRET_ASSIGN_RE.test(value)
+}
+
+function sanitizeCode(value, maxLen = 64, fallback = "redacted_error") {
+  if (typeof value !== "string" || value.length === 0) return null
+  if (value.length > maxLen || !SAFE_CODE_RE.test(value) || isSecretLike(value)) return fallback
+  return value
+}
+
+function sanitizePlainText(value, maxLen, fallback = "") {
+  if (typeof value !== "string") return fallback
+  const cleaned = value
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+  if (!cleaned) return fallback
+  const redacted = cleaned
+    .replace(SECRET_TOKEN_RE, "[redacted]")
+    .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
+    .replace(ABS_PATH_RE, "$1[path]")
+  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+}
+
+function indexKnowledgePending(tasks) {
+  const counts = new Map()
+  for (const task of tasks) {
+    if (!isPlainObject(task) || task.kind !== "knowledge") continue
+    if (task.state !== "pending" && task.state !== "retrying") continue
+    const rawStation = task.payload?.station ?? task.payload?.stationId ?? task.target
+    if (!isSafeSlug(rawStation)) continue
+    counts.set(rawStation, (counts.get(rawStation) ?? 0) + 1)
+  }
+  return counts
+}
+
+function indexSupervisors(records) {
+  const byStation = new Map()
+  for (const record of records) {
+    if (!isPlainObject(record) || record.space !== "binding" || !isPlainObject(record.data)) continue
+    const key = typeof record.key === "string" ? record.key : ""
+    if (!key.startsWith(SUPERVISOR_KEY_PREFIX)) continue
+    const stationId = key.slice(SUPERVISOR_KEY_PREFIX.length)
+    if (!isSafeSlug(stationId)) continue
+    byStation.set(stationId, record.data)
+  }
+  return byStation
+}
+
+function projectSupervisor(data, knowledgePending) {
+  if (!data && knowledgePending === 0) return null
+  const status = data ? sanitizeCode(data.status, 32, "unknown") ?? "unknown" : "unknown"
+  const lastSeenAt = data && isReliableTimestamp(data.lastSeenAt) ? data.lastSeenAt : null
+  const lastEventAt = data && isReliableTimestamp(data.lastEventAt) ? data.lastEventAt : null
+  const estimatedTokens =
+    data && Number.isSafeInteger(data.estimatedTokens) && data.estimatedTokens >= 0
+      ? data.estimatedTokens
+      : null
+  const compactions =
+    data && Number.isSafeInteger(data.compactions) && data.compactions >= 0
+      ? data.compactions
+      : 0
+  const lastError = data ? sanitizeCode(data.lastError, 64, "redacted_error") : null
+  return {
+    status,
+    lastSeenAt,
+    lastEventAt,
+    estimatedTokens,
+    compactions,
+    lastError,
+    knowledgePending,
+  }
+}
+
+function collectHumanDecisions(records, now, registeredStations, { profile = null, inScopeOrderIds = null } = {}) {
+  const out = []
+  for (const record of records) {
+    if (!isPlainObject(record) || record.space !== "decision" || !isPlainObject(record.data)) continue
+    const data = record.data
+    if (data.kind !== "human_decision" || data.status !== "pending") continue
+    if (isReliableTimestamp(data.expiresAt) && now >= data.expiresAt) continue
+    if (profile !== null && typeof data.profile === "string" && data.profile !== profile) continue
+
+    const id = typeof record.key === "string" && SAFE_DECISION_ID_RE.test(record.key) ? record.key : null
+    if (!id) continue
+
+    const rawStation = data.stationId ?? null
+    const stationId = isSafeSlug(rawStation) ? rawStation : null
+    if (rawStation !== null && rawStation !== undefined && stationId === null) continue
+    if (stationId !== null && registeredStations !== null && !registeredStations.has(stationId)) continue
+
+    const rawOrder = data.orderId ?? null
+    const orderId = isSafeSlug(rawOrder) ? rawOrder : null
+    if (rawOrder !== null && rawOrder !== undefined && orderId === null) continue
+    if (orderId !== null && stationId === null && inScopeOrderIds !== null && !inScopeOrderIds.has(orderId)) continue
+
+    const options = []
+    if (Array.isArray(data.options)) {
+      for (const opt of data.options) {
+        if (options.length >= MAX_DECISION_OPTIONS) break
+        if (!isPlainObject(opt) || !isSafeSlug(opt.id)) continue
+        const label = sanitizePlainText(opt.label, MAX_DECISION_OPTION_LABEL_LEN, opt.id)
+        options.push({ id: opt.id, label })
+      }
+    }
+
+    const createdAt = isReliableTimestamp(data.createdAt) ? data.createdAt : null
+
+    out.push({
+      id,
+      stationId,
+      orderId,
+      question: sanitizePlainText(data.question, MAX_DECISION_QUESTION_LEN, "Decision needed"),
+      options,
+      createdAt,
+      reason: sanitizeCode(data.reason, 64, "redacted_reason"),
+    })
+  }
+  out.sort((a, b) => {
+    const tsDiff = (b.createdAt ?? -1) - (a.createdAt ?? -1)
+    if (tsDiff !== 0) return tsDiff
+    return compareLex(a.id, b.id)
+  })
+  return out.slice(0, MAX_RAIL_DECISIONS)
+}
+
+function resolveNodeHoldReason(node, state, task, board) {
+  if (node.held !== true && state !== "held" && state !== "failed" && state !== "uncertain") {
+    return null
+  }
+  const raw =
+    node.holdReason ??
+    task?.result?.holdReason ??
+    board?.holdReason ??
+    (node.held === true && typeof task?.result?.reason === "string" && task.result.reason !== "cancelled"
+      ? task.result.reason
+      : null)
+  return sanitizeCode(raw, 64, "redacted_reason")
 }
 
 function compareLex(a, b) {
@@ -337,6 +490,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     const id = taskIdOf(order, node)
     const task = stationTasks.get(id) ?? null
     const state = projectNodeState(node, task)
+    const holdReason = resolveNodeHoldReason(node, state, task, evidence?.get(id)?.board ?? null)
     const progress = evidence ? nodeProgress(order, node, state, task, news) : undefined
     let laneMeta = {}
     if (evidence) {
@@ -379,6 +533,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
       label: state === "reserved" ? WAITING_FOR_COOK
         : state === "sent" ? runningLabel(lastNewsAt(order, node, news), asOf)
           : state,
+      ...(holdReason !== null ? { holdReason } : {}),
       ...laneMeta,
     })
     // A finished task keeps no send time, so its admission time stands in.
@@ -440,6 +595,10 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const stations = [...new Set(projectedNodes.map((n) => n.station))].sort(compareLex)
   const createdAt = isReliableTimestamp(order.createdAt) ? order.createdAt : null
   const updatedAt = isReliableTimestamp(order.updatedAt) ? order.updatedAt : null
+  const cardHoldReason = dismissed
+    ? null
+    : (projectedNodes.find((n) => typeof n.holdReason === "string")?.holdReason ??
+        ((hasHeld || blocked) ? sanitizeCode(order.holdReason, 64, "redacted_reason") : null))
 
   return {
     id: order.id,
@@ -451,6 +610,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     updatedAt,
     needsApproval,
     blocked: blocked && !dismissed,
+    ...(cardHoldReason !== null ? { holdReason: cardHoldReason } : {}),
     ...(evidence ? { startedAt: column === "cooking" && startTimes.length > 0 ? Math.min(...startTimes) : null } : {}),
     // "running" keeps the wire word "sent" for clients that already know it.
     nodes: projectedNodes.map(({ state, label, ...n }) => ({ ...n, state: label === "running" ? "sent" : label })),
@@ -626,6 +786,8 @@ function projectStations({
   stationTasks,
   stationAgents,
   pendingApprovalOrderIds,
+  supervisorsByStation,
+  knowledgePendingByStation,
   news,
 }) {
   const stationMap = new Map()
@@ -732,6 +894,10 @@ function projectStations({
     else if (entry.active.length > 0 || entry.queuedCount > 0) status = "queued"
     else status = "idle"
 
+    const supervisor = projectSupervisor(
+      supervisorsByStation.get(entry.id) ?? null,
+      knowledgePendingByStation.get(entry.id) ?? 0,
+    )
     projected.push({
       id: entry.id,
       status,
@@ -742,6 +908,7 @@ function projectStations({
       needsApproval: entry.needsApproval,
       blocked,
       active,
+      ...(supervisor !== null ? { supervisor } : {}),
     })
   }
 
@@ -757,6 +924,7 @@ export async function projectRail({
   offset = 0,
   stations,
   evidence = null,
+  profile = null,
 } = {}) {
   if (!pass || typeof pass.read !== "function") {
     throw new TypeError("Invalid pass ledger")
@@ -788,6 +956,8 @@ export async function projectRail({
 
   const stationTasks = indexStationTasks(tasks)
   const stationAgents = validatedSettings.showAgent ? indexStationAgents(records) : new Map()
+  const supervisorsByStation = indexSupervisors(records)
+  const knowledgePendingByStation = indexKnowledgePending(tasks)
   // `evidence` holds what the host read outside The Pass, by task id. Without it there are no checklists.
   const news = {
     deliveries: indexRecords(records, "delivery"),
@@ -822,6 +992,9 @@ export async function projectRail({
     allCards.push(projectPendingProposal(candidate, validatedSettings.showAgent))
   }
 
+  const inScopeOrderIds = new Set([...submittedOrderIds, ...pendingOrderProposals.keys()])
+  const decisions = collectHumanDecisions(records, asOf, registeredStations, { profile, inScopeOrderIds })
+
   const projectedStations = projectStations({
     registeredStations,
     validOrders,
@@ -830,6 +1003,8 @@ export async function projectRail({
     stationTasks,
     stationAgents,
     pendingApprovalOrderIds,
+    supervisorsByStation,
+    knowledgePendingByStation,
     news,
   })
 
@@ -884,5 +1059,6 @@ export async function projectRail({
     total,
     cards: ordered.slice(pageOffset, pageOffset + MAX_RAIL_PAGE_SIZE),
     stations: projectedStations,
+    ...(decisions.length > 0 ? { decisions } : {}),
   }
 }

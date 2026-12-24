@@ -34,11 +34,11 @@ The evidence below covers the standalone plugin and its individual components. I
 
 | Status | Scope |
 |---|---|
-| Verified offline | The Pass: SQLite reservations, dependencies, task leases, reload handoff and recovery. |
+| Verified offline | The Pass: SQLite reservations, dependencies, task leases, atomic `batch`, `onWrite` / cross-process watch, reload handoff and recovery. |
 | Verified with local data and fakes | Service: clock calculations, intake decisions, briefings and guarded Slack logic. |
 | Verified with simulated evidence | Product: routing, merge audits, cleanup decisions, read-only adapters and downstream impact detection. |
 | Native smoke test | OpenCode 2.5.1 activation, Head permission checks and SQLite initialization; OpenCode 2.6.7 packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery. |
-| Tested with a simulated host | Signed approval, Jira scope checks, station handoff, scheduling, uncertain delivery, hold release, durable drift candidates, Slack teardown, opt-in compaction (`autoCompactTokens: 276000`), and Rail projection (orders, live Stations, `escoffier.rail` RPC, TUI and Desktop GUI harnesses with fake transports). |
+| Tested with a simulated host | Signed approval, Jira scope checks, station handoff, persistent `supervisor:<stationId>` sessions, autonomous follow-through, pre-compaction `knowledge` consolidation, Pass `worktree` safe cleanup, scheduling, uncertain delivery, hold release, durable drift candidates, Slack teardown, opt-in compaction (`autoCompactTokens: 276000`), and event-driven Rail (`changed` invalidation, master-detail Desktop GUI, Automations tab, live Stations, `escoffier.rail` RPC, TUI). |
 | Not verified end to end | Live OpenCode Desktop app rendering and trust-prompt approval, mobile pairing and remote access, live model and cook execution, unattended external jobs, Slack delivery and forge or tracker mutations. |
 | Not activated | GitHub, GitLab, Jira, Slack and optional Kitchen Memory. |
 | Outside the design | Rail approvals or actions, mobile Rail UI, Slack DMs or group DMs, unattended sensitive merges, automatic elevation of permissions. |

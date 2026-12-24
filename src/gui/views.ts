@@ -1,8 +1,8 @@
 import {
   DEFAULT_RAIL_SETTINGS,
-  RAIL_COLUMNS,
   RAIL_MAX_STATIONS,
   RAIL_PAGE_SIZE,
+  RAIL_QUIET_MS,
   clampPollIntervalSeconds,
   deriveAutomationStatus,
   filterStations,
@@ -10,12 +10,14 @@ import {
   formatCadence,
   formatElapsed,
   formatFreshness,
+  formatHoldReason,
   formatOrderUpdated,
   formatPrStatusLabel,
   formatSkipBreakdown,
   formatTimestampLabel,
   isQuietAssignment,
   isSafeGitHubIssueUrl,
+  isSupervisorAttentionNeeded,
   summarizeAutomations,
   summarizeStations,
   workspaceLabel,
@@ -25,13 +27,16 @@ import type {
   RailAutomation,
   RailAutomationAction,
   RailAutomationStatus,
+  RailCard,
   RailColumn,
+  RailDecision,
   RailOrderSummary,
   RailProgress,
   RailSettings,
   RailStation,
   RailStationAssignment,
   RailStationStatus,
+  RailSupervisor,
   RailTaskItem,
 } from "./contract.ts"
 import { deriveMode, hasPendingQuery } from "./store.ts"
@@ -42,25 +47,27 @@ import type {
   StationFilter,
 } from "./store.ts"
 
-const COLUMN_META: Record<
-  RailColumn,
-  { title: string; icon: string; emptyHint: string }
-> = {
-  orders: {
-    title: "Orders",
-    icon: "checklist",
-    emptyHint: "No queued orders",
-  },
-  cooking: {
-    title: "Cooking",
-    icon: "clock",
-    emptyHint: "Nothing cooking",
-  },
-  served: {
-    title: "Served",
-    icon: "circle-check",
-    emptyHint: "No served orders",
-  },
+type TriageBucket = "needs_you" | "cooking" | "queued" | "served"
+
+const TRIAGE_BUCKETS: readonly TriageBucket[] = ["needs_you", "cooking", "queued", "served"]
+
+const TRIAGE_META: Record<TriageBucket, { title: string; titleColor: string }> = {
+  needs_you: { title: "Needs You", titleColor: "status-danger" },
+  cooking: { title: "Cooking", titleColor: "text-strong" },
+  queued: { title: "Queued", titleColor: "text-weak" },
+  served: { title: "Served", titleColor: "text-weak" },
+}
+
+interface OrderViewModel {
+  card: RailCard
+  tasks: RailTaskItem[]
+  summary: RailOrderSummary
+  bucket: TriageBucket
+  title: string
+  listSubtitle: string
+  stageLabel: string
+  quietState: string | null
+  activeAgents: number
 }
 
 const STATION_STATUS_META: Record<
@@ -143,30 +150,11 @@ const COMPACT_WIDTH_BREAKPOINT = 660
 const TEXT_TITLE = Object.freeze({ size: 13, weight: "semibold" as const, color: "text-strong" as const })
 const TEXT_SUBTLE = Object.freeze({ size: 11, color: "text-weak" as const })
 const TEXT_MUTED = Object.freeze({ size: 11, color: "text-weaker" as const })
-const TEXT_CARD_ID = Object.freeze({
-  size: 12,
-  weight: "semibold" as const,
-  color: "text-strong" as const,
-  mono: true,
-  truncate: true,
-  grow: 1,
-})
 const TEXT_COUNT = Object.freeze({
   size: 14,
   weight: "semibold" as const,
   color: "text-strong" as const,
   tabular: true,
-})
-const TEXT_NODE_ID = Object.freeze({
-  size: 11,
-  color: "text-base" as const,
-  mono: true,
-  truncate: true,
-})
-const TEXT_NODE_STATION = Object.freeze({
-  size: 11,
-  color: "text-weak" as const,
-  truncate: true,
 })
 
 const ROW_CENTER = Object.freeze({ align: "center" as const, gap: 6 })
@@ -572,6 +560,11 @@ export interface PanelViewInput {
   onSubmitSearch: (text: string) => void
   onClearSearch: () => void
   onToggleCard: (cardId: string) => void
+  onSelectOrder?: (orderId: string | null) => void
+  onCloseCompactDetail?: () => void
+  onToggleDoneSteps?: (key: string) => void
+  onTogglePendingSteps?: (key: string) => void
+  onJumpToOrder?: (orderId: string) => void
   onToggleIsolateOrder?: (orderId: string) => void
   onClearIsolatedOrder?: () => void
   onToggleAutomation?: (jobId: string) => void
@@ -604,87 +597,107 @@ export function renderKanbanPanel(input: PanelViewInput): any {
       ? `Automations (${snapshot.automations.length})`
       : "Automations"
 
-  const headerChildren: any[] = [
-    ui.row({ w: "full", align: "center", gap: 8, wrap: isCompact }, [
-      ui.icon("checklist", { size: 15, color: "icon-base" }),
-      ui.text("Escoffier Rail", TEXT_TITLE),
-      wsName
-        ? ui.badge({ text: wsName, variant: "subtle", mono: true })
-        : null,
-      ui.segmented({
-        key: "rail-view-tabs",
-        value: activeTab,
-        showLabels: true,
-        items: [
-          { id: "board", label: "Board", icon: "checklist" },
-          { id: "stations", label: stationsLabel, icon: "clock" },
-          { id: "automations", label: automationsLabel, icon: "refresh" },
-        ],
-        onChange: view.Handler((ev: any) => {
-          const val =
-            ev?.value === "stations"
-              ? "stations"
-              : ev?.value === "automations"
-                ? "automations"
-                : "board"
-          input.onSelectTab(val)
-        }),
-      }),
-      ui.spacer(),
-      snapshot
-        ? ui.text(formatFreshness(snapshot.asOf, nowMs), {
-            size: 11,
-            color: stale ? "status-warning" : "text-weaker",
-            tabular: true,
-            noWrap: true,
-          })
-        : null,
-      ui.iconButton({
-        key: "rail-refresh-btn",
-        icon: "refresh",
-        label: "Refresh rail",
-        help: "Refresh snapshot",
-        size: "small",
-        variant: "ghost",
-        disabled: !state?.directory || Boolean(state?.loading),
-        onPress: view.Handler(() => input.onRefresh()),
-      }),
-    ]),
-  ]
+  const viewTabs = ui.segmented({
+    key: "rail-view-tabs",
+    value: activeTab,
+    showLabels: true,
+    items: [
+      { id: "board", label: "Board", icon: "checklist" },
+      { id: "stations", label: stationsLabel, icon: "clock" },
+      { id: "automations", label: automationsLabel, icon: "refresh" },
+    ],
+    onChange: view.Handler((ev: any) => {
+      const val =
+        ev?.value === "stations"
+          ? "stations"
+          : ev?.value === "automations"
+            ? "automations"
+            : "board"
+      input.onSelectTab(val)
+    }),
+  })
 
-  if (activeTab === "board") {
-    headerChildren.push(
-      ui.row({ w: "full", align: "center", gap: 8, wrap: isCompact }, [
-        ui.field({
-          key: "rail-search-field",
-          editor: searchEditor,
-          placeholder: "Search orders or * for history…",
-          icon: "magnifying-glass",
-          clearable: query.length > 0,
-          size: "small",
-          grow: 1,
-          minW: 160,
-          disabled: !state?.directory,
-          onSubmit: view.Handler((ev: any) => {
-            input.onSubmitSearch(typeof ev?.text === "string" ? ev.text : searchEditor.Text())
-          }),
-        }),
-        ui.segmented({
-          key: "rail-mode-segmented",
-          value: mode === "live" ? "live" : "history",
-          showLabels: true,
-          items: [
-            { id: "live", label: "Live", icon: "clock" },
-            { id: "history", label: "History", icon: "archive" },
-          ],
-          onChange: view.Handler((ev: any) => {
-            const val = ev?.value === "history" ? "history" : "live"
-            input.onSelectMode(val)
-          }),
-        }),
-      ]),
-    )
-  }
+  const searchField = ui.field({
+    key: "rail-search-field",
+    editor: searchEditor,
+    placeholder: "Search or * for history…",
+    icon: "magnifying-glass",
+    clearable: query.length > 0,
+    size: "small",
+    grow: isCompact ? 1 : 0,
+    minW: isCompact ? 140 : 150,
+    maxW: isCompact ? undefined : 220,
+    disabled: !state?.directory,
+    onSubmit: view.Handler((ev: any) => {
+      input.onSubmitSearch(typeof ev?.text === "string" ? ev.text : searchEditor.Text())
+    }),
+  })
+
+  const modeToggle = ui.segmented({
+    key: "rail-mode-segmented",
+    value: mode === "live" ? "live" : "history",
+    showLabels: true,
+    items: [
+      { id: "live", label: "Live", icon: "clock" },
+      { id: "history", label: "History", icon: "archive" },
+    ],
+    onChange: view.Handler((ev: any) => {
+      const val = ev?.value === "history" ? "history" : "live"
+      input.onSelectMode(val)
+    }),
+  })
+
+  const freshnessText = snapshot
+    ? ui.text(formatFreshness(snapshot.asOf, nowMs), {
+        size: 11,
+        color: stale ? "status-warning" : "text-weaker",
+        tabular: true,
+        noWrap: true,
+      })
+    : null
+
+  const refreshBtn = ui.iconButton({
+    key: "rail-refresh-btn",
+    icon: "refresh",
+    label: "Refresh rail",
+    help: "Refresh snapshot",
+    size: "small",
+    variant: "ghost",
+    disabled: !state?.directory || Boolean(state?.loading),
+    onPress: view.Handler(() => input.onRefresh()),
+  })
+
+  const headerChildren: any[] = isCompact
+    ? [
+        ui.row({ w: "full", align: "center", gap: 8, wrap: true }, [
+          ui.icon("checklist", { size: 15, color: "icon-base" }),
+          ui.text("Escoffier Rail", TEXT_TITLE),
+          wsName ? ui.text(wsName, { size: 11, color: "text-weaker", mono: true, noWrap: true }) : null,
+          viewTabs,
+          ui.spacer(),
+          freshnessText,
+          refreshBtn,
+        ]),
+        activeTab === "board"
+          ? ui.row({ w: "full", align: "center", gap: 8, wrap: true }, [
+              searchField,
+              modeToggle,
+            ])
+          : null,
+      ].filter(Boolean)
+    : [
+        ui.row({ w: "full", align: "center", gap: 8 }, [
+          ui.icon("checklist", { size: 15, color: "icon-base" }),
+          ui.text("Escoffier Rail", TEXT_TITLE),
+          wsName ? ui.text(wsName, { size: 11, color: "text-weaker", mono: true, noWrap: true }) : null,
+          viewTabs,
+          ui.spacer(),
+          activeTab === "board" ? searchField : null,
+          activeTab === "board" ? modeToggle : null,
+          freshnessText,
+          refreshBtn,
+        ]),
+      ]
 
   const headerNode = ui.frame(
     {
@@ -692,8 +705,8 @@ export function renderKanbanPanel(input: PanelViewInput): any {
       direction: "col",
       w: "full",
       px: 14,
-      py: 10,
-      gap: 8,
+      py: 8,
+      gap: 6,
       fill: "bg-base",
       border: "border-weak",
       borderSides: [0, 0, 1, 0],
@@ -767,7 +780,7 @@ function renderPanelBody(
   settings: RailSettings,
   isCompact: boolean,
 ): any {
-  const { ui, view, state } = input
+  const { ui, view, state, width } = input
 
   if (!state || !state.directory) {
     return ui.col(
@@ -863,241 +876,419 @@ function renderPanelBody(
 
   const mode = deriveMode(state.query)
   const flattened = flattenCardsToTaskItems(snapshot.cards)
-  const visibleItems = mode === "live"
-    ? flattened.items.filter((item) => !item.dismissed)
-    : flattened.items
+  const orders = groupTasksToOrders(snapshot.cards, flattened.items, flattened.orderSummaries, mode, settings)
 
-  const isolatedOrderId = state.isolatedOrderId ?? null
-  const isolatedSummary = isolatedOrderId ? flattened.orderSummaries.get(isolatedOrderId) ?? null : null
-  const displayedItems = isolatedOrderId
-    ? visibleItems.filter((item) => item.orderId === isolatedOrderId)
-    : visibleItems
+  if (orders.length === 0) {
+    return ui.col(
+      { key: "rail-empty", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
+      [
+        ui.icon("checklist", { size: 22, color: "icon-weak" }),
+        ui.text("No active orders", TEXT_TITLE),
+        ui.text(
+          `Nothing queued, cooking, or served in the last ${settings.servedRetentionHours}h.`,
+          { size: 12, color: "text-weak", textAlign: "center", maxW: 340 },
+        ),
+        ui.button({
+          key: "rail-empty-history",
+          text: "Browse history",
+          icon: "archive",
+          size: "small",
+          variant: "outline",
+          onPress: view.Handler(() => input.onSelectMode("history")),
+        }),
+      ],
+    )
+  }
 
-  const grouped: Record<RailColumn, RailTaskItem[]> = {
-    orders: [],
+  const byBucket: Record<TriageBucket, OrderViewModel[]> = {
+    needs_you: [],
     cooking: [],
+    queued: [],
     served: [],
   }
-  for (const item of displayedItems) {
-    grouped[item.lane].push(item)
+  for (const order of orders) {
+    byBucket[order.bucket].push(order)
   }
 
-  const displayedCounts: Record<RailColumn, number> = {
-    orders: grouped.orders.length,
-    cooking: grouped.cooking.length,
-    served: grouped.served.length,
-  }
+  const orderedVisible = [
+    ...byBucket.needs_you,
+    ...byBucket.cooking,
+    ...byBucket.queued,
+    ...byBucket.served,
+  ]
+  const selected =
+    orderedVisible.find((o) => o.card.id === state.selectedOrderId) ??
+    orderedVisible[0] ??
+    null
 
-  const isolationBanner = isolatedOrderId
-    ? ui.frame(
-        {
-          key: "rail-order-isolation-banner",
-          direction: "row",
-          w: "full",
-          px: 10,
-          py: 6,
-          gap: 8,
-          align: "center",
-          wrap: isCompact,
-          radius: 7,
-          fill: "surface-1",
-          border: "accent",
-          borderWidth: 1,
-        },
-        [
-          ui.icon("magnifying-glass", { size: 12, color: "accent" }),
-          ui.text(
-            isolatedSummary
-              ? `Order: ${isolatedSummary.badge.symbol} ${isolatedSummary.badge.label}`
-              : "Order filter",
-            { size: 11, weight: "semibold", color: "text-strong", noWrap: true },
-          ),
-          ui.text(isolatedOrderId, { size: 11, color: "text-base", mono: true, wrap: true, grow: 1 }),
-          isolatedSummary
-            ? ui.badge({ text: isolatedSummary.progressLabel, variant: isolatedSummary.blocked > 0 ? "danger" : "subtle", mono: true })
-            : null,
-          ui.button({
-            key: "rail-order-isolation-clear",
-            text: "Clear filter",
-            size: "small",
-            variant: "outline",
-            focusable: true,
-            label: "Clear order isolation filter",
-            onPress: view.Handler(() => input.onClearIsolatedOrder?.()),
-          }),
-        ],
-      )
-    : null
+  const allDecisions = snapshot.decisions ?? []
+  const listDecisions = isCompact
+    ? allDecisions
+    : allDecisions.filter((d) => !d.orderId || d.orderId !== selected?.card.id)
+  const totalWorking = orders.reduce((sum, o) => sum + o.activeAgents, 0)
+  const listWidth = Math.max(240, Math.min(310, Math.round((width > 0 ? width : 780) * 0.37)))
+
+  const listPane = renderTriageList(input, byBucket, selected, totalWorking, settings, isCompact ? undefined : listWidth, listDecisions)
+  const inspectorPane = selected ? renderInspector(input, selected, settings, isCompact, allDecisions) : null
 
   if (isCompact) {
-    const activeFilter = state.compactColumn
-    const columnsToShow: RailColumn[] =
-      activeFilter === "all" ? [...RAIL_COLUMNS] : [activeFilter]
-
-    return ui.col({ key: "rail-compact-board", w: "full", grow: 1, pad: 12, gap: 10, scrollY: true }, [
-      isolationBanner,
-      ui.segmented({
-        key: "rail-compact-filter",
-        w: "full",
-        value: activeFilter,
-        showLabels: true,
-        items: [
-          { id: "all", label: `All (${displayedItems.length})` },
-          { id: "orders", label: `Orders (${displayedCounts.orders})` },
-          { id: "cooking", label: `Cooking (${displayedCounts.cooking})` },
-          { id: "served", label: `Served (${displayedCounts.served})` },
-        ],
-        onChange: view.Handler((ev: any) => {
-          const val = ev?.value
-          if (val === "orders" || val === "cooking" || val === "served" || val === "all") {
-            input.onSelectCompactColumn(val)
-          }
-        }),
-      }),
-      ...columnsToShow.map((col) =>
-        renderColumn(input, col, grouped[col], displayedCounts[col], flattened.orderSummaries, settings, true),
-      ),
-    ])
+    if (state.compactDetailOpen && inspectorPane) {
+      return ui.col(
+        { key: "rail-compact-detail", w: "full", grow: 1, minW: 0, h: "full" },
+        [inspectorPane],
+      )
+    }
+    return ui.col(
+      { key: "rail-compact-board", w: "full", grow: 1, minW: 0, h: "full" },
+      [listPane],
+    )
   }
 
-  return ui.col({ key: "rail-board-wrap", w: "full", grow: 1, pad: 12, gap: 8 }, [
-    isolationBanner,
-    ui.row(
-      {
-        key: "rail-kanban-board",
-        w: "full",
-        grow: 1,
-        gap: 10,
-        align: "stretch",
-      },
-      RAIL_COLUMNS.map((col) =>
-        renderColumn(input, col, grouped[col], displayedCounts[col], flattened.orderSummaries, settings, false),
-      ),
-    ),
-  ])
+  return ui.row(
+    {
+      key: "rail-split-board",
+      w: "full",
+      grow: 1,
+      minW: 0,
+      h: "full",
+      align: "stretch",
+    },
+    [listPane, inspectorPane],
+  )
 }
 
-const WAIT_PHASES = new Set(["ci-wait", "review-wait", "merge-wait"])
-
-function phaseBadgeVariant(phase: string, stage: string, lane: RailColumn): BadgeTone {
-  if (phase === "dismissed" || phase === "cancelled") return "neutral"
-  if (phase === "blocked") return "danger"
-  if (phase === "awaiting-approval") return "warning"
-  if (phase === "ci-wait" || phase === "review-wait" || phase === "merge-wait") return "warning"
-  if (phase === "awaiting-pickup" || phase === "reserved" || phase === "waiting" || phase === "queued") return "subtle"
-  if (phase === "coding" || phase === "admin") return "accent"
-  if (phase === "served" || phase === "report-delivered") return "success"
-  return stageBadgeVariant(stage, lane)
+function classifyOrderBucket(card: RailCard, tasks: RailTaskItem[]): TriageBucket {
+  if (
+    card.blocked ||
+    card.needsApproval ||
+    tasks.some((t) => t.phase === "blocked" || t.phase === "awaiting-approval")
+  ) {
+    return "needs_you"
+  }
+  const hasCooking = card.column === "cooking" || tasks.some((t) => t.lane === "cooking")
+  const hasMixedProgress =
+    tasks.length > 1 &&
+    tasks.some((t) => t.lane === "served") &&
+    tasks.some((t) => t.lane !== "served")
+  if (hasCooking || hasMixedProgress) return "cooking"
+  if (card.column === "orders" || tasks.some((t) => t.lane === "orders")) return "queued"
+  return "served"
 }
 
 function phaseDisplayLabel(phase: string, stage: string): string {
   const s = stage.toLowerCase()
-  if (phase === "coding") {
-    if (s === "coding") return "Coding"
-    return stage
-  }
+  if (phase === "coding" && s === "coding") return "Coding"
   if (phase === "ci-wait") return stage === "CI wait" ? "CI wait" : stage
   if (phase === "review-wait") return stage === "review wait" ? "Review wait" : stage
   if (phase === "merge-wait") return stage === "merge wait" ? "Merge wait" : stage
   return stage
 }
 
-function renderColumn(
-  input: PanelViewInput,
-  column: RailColumn,
-  items: RailTaskItem[],
-  count: number,
-  orderSummaries: Map<string, RailOrderSummary>,
+function phaseTextColor(phase: string, lane: RailColumn): string {
+  if (phase === "blocked") return "status-danger"
+  if (phase === "awaiting-approval" || phase === "ci-wait" || phase === "review-wait" || phase === "merge-wait") {
+    return "status-warning"
+  }
+  if (phase === "coding" || phase === "admin" || lane === "cooking") return "accent"
+  if (phase === "served" || phase === "report-delivered" || lane === "served") return "status-success"
+  return "text-weak"
+}
+
+function buildOrderListSubtitle(
+  card: RailCard,
+  tasks: RailTaskItem[],
+  summary: RailOrderSummary,
+  bucket: TriageBucket,
+  quietState: string | null,
   settings: RailSettings,
-  stacked: boolean,
-): any {
-  const { ui, state } = input
-  const meta = COLUMN_META[column]
+): string {
+  if (tasks.length === 0) return card.stage
+  if (tasks.length === 1) {
+    const task = tasks[0]
+    const stageText = phaseDisplayLabel(task.phase, task.stage)
+    if (settings.highlightApprovals && card.needsApproval) return `Approval · ${stageText}`
+    if (quietState) return quietState
+    if (task.progress?.pr) return formatPrStatusLabel(task.progress.pr, task.progress.prState)
+    if (task.progress?.links && task.progress.links.length > 0) {
+      return `Admin · ${task.progress.links.length} ${task.progress.links.length === 1 ? "item" : "items"}`
+    }
+    if (task.lane === "served" && task.phase === "report-delivered") return "Report delivered"
+    return stageText
+  }
 
-  const verifiedWorking = items.reduce((sum, item) => sum + (item.activeVerified ? item.activeCount : 0), 0)
-  const waitingChecks = column === "cooking" ? items.filter((item) => WAIT_PHASES.has(item.phase)).length : 0
+  if (bucket === "served") {
+    const prs = tasks.map((t) => (t.progress?.pr ? `PR #${t.progress.pr.number}` : null)).filter(Boolean) as string[]
+    const reports = tasks.filter((t) => t.phase === "report-delivered").length
+    const parts: string[] = []
+    if (prs.length > 0) parts.push(prs.join(", "))
+    if (reports > 0) parts.push(`${reports} ${reports === 1 ? "report" : "reports"}`)
+    if (parts.length > 0) return parts.join(" · ")
+    return `${summary.done} of ${summary.total} tasks done`
+  }
 
-  const cardNodes =
-    items.length === 0
-      ? [
-          ui.col({ w: "full", py: 18, center: true }, [
-            ui.text(meta.emptyHint, TEXT_MUTED),
-          ]),
-        ]
-      : items.map((item) => {
-          const defaultOpen = opensByDefault(item)
-          const toggleKey = defaultOpen ? `closed:${item.key}` : item.key
-          const toggled = Boolean(state?.expandedCards.has(toggleKey))
-          const summary = orderSummaries.get(item.orderId) ?? null
-          return renderTaskCard(input, item, summary, settings, toggled !== defaultOpen, toggleKey)
-        })
+  const base = `${summary.done} of ${summary.total} tasks done`
+  if (summary.blocked > 0) return `${base} · ${summary.blocked} blocked`
+  if (quietState) return `${base} · ${quietState}`
+  const active = tasks.find((t) => t.lane === "cooking" || t.phase === "awaiting-pickup")
+  if (active) return `${base} · running ${active.nodeId}`
+  if (settings.highlightApprovals && card.needsApproval) return `Approval · ${base}`
+  return base
+}
 
-  const cookingBadge =
-    column !== "cooking" || input.stale
-      ? null
-      : verifiedWorking > 0
-        ? ui.badge({
-            key: "rail-agents-working",
-            text: `${agentCount(verifiedWorking)} working`,
-            variant: "accent",
-          })
-        : waitingChecks > 0
-          ? ui.badge({
-              key: "rail-waiting-checks",
-              text: `${waitingChecks} waiting checks`,
-              variant: "subtle",
-            })
-          : null
+function groupTasksToOrders(
+  cards: RailCard[],
+  flattenedItems: RailTaskItem[],
+  orderSummaries: Map<string, RailOrderSummary>,
+  mode: string,
+  settings: RailSettings,
+): OrderViewModel[] {
+  const tasksByOrder = new Map<string, RailTaskItem[]>()
+  for (const item of flattenedItems) {
+    if (mode === "live" && item.dismissed) continue
+    const list = tasksByOrder.get(item.orderId)
+    if (list) list.push(item)
+    else tasksByOrder.set(item.orderId, [item])
+  }
 
-  return ui.frame(
-    {
-      key: `rail-col-${column}`,
-      direction: "col",
-      w: stacked ? "full" : undefined,
-      grow: stacked ? 0 : 1,
-      minW: 0,
-      h: stacked ? undefined : "full",
-      fill: "bg-weak",
-      border: "border-weak",
-      borderWidth: 1,
-      radius: 8,
-      pad: 8,
-      gap: 8,
-    },
-    [
-      ui.row({ w: "full", px: 4, py: 2, align: "center", gap: 6 }, [
-        ui.icon(meta.icon, {
-          size: 13,
-          color:
-            column === "cooking"
-              ? "accent"
-              : column === "served"
-                ? "status-success"
-                : "icon-weak",
-        }),
-        ui.text(meta.title, { size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
-        cookingBadge,
-        ui.badge({ key: `rail-col-count-${column}`, text: String(count), variant: "subtle", mono: true }),
-      ]),
-      ui.col(
-        {
-          key: `rail-col-list-${column}`,
-          w: "full",
-          grow: stacked ? 0 : 1,
-          gap: 8,
-          scrollY: !stacked,
-        },
-        cardNodes,
-      ),
-    ],
-  )
+  const models: OrderViewModel[] = []
+  for (const card of cards) {
+    const tasks = tasksByOrder.get(card.id)
+    if (!tasks || tasks.length === 0) continue
+    const summary = orderSummaries.get(card.id)
+    if (!summary) continue
+    const bucket = classifyOrderBucket(card, tasks)
+    const quietTask = tasks.find((t) => /^running, no news/i.test(t.state))
+    const quietState =
+      quietTask ? quietTask.state : /^running, no news/i.test(card.stage) ? card.stage : null
+    const singleTitle = tasks.length === 1 ? tasks[0].progress?.title : null
+    const stageLabel =
+      tasks.length === 1
+        ? phaseDisplayLabel(tasks[0].phase, tasks[0].stage)
+        : bucket === "needs_you"
+          ? card.stage
+          : bucket === "cooking"
+            ? "Running"
+            : bucket === "queued"
+              ? card.stage
+              : card.stage
+    const activeAgents = tasks.reduce((sum, t) => sum + (t.activeVerified ? t.activeCount : 0), 0)
+
+    models.push({
+      card,
+      tasks,
+      summary,
+      bucket,
+      title: singleTitle || card.id,
+      listSubtitle: buildOrderListSubtitle(card, tasks, summary, bucket, quietState, settings),
+      stageLabel,
+      quietState,
+      activeAgents,
+    })
+  }
+  return models
 }
 
 const agentCount = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`
 
-// Active, blocked, and started-but-unverified nodes show their checklist at once;
-// completed (served) nodes stay collapsed by default.
-const opensByDefault = (item: RailTaskItem) =>
+function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSettings): any {
+  const showApproval = settings.highlightApprovals && order.card.needsApproval
+  if (order.bucket === "needs_you") {
+    if (order.card.blocked || order.tasks.some((t) => t.blocked)) {
+      return ui.icon("circle-x", { size: 12, color: "status-danger" })
+    }
+    if (showApproval) {
+      return ui.icon("warning", { size: 12, color: "status-warning" })
+    }
+    return ui.icon("circle-exclamation", { size: 12, color: "status-danger" })
+  }
+  if (order.bucket === "cooking") {
+    return ui.frame({ w: 7, h: 7, radius: 4, fill: "accent" })
+  }
+  if (order.bucket === "queued") {
+    return ui.frame({ w: 7, h: 7, radius: 4, border: "border-strong", borderWidth: 1 })
+  }
+  return ui.icon("circle-check", {
+    size: 12,
+    color: order.card.stage === "dismissed" || order.card.stage === "cancelled" ? "icon-weak" : "status-success",
+  })
+}
+
+function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: string): any {
+  const optionsText = decision.options.length > 0
+    ? `Options: ${decision.options.map((o) => o.label).join(" · ")}`
+    : null
+  const reasonText = decision.reason ? formatHoldReason(decision.reason) : null
+  const scopeParts: string[] = []
+  if (decision.orderId) scopeParts.push(decision.orderId)
+  if (decision.stationId) scopeParts.push(decision.stationId)
+  const scopeText = scopeParts.join(" · ")
+  return ui.frame(
+    {
+      key: `${keyPrefix}-${decision.id}`,
+      direction: "col",
+      w: "full",
+      px: 10,
+      py: 8,
+      gap: 4,
+      radius: 7,
+      fill: "status-warning-bg",
+      border: "status-warning",
+      borderWidth: 1,
+      label: `Open decision ${decision.id}`,
+    },
+    [
+      ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
+        ui.icon("warning", { size: 12, color: "status-warning" }),
+        ui.text("Decision needed", { size: 11, weight: "semibold", color: "text-strong" }),
+        reasonText ? ui.badge({ text: reasonText, variant: "warning" }) : null,
+        ui.spacer(),
+        scopeText ? ui.text(scopeText, { size: 11, mono: true, color: "text-weak" }) : null,
+      ]),
+      ui.text(decision.question, { size: 12, color: "text-strong", wrap: true }),
+      optionsText ? ui.text(optionsText, { size: 11, color: "text-weak", wrap: true }) : null,
+      ui.text("Read-only — answer through Head Chef.", { size: 11, color: "text-weaker" }),
+    ],
+  )
+}
+
+function renderTriageList(
+  input: PanelViewInput,
+  byBucket: Record<TriageBucket, OrderViewModel[]>,
+  selected: OrderViewModel | null,
+  totalWorking: number,
+  settings: RailSettings,
+  width: number | undefined,
+  globalDecisions: RailDecision[] = [],
+): any {
+  const { ui, view, nowMs } = input
+  const sections: any[] = []
+
+  if (globalDecisions.length > 0) {
+    sections.push(
+      ui.col({ key: "rail-open-decisions", w: "full", gap: 4 }, [
+        ui.row({ w: "full", px: 6, py: 2, align: "center", gap: 6 }, [
+          ui.text("Open Decisions", { size: 11, weight: "semibold", color: "status-warning", grow: 1 }),
+          ui.text(String(globalDecisions.length), { size: 11, color: "status-warning", mono: true, tabular: true }),
+        ]),
+        ...globalDecisions.map((d) => renderOpenDecisionNotice(ui, d, "rail-global-decision")),
+      ]),
+    )
+  }
+
+  for (const bucket of TRIAGE_BUCKETS) {
+    const bucketOrders = byBucket[bucket]
+    if (bucketOrders.length === 0) continue
+    const meta = TRIAGE_META[bucket]
+
+    const headerRow = ui.row({ w: "full", px: 6, py: 2, align: "center", gap: 6 }, [
+      ui.text(meta.title, { size: 11, weight: "semibold", color: meta.titleColor, grow: 1 }),
+      bucket === "cooking" && totalWorking > 0 && !input.stale
+        ? ui.badge({
+            key: "rail-agents-working",
+            text: `${agentCount(totalWorking)} working`,
+            variant: "accent",
+          })
+        : null,
+      ui.text(String(bucketOrders.length), {
+        key: `rail-section-count-${bucket}`,
+        size: 11,
+        color: bucket === "needs_you" ? "status-danger" : "text-weaker",
+        mono: true,
+        tabular: true,
+      }),
+    ])
+
+    const rows = bucketOrders.map((order) => {
+      const isSelected = selected?.card.id === order.card.id
+      const showApproval = settings.highlightApprovals && order.card.needsApproval
+      const isBlocked = order.card.blocked || order.tasks.some((t) => t.blocked)
+      const elapsedSource =
+        order.bucket === "cooking"
+          ? (order.card.startedAt ?? order.card.updatedAt ?? order.card.createdAt)
+          : (order.card.updatedAt ?? order.card.createdAt)
+      const elapsedLabel = settings.showElapsedTime ? formatElapsed(elapsedSource, nowMs) : ""
+      const borderColor = showApproval ? "status-warning" : isBlocked ? "status-danger" : "border-weak"
+      const borderWidth = showApproval || isBlocked ? 1 : 0
+
+      return ui.frame(
+        {
+          key: `rail-order-row-${order.card.id}`,
+          direction: "col",
+          w: "full",
+          px: 9,
+          py: 7,
+          gap: 3,
+          radius: 6,
+          fill: isSelected ? "surface-selected" : "bg-weak",
+          border: borderColor,
+          borderWidth,
+          cursor: "pointer",
+          focusable: true,
+          label: `Inspect order ${order.card.id}`,
+          onPress: view.Handler(() => input.onSelectOrder?.(order.card.id)),
+        },
+        [
+          ui.row({ w: "full", align: "center", gap: 6 }, [
+            renderOrderStatusDot(ui, order, settings),
+            ui.text(order.title, {
+              size: 12,
+              weight: isSelected ? "semibold" : "medium",
+              color: "text-strong",
+              truncate: true,
+              grow: 1,
+            }),
+            elapsedLabel
+              ? ui.text(elapsedLabel, {
+                  size: 11,
+                  color: "text-weaker",
+                  tabular: true,
+                  noWrap: true,
+                })
+              : null,
+          ]),
+          ui.row({ w: "full", pl: 18 }, [
+            ui.text(
+              order.card.holdReason
+                ? `${order.listSubtitle} · ${formatHoldReason(order.card.holdReason)}`
+                : order.listSubtitle,
+              {
+                size: 11,
+                color: order.quietState || order.card.holdReason ? "status-warning" : "text-weak",
+                truncate: true,
+                grow: 1,
+              },
+            ),
+          ]),
+        ],
+      )
+    })
+
+    sections.push(
+      ui.col({ key: `rail-section-${bucket}`, w: "full", gap: 4 }, [
+        headerRow,
+        ...rows,
+      ]),
+    )
+  }
+
+  return ui.frame(
+    {
+      key: "rail-triage-list",
+      direction: "col",
+      w: width ?? "full",
+      h: "full",
+      fill: "bg-weak",
+      border: "border-weak",
+      borderSides: width ? [0, 1, 0, 0] : [0, 0, 0, 0],
+      pad: 10,
+      gap: 12,
+      scrollY: true,
+    },
+    sections,
+  )
+}
+
+const taskOpensByDefault = (item: RailTaskItem) =>
   item.lane !== "served" &&
   (item.lane === "cooking" || item.blocked || item.phase === "awaiting-pickup") &&
   item.progress !== null
@@ -1120,194 +1311,325 @@ function renderPrControl(input: PanelViewInput, key: string, progress: RailProgr
   return ui.text(label, TEXT_SUBTLE)
 }
 
-function renderTaskCard(
+function renderTaskMarker(ui: any, item: RailTaskItem): any {
+  if (item.lane === "served") {
+    return ui.icon("circle-check", { size: 14, color: item.dismissed ? "icon-weak" : "status-success" })
+  }
+  if (item.blocked) {
+    return ui.icon("circle-x", { size: 14, color: "status-danger" })
+  }
+  if (item.lane === "cooking" || item.phase === "awaiting-pickup") {
+    return ui.frame({ w: 8, h: 8, radius: 4, fill: "accent" })
+  }
+  return ui.frame({ w: 8, h: 8, radius: 4, border: "border-strong", borderWidth: 1 })
+}
+
+function renderInspector(
   input: PanelViewInput,
-  item: RailTaskItem,
-  summary: RailOrderSummary | null,
+  order: OrderViewModel,
   settings: RailSettings,
-  expanded: boolean,
-  toggleKey: string,
+  isCompact: boolean,
+  decisions: RailDecision[] = [],
 ): any {
-  const { ui, view, nowMs, state } = input
-  const showApprovalHighlight = settings.highlightApprovals && item.needsApproval
-  const elapsedSource = item.lane === "cooking" ? (item.startedAt ?? item.updatedAt ?? item.createdAt) : (item.updatedAt ?? item.createdAt)
+  const { ui, view, state, nowMs } = input
+  const { card, tasks, summary } = order
+  const elapsedSource =
+    order.bucket === "cooking"
+      ? (card.startedAt ?? card.updatedAt ?? card.createdAt)
+      : (card.updatedAt ?? card.createdAt)
   const elapsedLabel = settings.showElapsedTime ? formatElapsed(elapsedSource, nowMs) : ""
-  const isIsolated = state?.isolatedOrderId === item.orderId
-  const cardIdKey = item.key
-  const hasProgress = item.progress !== null
-  const isCompletedClaimed = Boolean(item.lane === "served" && item.progress?.claimed)
-  const checkedCount = item.progress
-    ? item.progress.steps.filter((s) => s.status === "completed").length
-    : 0
-  const totalSteps = item.progress ? item.progress.steps.length : 0
+  const showApproval = settings.highlightApprovals && card.needsApproval
 
-  const borderColor = showApprovalHighlight
-    ? "status-warning"
-    : item.blocked
-      ? "status-danger"
-      : isIsolated
-        ? "accent"
-        : "border-weak"
+  const subtitleParts: string[] = [order.stageLabel]
+  if (card.stations.length > 0) subtitleParts.push(card.stations.join(", "))
+  if (settings.showAgent && card.agent) subtitleParts.push(card.agent)
+  if (tasks.length > 1) {
+    const blockedSuffix = summary.blocked > 0 ? ` · ${summary.blocked} blocked` : ""
+    subtitleParts.push(`${summary.done} of ${summary.total} tasks done${blockedSuffix}`)
+  }
 
-  const depsDone = item.dependsOn.filter((d) => !item.waitingOn.includes(d))
-  const depParts: string[] = []
-  if (item.waitingOn.length > 0) depParts.push(`Waits on: ${item.waitingOn.join(", ")}`)
-  if (depsDone.length > 0) depParts.push(`After: ${depsDone.map((d) => `${d} (done)`).join(", ")}`)
-  const depLine = depParts.join(" · ")
-
-  const stageLabel = phaseDisplayLabel(item.phase, item.stage)
-  const stageVariant = phaseBadgeVariant(item.phase, item.stage, item.lane)
-
-  const headerRow = ui.row(
+  const headerNode = ui.frame(
     {
-      key: `rail-card-header-${cardIdKey}`,
+      key: "rail-inspector-header",
+      direction: "col",
       w: "full",
-      align: "center",
-      gap: 6,
-      cursor: hasProgress ? "pointer" : undefined,
-      focusable: hasProgress,
-      label: `Toggle details for ${item.orderId} / ${item.nodeId}`,
-      onPress: view.Handler(() => input.onToggleCard(toggleKey)),
+      px: 16,
+      py: 12,
+      gap: 4,
+      fill: "bg-base",
+      border: "border-weak",
+      borderSides: [0, 0, 1, 0],
     },
     [
-      hasProgress
-        ? ui.icon(expanded ? "chevron-down" : "chevron-right", {
-            size: 13,
-            color: "icon-weak",
-          })
-        : null,
-      ui.text(item.taskName, { ...TEXT_CARD_ID, mono: !item.progress?.title, wrap: true, truncate: false }),
-      elapsedLabel
-        ? ui.text(elapsedLabel, {
-            size: 11,
-            color: "text-weaker",
-            tabular: true,
-            noWrap: true,
-          })
+      ui.row({ w: "full", align: "start", gap: 8 }, [
+        isCompact
+          ? ui.button({
+              key: "rail-inspector-back",
+              text: "Back",
+              icon: "chevron-left",
+              size: "small",
+              variant: "ghost",
+              onPress: view.Handler(() => input.onCloseCompactDetail?.()),
+            })
+          : null,
+        ui.text(order.title, {
+          size: 14,
+          weight: "semibold",
+          color: "text-strong",
+          wrap: true,
+          grow: 1,
+        }),
+        elapsedLabel
+          ? ui.text(elapsedLabel, {
+              size: 11,
+              color: "text-weaker",
+              tabular: true,
+              noWrap: true,
+            })
+          : null,
+      ]),
+      ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
+        ui.text(subtitleParts.join(" · "), { size: 11, color: "text-weak", wrap: true }),
+        showApproval
+          ? ui.badge({ text: "Approval", variant: "warning", icon: "warning" })
+          : null,
+        order.quietState && !order.stageLabel.toLowerCase().includes("no news")
+          ? ui.badge({ text: order.quietState, variant: "warning" })
+          : null,
+      ]),
+      order.title !== card.id
+        ? ui.text(card.id, { size: 11, color: "text-weaker", mono: true, wrap: true })
         : null,
     ],
   )
 
-  const badgeRow = ui.row({ ...ROW_WRAP, w: "full" }, [
-    ui.button({
-      key: `rail-order-badge-${cardIdKey}`,
-      text: `${item.badge.symbol} ${item.badge.label}`,
-      size: "small",
-      variant: isIsolated ? "outline" : "ghost",
-      focusable: true,
-      label: `Isolate order ${item.orderId}`,
-      onPress: view.Handler(() => input.onToggleIsolateOrder?.(item.orderId)),
-    }),
-    summary
-      ? ui.badge({
-          key: `rail-order-progress-${cardIdKey}`,
-          text: summary.progressLabel,
-          variant: summary.blocked > 0 ? "danger" : "subtle",
-          mono: true,
-        })
-      : null,
-  ])
+  const bodyChildren: any[] = []
+  const orderDecisions = decisions.filter((d) => d.orderId === card.id)
+  if (card.holdReason) {
+    bodyChildren.push(
+      ui.frame(
+        {
+          key: `rail-hold-reason-${card.id}`,
+          direction: "row",
+          w: "full",
+          px: 10,
+          py: 7,
+          gap: 6,
+          align: "center",
+          radius: 7,
+          fill: "status-warning-bg",
+          border: "status-warning",
+          borderWidth: 1,
+        },
+        [
+          ui.icon("warning", { size: 12, color: "status-warning" }),
+          ui.text(
+            `Hold reason: ${formatHoldReason(card.holdReason)} · Read-only — ask Head Chef to inspect or recover.`,
+            { size: 11, color: "text-strong", grow: 1, wrap: true },
+          ),
+        ],
+      ),
+    )
+  }
+  for (const decision of orderDecisions) {
+    bodyChildren.push(renderOpenDecisionNotice(ui, decision, "rail-order-decision"))
+  }
+  const anyClaimed = tasks.some((t) => Boolean(t.progress?.claimed))
+  const allServed = tasks.every((t) => t.lane === "served")
 
-  const fullIdText = item.synthetic
-    ? ui.text(item.orderId, { ...TEXT_MUTED, mono: true, wrap: true })
-    : ui.text(`${item.orderId} / ${item.nodeId}`, { ...TEXT_MUTED, mono: true, wrap: true })
+  if (tasks.length === 1) {
+    const item = tasks[0]
+    const defaultOpen = item.lane !== "served" && item.progress !== null
+    const toggleKey = defaultOpen ? `closed:${item.key}` : item.key
+    const toggled = Boolean(state?.expandedCards.has(toggleKey))
+    const expanded = toggled !== defaultOpen
 
-  const stageRow = ui.row(ROW_WRAP, [
-    ui.badge({
-      key: `rail-stage-${cardIdKey}`,
-      text: stageLabel,
-      variant: stageVariant,
-    }),
-    /^running, no news/i.test(item.state) && !/^running, no news/i.test(stageLabel)
-      ? ui.badge({
-          key: `rail-quiet-${cardIdKey}`,
-          text: item.state,
-          variant: "warning",
-        })
-      : null,
-    showApprovalHighlight
-      ? ui.badge({
-          text: "Approval",
-          variant: "warning",
-          icon: "warning",
-        })
-      : null,
-    item.blocked && !/fail|uncertain|block|escalat/i.test(stageLabel)
-      ? ui.badge({
-          text: "Blocked",
-          variant: "danger",
-          icon: "circle-exclamation",
-        })
-      : null,
-    ui.badge({
-      key: `rail-station-${cardIdKey}`,
-      text: item.station,
-      variant: "neutral",
-    }),
-    settings.showAgent && item.agent
-      ? ui.text(`· ${item.agent}`, {
-          size: 11,
-          color: "text-weak",
-          truncate: true,
-        })
-      : null,
-  ])
+    if (item.progress?.pr) {
+      bodyChildren.push(
+        ui.frame(
+          {
+            direction: "row",
+            w: "full",
+            py: 6,
+            gap: 8,
+            align: "center",
+            wrap: true,
+            border: "border-weak",
+            borderSides: [0, 0, 1, 0],
+          },
+          [
+            renderPrControl(input, item.key, item.progress),
+            item.progress.facts.length > 0
+              ? ui.text(item.progress.facts.join(" · "), { ...TEXT_SUBTLE, wrap: true })
+              : null,
+          ],
+        ),
+      )
+    }
 
-  const cardChildren: any[] = [headerRow, badgeRow, fullIdText, stageRow]
+    if (item.progress?.links && item.progress.links.length > 0) {
+      bodyChildren.push(
+        ui.col({ key: `rail-links-${item.key}`, w: "full", gap: 4 }, [
+          ui.text("Created on GitHub", { size: 12, weight: "semibold", color: "text-strong" }),
+          ...item.progress.links.map((link, i) =>
+            ui.button({
+              key: `rail-link-${item.key}-${i}`,
+              text: link.label,
+              icon: "outline-arrow-up-right",
+              size: "small",
+              variant: "ghost",
+              onPress: view.Handler(() => input.onOpenUrl(link.url)),
+            }),
+          ),
+        ]),
+      )
+    }
 
-  if (depLine) {
-    cardChildren.push(
-      ui.text(depLine, {
-        key: `rail-deps-${cardIdKey}`,
-        size: 11,
-        color: item.waitingOn.length > 0 ? "text-weak" : "text-weaker",
-        wrap: true,
-      }),
+    if (item.progress) {
+      if (item.lane === "served") {
+        bodyChildren.push(
+          ui.button({
+            key: `rail-checklist-toggle-${item.key}`,
+            text: `${expanded ? "Hide" : "Show"} recorded cook steps (${item.progress.steps.length})`,
+            icon: expanded ? "chevron-down" : "chevron-right",
+            size: "small",
+            variant: "ghost",
+            focusable: true,
+            onPress: view.Handler(() => input.onToggleCard(toggleKey)),
+          }),
+        )
+        if (expanded) {
+          bodyChildren.push(
+            renderChecklist(input, item.key, item.progress, {
+              completed: true,
+              suppressClaimedCaption: false,
+              suppressFacts: Boolean(item.progress.pr),
+              suppressLinks: true,
+            }),
+          )
+        }
+      } else {
+        bodyChildren.push(
+          ui.row(
+            {
+              key: `rail-task-header-${item.key}`,
+              w: "full",
+              align: "center",
+              gap: 6,
+              cursor: "pointer",
+              focusable: true,
+              label: `Toggle steps for ${item.orderId} / ${item.nodeId}`,
+              onPress: view.Handler(() => input.onToggleCard(toggleKey)),
+            },
+            [
+              ui.icon(expanded ? "chevron-down" : "chevron-right", { size: 13, color: "icon-weak" }),
+              ui.text("Progress", { size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
+              ui.text(`${item.progress.steps.length} steps`, TEXT_MUTED),
+            ],
+          ),
+        )
+        if (expanded) {
+          bodyChildren.push(
+            renderChecklist(input, item.key, item.progress, {
+              completed: false,
+              suppressClaimedCaption: true,
+              suppressFacts: Boolean(item.progress.pr),
+              suppressLinks: true,
+            }),
+          )
+        }
+      }
+    } else if (item.lane !== "served") {
+      bodyChildren.push(
+        ui.text(phaseDisplayLabel(item.phase, item.stage), TEXT_SUBTLE),
+      )
+    }
+  } else {
+    const timelineNodes = tasks.map((item, idx) => {
+      const isLast = idx === tasks.length - 1
+      const defaultOpen = taskOpensByDefault(item)
+      const toggleKey = defaultOpen ? `closed:${item.key}` : item.key
+      const toggled = Boolean(state?.expandedCards.has(toggleKey))
+      const expanded = item.progress !== null && toggled !== defaultOpen
+
+      const depsDone = item.dependsOn.filter((d) => !item.waitingOn.includes(d))
+      const metaParts: string[] = [item.nodeId, item.station]
+      if (item.progress?.facts?.length) metaParts.push(...item.progress.facts)
+      if (item.waitingOn.length > 0) metaParts.push(`Waits on: ${item.waitingOn.join(", ")}`)
+      if (depsDone.length > 0) metaParts.push(`After: ${depsDone.join(", ")}`)
+      if (settings.showAgent && item.agent) metaParts.push(item.agent)
+      if (item.progress?.pr) metaParts.push(phaseDisplayLabel(item.phase, item.stage))
+
+      const rightDeliverable = item.progress?.pr
+        ? renderPrControl(input, item.key, item.progress)
+        : ui.text(phaseDisplayLabel(item.phase, item.stage), {
+            size: 11,
+            weight: item.lane === "cooking" || item.blocked ? "medium" : "regular",
+            color: phaseTextColor(item.phase, item.lane),
+            noWrap: true,
+          })
+
+      return ui.row({ key: `rail-task-${item.key}`, w: "full", gap: 10, align: "stretch" }, [
+        ui.col({ w: 16, align: "center", gap: 4, pt: 2 }, [
+          renderTaskMarker(ui, item),
+          !isLast ? ui.frame({ w: 1, grow: 1, fill: "border-weak" }) : null,
+        ]),
+        ui.col({ grow: 1, minW: 0, gap: 4, pb: isLast ? 0 : 12 }, [
+          ui.row(
+            {
+              key: `rail-task-header-${item.key}`,
+              w: "full",
+              align: "start",
+              gap: 8,
+              cursor: item.progress ? "pointer" : undefined,
+              focusable: Boolean(item.progress),
+              label: `Toggle details for ${item.orderId} / ${item.nodeId}`,
+              onPress: view.Handler(() => {
+                if (item.progress) input.onToggleCard(toggleKey)
+              }),
+            },
+            [
+              ui.text(item.taskName, {
+                size: 12,
+                weight: "medium",
+                color: "text-strong",
+                wrap: true,
+                grow: 1,
+              }),
+              rightDeliverable,
+            ],
+          ),
+          ui.text(metaParts.join(" · "), { size: 11, color: "text-weaker", wrap: true }),
+          expanded && item.progress
+            ? renderChecklist(input, item.key, item.progress, {
+                completed: item.lane === "served",
+                suppressClaimedCaption: true,
+                suppressFacts: true,
+              })
+            : null,
+        ]),
+      ])
+    })
+    bodyChildren.push(ui.col({ w: "full", gap: 2 }, timelineNodes))
+  }
+
+  if (anyClaimed && !(tasks.length === 1 && allServed)) {
+    bodyChildren.push(
+      ui.text(
+        allServed
+          ? "Recorded cook checklist (not updated after completion)."
+          : "Cook-reported steps · final delivery verified by Pass.",
+        TEXT_MUTED,
+      ),
     )
   }
 
-  if (item.progress?.pr) {
-    cardChildren.push(
-      ui.row({ ...ROW_WRAP, w: "full" }, [renderPrControl(input, cardIdKey, item.progress)]),
-    )
-  }
-
-  if (isCompletedClaimed && !expanded) {
-    cardChildren.push(
-      ui.button({
-        key: `rail-checklist-toggle-${cardIdKey}`,
-        text: `Cook checklist (${checkedCount}/${totalSteps} checked)`,
-        icon: "chevron-right",
-        size: "small",
-        variant: "ghost",
-        focusable: true,
-        onPress: view.Handler(() => input.onToggleCard(toggleKey)),
-      }),
-    )
-  }
-
-  if (expanded && item.progress) {
-    cardChildren.push(ui.divider({ my: 2 }))
-    cardChildren.push(
-      renderChecklist(input, cardIdKey, item.progress, {
-        completed: item.lane === "served",
-      }),
-    )
-  }
-
-  return ui.frame(
-    {
-      key: `rail-card-${cardIdKey}`,
-      direction: "col",
-      w: "full",
-      pad: 10,
-      gap: 6,
-      radius: 8,
-      fill: "surface-1",
-      border: borderColor,
-      borderWidth: showApprovalHighlight || isIsolated ? 1.5 : 1,
-    },
-    cardChildren,
+  return ui.col(
+    { key: "rail-inspector", grow: 1, minW: 0, h: "full", fill: "bg-base" },
+    [
+      headerNode,
+      ui.col({ w: "full", grow: 1, px: 16, py: 12, gap: 12, scrollY: true }, bodyChildren),
+    ],
   )
 }
 
@@ -1338,7 +1660,12 @@ function renderChecklist(
   input: PanelViewInput,
   key: string,
   progress: RailProgress,
-  opts: { completed?: boolean } = {},
+  opts: {
+    completed?: boolean
+    suppressClaimedCaption?: boolean
+    suppressFacts?: boolean
+    suppressLinks?: boolean
+  } = {},
 ): any {
   const { ui, view, nowMs, stale, state } = input
   const { steps, facts } = progress
@@ -1365,7 +1692,7 @@ function renderChecklist(
     )
   }
 
-  const rows = steps.map((step, i) => {
+  const renderStepRow = (step: RailProgress["steps"][number], i: number) => {
     const current = step.status === "in_progress"
     const here = current || step.status === "stopped"
     return ui.row({ key: `rail-step-${key}-${i}`, w: "full", gap: 8, align: "start", role: "listitem" }, [
@@ -1383,27 +1710,85 @@ function renderChecklist(
         ...(here ? activityLines : []),
       ]),
     ])
-  })
+  }
 
-  const claimedNotice = progress.claimed
-    ? opts.completed
-      ? "Recorded cook checklist (not updated after completion)"
-      : "Steps written by the cook; the last one is checked."
-    : null
+  const rows: any[] = []
+  const currentIdx = steps.findIndex((s) => s.status === "in_progress" || s.status === "stopped")
+  const collapseDone =
+    !opts.completed &&
+    currentIdx >= 3 &&
+    !state?.expandedDoneSteps.has(key) &&
+    steps.slice(0, currentIdx).every((s) => s.status === "completed")
+  const pendingAfterIndices =
+    !opts.completed && currentIdx >= 0
+      ? steps
+          .map((s, idx) => (idx > currentIdx && s.status === "pending" ? idx : -1))
+          .filter((idx) => idx >= 0)
+      : []
+  const collapsePending =
+    !opts.completed &&
+    pendingAfterIndices.length >= 4 &&
+    !state?.expandedPendingSteps.has(key)
+  const hiddenPendingStart = collapsePending ? pendingAfterIndices[2] : Infinity
+
+  if (collapseDone) {
+    rows.push(
+      ui.button({
+        key: `rail-done-steps-toggle-${key}`,
+        text: `${currentIdx} completed steps`,
+        icon: "chevron-right",
+        size: "small",
+        variant: "ghost",
+        onPress: view.Handler(() => input.onToggleDoneSteps?.(key)),
+      }),
+    )
+  }
+
+  let pendingToggleAdded = false
+  for (let i = 0; i < steps.length; i += 1) {
+    if (collapseDone && i < currentIdx) continue
+    if (collapsePending && i >= hiddenPendingStart && steps[i].status === "pending") {
+      if (!pendingToggleAdded) {
+        pendingToggleAdded = true
+        rows.push(
+          ui.button({
+            key: `rail-pending-steps-toggle-${key}`,
+            text: `${pendingAfterIndices.length - 2} more upcoming steps`,
+            icon: "chevron-right",
+            size: "small",
+            variant: "ghost",
+            onPress: view.Handler(() => input.onTogglePendingSteps?.(key)),
+          }),
+        )
+      }
+      continue
+    }
+    rows.push(renderStepRow(steps[i], i))
+  }
+
+  const claimedNotice =
+    progress.claimed && !opts.suppressClaimedCaption
+      ? opts.completed
+        ? "Recorded cook checklist (not updated after completion)"
+        : "Steps written by the cook; the last one is checked."
+      : null
 
   return ui.col({ key: `rail-steps-${key}`, w: "full", gap: 6, px: 4, py: 2 }, [
     claimedNotice ? ui.text(claimedNotice, TEXT_MUTED) : null,
     ui.col({ w: "full", gap: 6, role: "list", label: "Progress" }, rows),
-    ...(progress.links ?? []).map((link, i) =>
-      ui.button({
-        key: `rail-link-${key}-${i}`,
-        text: link.label,
-        icon: "outline-arrow-up-right",
-        size: "small",
-        variant: "ghost",
-        onPress: view.Handler(() => input.onOpenUrl(link.url)),
-      })),
-    facts.length > 0 ? ui.text(facts.join(" · "), { ...TEXT_SUBTLE, wrap: true }) : null,
+    ...(!opts.suppressLinks
+      ? (progress.links ?? []).map((link, i) =>
+          ui.button({
+            key: `rail-link-${key}-${i}`,
+            text: link.label,
+            icon: "outline-arrow-up-right",
+            size: "small",
+            variant: "ghost",
+            onPress: view.Handler(() => input.onOpenUrl(link.url)),
+          }),
+        )
+      : []),
+    !opts.suppressFacts && facts.length > 0 ? ui.text(facts.join(" · "), { ...TEXT_SUBTLE, wrap: true }) : null,
   ])
 }
 
@@ -1903,6 +2288,50 @@ function renderCapacityIndicator(ui: any, station: RailStation): any {
   )
 }
 
+function formatTokens(tokens: number): string {
+  if (tokens < 1000) return `${tokens} tok`
+  return `${(tokens / 1000).toFixed(tokens < 10_000 ? 1 : 0)}k tok`
+}
+
+function renderSupervisorLine(ui: any, stationId: string, supervisor: RailSupervisor, asOfMs: number): any {
+  const isStale = supervisor.lastSeenAt !== null && asOfMs - supervisor.lastSeenAt >= RAIL_QUIET_MS
+  const needsAttention = isSupervisorAttentionNeeded(supervisor) || isStale
+  const parts: string[] = [`Supervisor: ${supervisor.status}`]
+  if (isStale && supervisor.lastSeenAt !== null) {
+    parts.push(`last seen ${formatElapsed(supervisor.lastSeenAt, asOfMs)} ago`)
+  }
+  if (supervisor.knowledgePending > 0) {
+    parts.push(`${supervisor.knowledgePending} knowledge pending`)
+  }
+  if (supervisor.compactions > 0) {
+    parts.push(`${supervisor.compactions} compact`)
+  }
+  if (supervisor.estimatedTokens !== null && supervisor.estimatedTokens > 0 && (needsAttention || supervisor.knowledgePending > 0 || supervisor.compactions > 0)) {
+    parts.push(formatTokens(supervisor.estimatedTokens))
+  }
+
+  const children: any[] = [
+    ui.text(parts.join(" · "), {
+      size: 11,
+      color: needsAttention ? "status-warning" : supervisor.knowledgePending > 0 || supervisor.compactions > 0 ? "text-weak" : "text-weaker",
+      wrap: true,
+    }),
+  ]
+  if (supervisor.lastError) {
+    children.push(
+      ui.badge({
+        text: supervisor.lastError,
+        variant: "danger",
+        mono: true,
+      }),
+    )
+  }
+  if (needsAttention) {
+    children.push(ui.text("Check with Head Chef", { size: 11, color: "text-weaker" }))
+  }
+  return ui.row({ ...ROW_WRAP, key: `rail-station-supervisor-${stationId}`, w: "full", gap: 6 }, children)
+}
+
 function renderStationCard(
   input: PanelViewInput,
   station: RailStation,
@@ -2059,6 +2488,10 @@ function renderStationCard(
     children.push(ui.row(ROW_WRAP, metaChips))
   }
 
+  if (station.supervisor) {
+    children.push(renderSupervisorLine(ui, station.id, station.supervisor, input.state?.snapshot?.asOf ?? input.nowMs))
+  }
+
   children.push(ui.divider({ my: 1 }))
   children.push(activityNode)
 
@@ -2099,7 +2532,7 @@ function renderStationAssignment(
   assignment: RailStationAssignment,
   settings: RailSettings,
 ): any {
-  const { ui, nowMs } = input
+  const { ui, view, nowMs } = input
   // Judge silence on the snapshot's clock, not this computer's.
   const asOf = input.state?.snapshot?.asOf ?? nowMs
   const statusMeta = isQuietAssignment(assignment, asOf)
@@ -2162,6 +2595,10 @@ function renderStationAssignment(
       fill: "surface-2",
       border: assignmentBorder,
       borderWidth: 1,
+      cursor: "pointer",
+      focusable: true,
+      label: `Open order ${assignment.orderId} in Board`,
+      onPress: view.Handler(() => input.onJumpToOrder?.(assignment.orderId)),
     },
     [
       ui.row({ w: "full", align: "center", gap: 6 }, [
