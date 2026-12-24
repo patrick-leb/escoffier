@@ -611,7 +611,8 @@ export function intersectProjectOptions(policy, options, canonicalDir) {
     return { ok: false, reason: "unregistered_location" }
   }
 
-  const activeLocalStationIds = new Set()
+  // Omitted: every station registered at this root. An explicit [] activates none.
+  const activeLocalStationIds = new Set(options.stations === undefined ? localRegistered.map((st) => st.id) : [])
   if (options.stations !== undefined) {
     if (!Array.isArray(options.stations)) {
       return { ok: false, reason: "invalid_options_stations" }

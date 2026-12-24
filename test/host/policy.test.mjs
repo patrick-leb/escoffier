@@ -295,3 +295,48 @@ test("B policy: validates shipped example policy shapes against schema rules", (
     sb.cleanup()
   }
 })
+
+test("B policy: omitted options.stations activates every station at that root, [] activates none", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const hq = path.join(sb.base, "hq")
+    const repo = path.join(sb.base, "repo")
+    const locations = [[hq, ["alpha"]], [repo, ["beta", "gamma"]]].map(([root, ids]) => ({
+      root,
+      stations: ids.map((id) => {
+        const manifest = `.opencode/stations/${id}.json`
+        writeStationManifest(root, manifest, createDemoManifest(id, root))
+        return { id, manifest, forgeRepo: `example/${id}`, jiraSite: null, legacy: {} }
+      }),
+    }))
+    writePrivatePolicy(sb.kitchenHome, "home", { ...buildHomePolicy(hq, []), locations })
+
+    const active = (locationDirectory, options) => {
+      const res = loadAndIntersectPolicy({ options: { profile: "home", ...options }, locationDirectory, kitchenHome: sb.kitchenHome })
+      assert.equal(res.ok, true)
+      return [...res.activeLocalStationIds]
+    }
+    assert.deepEqual(active(hq, {}), ["alpha"])
+    assert.deepEqual(active(repo, {}), ["beta", "gamma"])
+    assert.deepEqual(active(repo, { stations: [".opencode/stations/gamma.json"] }), ["gamma"])
+    assert.deepEqual(active(repo, { stations: [] }), [])
+
+    // A reserved dispatch is picked up with the same shared options used at HQ
+    pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+    let t = 1_700_000_000_000
+    const now = () => (t += 100)
+    const order = { id: "o1", nodes: [{ id: "n1", station: "beta", source: "direct:o1:n1", after: [], brief: "Report only" }] }
+    assert.ok((await pass.apply({ type: "submit", id: "submit:o1", now: now(), order })).ok)
+    const ctx = createFakeCtx({ directory: repo, options: { profile: "home" } })
+    cleanup = await start(ctx, { pass, now, kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true })
+    await cleanup.controller.worker.tick()
+    assert.equal(ctx.__test.prompts.length, 1)
+    assert.equal((await pass.read()).tasks[0].state, "sent")
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})

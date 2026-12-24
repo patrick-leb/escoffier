@@ -33,7 +33,7 @@ Set `ESCOFFIER_PROFILE` to `home` or `work` in the trusted server environment. T
 | Key | Type and default | Meaning |
 |---|---|---|
 | `profile` | required string | `home` or `work`, matching the installation |
-| `stations` | string array, `[]` | Unique registered manifest paths relative to the location; no path escapes |
+| `stations` | string array, all registered at this location | Unique registered manifest paths relative to the location; no path escapes |
 | `mode` | string, inherits policy | May only lower [intake mode](recipes.md#choose-an-intake-mode); not a global read-only switch |
 | `jobs` | array, inherits policy | Exact approved **inner job objects**, not IDs or registration wrappers. `[]` selects none. Only jobs for this root run locally. |
 | `catalog` | array, inherits policy | Exact approved entries only, without duplicates. `[]` selects none. |
@@ -42,7 +42,7 @@ Set `ESCOFFIER_PROFILE` to `home` or `work` in the trusted server environment. T
 | `rail` | optional object | Read-only [Rail board](rail.md#configure-the-rail) display settings (`servedRetentionHours` `1..8760` default `24`, `autoRefreshSeconds` `5..300` default `10`, `showAgent`, `showElapsedTime`, `highlightApprovals` default `true`). Display only; never widens authority or purges history. |
 | `compaction` | optional object | Opt-in model window cap for supported isolated standalone setups: `{ "autoCompactTokens": 276000 }` (integer `16000..10000000`). Omitted by default (disabled). When set, registers a `ctx.model.transform` that caps effective `limit.context` and `limit.input` (for `276000`, cap `324705` under OpenCode's default 15% buffer / 16k floor) without raising smaller limits, inventing missing limits or modifying `limit.output`. |
 
-An omitted `stations` list activates no local stations; it does not erase the private registry used for planning. Jobs have their own scope. Use explicit restrictive options as in the [Home configuration](install.md#home-configuration) rather than relying on omissions.
+An omitted `stations` list activates every station the private policy registers at that location, so one shared plugin entry can serve several projects. List manifests to narrow this, or use `[]` to activate none; neither erases the private registry used for planning. Jobs have their own scope. A station's worker runs only while its location is loaded in OpenCode.
 
 ## Private policy fields
 
