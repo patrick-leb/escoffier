@@ -123,8 +123,25 @@ export function createMockScheduler() {
   }
 }
 
+// Read from OpenCode Desktop, which stops drawing the whole panel on a bad weight or colour.
+const WEIGHTS = ["regular", "medium", "semibold", "bold"]
+const COLOR = /^(bg-(base|weak|strong)|surface-([1-4]|hover|press|selected|inverse)|text-(strong|base|weak|weaker|muted|faint|chrome|on-accent|interactive)|icon-(strong|base|weak|weaker|on-accent)|border-(strong|base|weak|focus)|accent(-hover|-subtle)?|status-(success|warning|danger|info)(-bg)?|status-danger-strong)$/
+const ICONS = ["archive", "checklist", "chevron-down", "chevron-left", "chevron-right", "circle-check", "circle-exclamation", "circle-x",
+  "clock", "layout-right", "magnifying-glass", "outline-arrow-up-right", "refresh", "warning"]
+
+function checkStyle({ weight, icon, ...props }) {
+  if (weight !== undefined && !WEIGHTS.includes(weight)) throw new Error(`unknown weight ${weight}`)
+  if (icon !== undefined && !ICONS.includes(icon)) throw new Error(`unknown icon ${icon}`)
+  for (const name of ["color", "bg", "border"]) {
+    if (typeof props[name] === "string" && !props[name].startsWith("#") && !COLOR.test(props[name])) {
+      throw new Error(`unknown ${name} ${props[name]}`)
+    }
+  }
+}
+
 export function createMockUi() {
   function node(type, props = {}, children = []) {
+    checkStyle(type === "icon" ? { ...props, icon: props.name } : props)
     return {
       type,
       props,

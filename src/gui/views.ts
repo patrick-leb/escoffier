@@ -1094,7 +1094,7 @@ const STEP_ICON_SIZE = 14
 function renderStepIcon(input: PanelViewInput, status: string, spinning: boolean): any {
   const { ui } = input
   if (status === "completed") {
-    return ui.icon("circle-check-bold", { size: STEP_ICON_SIZE, color: "status-success", role: "img", label: "Done" })
+    return ui.icon("circle-check", { size: STEP_ICON_SIZE, color: "status-success", role: "img", label: "Done" })
   }
   if (status === "stopped") {
     return ui.icon("circle-x", { size: STEP_ICON_SIZE, color: "status-danger", role: "img", label: "Stopped" })
@@ -1146,7 +1146,7 @@ function renderChecklist(input: PanelViewInput, key: string, progress: RailProgr
       ui.col({ grow: 1, minW: 0, gap: 2 }, [
         ui.text(current && active && view.reducedMotion ? `${step.text} (working)` : step.text, {
           size: 12,
-          weight: here ? "semibold" : "normal",
+          weight: here ? "semibold" : "regular",
           color: here ? "text-strong" : step.status === "completed" ? "text-base" : "text-weaker",
           wrap: true,
         }),
