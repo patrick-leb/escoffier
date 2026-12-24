@@ -71,7 +71,7 @@ async function fixture(t, profile, ids, { formBehavior = "reject", jira = false 
         type: "enqueue", id: taskId, now: 1, taskId, kind: "job", target, due: 1, payload: {},
       })).ok)
     }
-    ctx.__test.emitEvent({ type: "session.idle" })
+    ctx.__test.emitEvent({ type: "config.updated" })
     await setImmediate()
     return pass.read()
   }

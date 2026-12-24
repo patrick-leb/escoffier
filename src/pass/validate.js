@@ -38,6 +38,7 @@ const fields = new Map([
   ["settle", ["taskId", "fence", "state", "due", "result"]],
   ["finish", ["taskId", "state", "result"]],
   ["resolve", ["taskId", "state", "result"]],
+  ["batch", ["commands"]],
   ["recover", []],
 ])
 
@@ -122,6 +123,8 @@ export function valid(c) {
       return integer(c.fence) && c.fence >= 0 && (c.state === "pending"
         ? integer(c.due) && c.due >= c.now
         : ["sent", "done", "failed", "uncertain"].includes(c.state) && c.due === null)
+    case "batch": return Array.isArray(c.commands) && c.commands.length >= 1 && c.commands.length <= 32 &&
+      c.commands.every(sub => object(sub) && sub.type !== "batch" && valid(sub))
     case "recover": return true
   }
 }

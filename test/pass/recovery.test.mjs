@@ -152,7 +152,7 @@ test("offline backup restores replay history and profile; refuse future and fore
   await assert.rejects(openPass(other), /schema/)
 })
 
-test("storage faults close the handle; busy timeout leaves no partial writes", async t => {
+test("busy timeout leaves no partial writes and keeps the handle open; non-busy faults close it", async t => {
   const {pass, config} = await fixture(t)
   const other = new DatabaseSync(config.file)
   other.exec("BEGIN IMMEDIATE")
@@ -162,9 +162,14 @@ test("storage faults close the handle; busy timeout leaves no partial writes", a
     other.exec("ROLLBACK")
     other.close()
   }
-  await assert.rejects(pass.apply({type: "recover", id: "r", now: 2}), /closed/)
-  const {pass: reopened} = await fixture(t, config)
-  assert.equal((await reopened.read()).rev, 0)
+  assert.equal((await pass.read()).rev, 0)
+  assert.equal((await pass.apply({type: "recover", id: "r", now: 2})).ok, true)
+
+  const corrupt = new DatabaseSync(config.file)
+  corrupt.exec("PRAGMA user_version=99")
+  corrupt.close()
+  await assert.rejects(pass.apply({type: "recover", id: "r2", now: 3}), /schema/)
+  await assert.rejects(pass.apply({type: "recover", id: "r3", now: 4}), /closed/)
 })
 
 test("private profile paths reject unsafe modes, links and sidecars", async t => {

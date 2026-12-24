@@ -22,7 +22,7 @@ function snapshot(db) {
 function advancesDecision(previous, next) {
   if (previous?.status !== "pending" || !next?.status) return false
   if (previous.formId != null && previous.formId !== next.formId) return false
-  const frozen = ({status, formId, consumedAt, settledAt, ...rest}) => JSON.stringify(rest)
+  const frozen = ({status, formId, consumedAt, settledAt, answer, ...rest}) => JSON.stringify(rest)
   return frozen(previous) === frozen(next)
 }
 
@@ -190,6 +190,21 @@ function execute(db, c) {
     case "settle":
     case "finish":
     case "resolve": return transition(db, c)
+    case "batch": {
+      const results = []
+      db.exec("SAVEPOINT escoffier_batch")
+      for (const sub of c.commands) {
+        const res = execute(db, {...sub, now: c.now})
+        if (!res.ok) {
+          db.exec("ROLLBACK TO escoffier_batch")
+          db.exec("RELEASE escoffier_batch")
+          return res
+        }
+        results.push(res.value)
+      }
+      db.exec("RELEASE escoffier_batch")
+      return ok(results)
+    }
     case "recover": {
       const expired = db.prepare(`SELECT body FROM tasks WHERE json_extract(body,'$.state')='leased'
         AND json_extract(body,'$.until')<=?`).all(c.now)
@@ -203,21 +218,34 @@ function execute(db, c) {
   }
 }
 
-function apply(db, c) {
-  const {now, ...operation} = c
-  const digest = createHash("sha256").update(JSON.stringify(operation)).digest("hex")
-  const old = db.prepare("SELECT digest,receipt FROM events WHERE id=?").get(c.id)
-  if (old) return old.digest === digest ? ok(JSON.parse(old.receipt)) : fail("conflict")
-  if (!valid(c)) return fail("invalid")
-  const result = execute(db, c)
-  if (result.ok && result.value !== null && result.value !== 0) {
-    db.prepare("INSERT INTO events(id,type,now,digest,receipt) VALUES (?,?,?,?,?)")
-      .run(c.id, c.type, now, digest, JSON.stringify(result.value))
+function digestBody(c) {
+  const {now: _now, ...operation} = c
+  if (operation.type === "batch" && Array.isArray(operation.commands)) {
+    operation.commands = operation.commands.map(({now: _subNow, ...sub}) => sub)
   }
-  return result
+  return createHash("sha256").update(JSON.stringify(operation)).digest("hex")
 }
 
-export async function openPass({file, profile}) {
+function apply(db, c) {
+  const digest = digestBody(c)
+  const old = db.prepare("SELECT digest,receipt FROM events WHERE id=?").get(c.id)
+  if (old) return old.digest === digest ? {result: ok(JSON.parse(old.receipt)), rev: null} : {result: fail("conflict"), rev: null}
+  if (!valid(c)) return {result: fail("invalid"), rev: null}
+  const result = execute(db, c)
+  let rev = null
+  if (result.ok && result.value !== null && result.value !== 0) {
+    const info = db.prepare("INSERT INTO events(id,type,now,digest,receipt) VALUES (?,?,?,?,?)")
+      .run(c.id, c.type, c.now, digest, JSON.stringify(result.value))
+    rev = Number(info.lastInsertRowid)
+  }
+  return {result, rev}
+}
+
+const isTransientBusy = error =>
+  [5, 6].includes(error?.errcode & 0xff) ||
+  /SQLITE_BUSY|SQLITE_LOCKED|database is locked/i.test(String(error?.message ?? ""))
+
+export async function openPass({file, profile, onWrite = null}) {
   const db = connect(file, profile)
   let closed = false
   function close() {
@@ -232,7 +260,7 @@ export async function openPass({file, profile}) {
         return fn()
       })
     } catch (error) {
-      close()
+      if (!isTransientBusy(error)) close()
       throw error
     }
   }
@@ -240,7 +268,16 @@ export async function openPass({file, profile}) {
     async read() { return run(false, () => snapshot(db)) },
     async apply(input) {
       const command = envelope(input)
-      return command ? run(true, () => apply(db, command)) : fail("invalid")
+      if (!command) return fail("invalid")
+      const outcome = run(true, () => apply(db, command))
+      if (outcome.rev !== null && typeof onWrite === "function") {
+        try {
+          onWrite(command, {rev: outcome.rev, value: outcome.result.value})
+        } catch {
+          // Observer errors must never fail committed writes.
+        }
+      }
+      return outcome.result
     },
     async close() { close() },
   }

@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process"
 import os from "node:os"
 import { randomUUID } from "node:crypto"
+import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import * as service from "../service/index.js"
@@ -15,7 +16,7 @@ import { registerRailRpc } from "./rail.js"
 import { createRailPrReader } from "./rail-pr.js"
 import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile, sleepingProjects } from "./settings.js"
 import { registerTools } from "./tools.js"
-import { createWorker } from "./worker.js"
+import { createWorker, wakeScope } from "./worker.js"
 
 export { consentMessage, createSignedConsentVerifier } from "./approval.js"
 export { createGitHubBacklogBinding, preflightBacklogJob } from "./backlog.js"
@@ -57,7 +58,12 @@ export function createEscoffierPlugin(providers) {
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,
           async openPass(options) {
             const mod = await import("../pass/index.js")
-            pass = await mod.openPass(options)
+            pass = await mod.openPass({
+              ...options,
+              onWrite: (cmd, info) => {
+                wakeScope(options.profile, ctx.location?.directory, { cmd, rev: info?.rev })
+              },
+            })
             return pass
           },
         })
@@ -268,23 +274,55 @@ export async function start(ctx, deps = {}) {
 
   const stopSlack = await subscribeSlack({ ctx, state, providers, worker, now })
 
-  // Subscribe to relevant events as hints only (reconcile on wake/tick)
+  // Subscribe to real OpenCode SDK 2.5.1 events; resubscribe with backoff on overflow/error.
   const eventController = new AbortController()
   let eventLoopPromise = null
   if (policy.ok && pass && ctx?.event?.subscribe && deps.disableEventLoop !== true) {
+    const EVENT_TYPES = [
+      "config.updated",
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+      "session.compaction.ended",
+      "session.compaction.failed",
+    ]
     eventLoopPromise = (async () => {
-      try {
-        for await (const ev of ctx.event.subscribe({
-          types: ["config.updated", "session.idle"],
-          signal: eventController.signal,
-        })) {
-          if (eventController.signal.aborted) break
-          if (ev?.type === "config.updated" || ev?.type === "session.idle") {
+      let backoffMs = 1_000
+      while (!eventController.signal.aborted) {
+        try {
+          for await (const ev of ctx.event.subscribe({
+            types: EVENT_TYPES,
+            signal: eventController.signal,
+          })) {
+            if (eventController.signal.aborted) break
+            backoffMs = 1_000
+            if (ev?.type === "config.updated") {
+              void worker.wake().catch(() => {})
+              continue
+            }
+            const sid = ev?.data?.sessionID ?? ev?.data?.session?.id ?? null
+            if (!sid) continue
+            const snap = await pass.read().catch(() => null)
+            if (!snap) {
+              void worker.wake().catch(() => {})
+              continue
+            }
+            const hasBinding = snap.records?.some((r) => r.space === "binding" && r.data?.sessionID === sid)
+            if (!hasBinding) continue
+            if (typeof deps.onSessionEvent === "function") {
+              try { await deps.onSessionEvent(ev, sid) } catch {}
+            }
             void worker.wake().catch(() => {})
           }
+          if (eventController.signal.aborted) break
+        } catch {
+          if (eventController.signal.aborted) break
         }
-      } catch {
-        // Stream aborted during cleanup
+        await sleep(backoffMs, null, { signal: eventController.signal, ref: false }).catch(() => {})
+        backoffMs = Math.min(30_000, backoffMs * 2)
+        if (!eventController.signal.aborted) {
+          void worker.wake().catch(() => {})
+        }
       }
     })()
   }

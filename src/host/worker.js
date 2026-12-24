@@ -1,6 +1,5 @@
 import {
   DEFAULT_LEASE_TTL_MS,
-  DEFAULT_TICK_MS,
   JIRA_SOURCE_RE,
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
@@ -19,7 +18,7 @@ import {
 } from "./sessions.js"
 import { drainHeadNotifications } from "./notifications.js"
 import { reportProblem } from "./problems.js"
-import { orderKitchenFixes } from "./sous-chef.js"
+import { STALL_MS, UNCERTAIN_MS, orderKitchenFixes } from "./sous-chef.js"
 import {
   MAX_RETRY_AFTER_MS,
   extractRetryAfterMs,
@@ -51,10 +50,86 @@ function arePredecessorsDone(order, node) {
 
 // Running workers in this server process, by canonical project root.
 const liveWorkers = serverWide("liveWorkers", () => new Map())
+const pendingWakeScopes = serverWide("pendingWakeScopes", () => new Set())
+const railListeners = serverWide("railListeners", () => new Set())
+
+export function onRailChanged(listener) {
+  if (typeof listener !== "function") return () => {}
+  railListeners.add(listener)
+  return () => railListeners.delete(listener)
+}
 
 export function wakeHead(headRoot) {
   if (!headRoot) return
   void liveWorkers.get(headRoot)?.()?.catch?.(() => {})
+}
+
+/** Coalesced wake triggered by Pass `onWrite` for all live workers of a profile. */
+export function wakeScope(profile, _originRoot, info = {}) {
+  for (const listener of [...railListeners]) {
+    try { listener({ profile, rev: info?.rev ?? null }) } catch {}
+  }
+  const key = profile || "default"
+  if (pendingWakeScopes.has(key)) return
+  pendingWakeScopes.add(key)
+  queueMicrotask(() => {
+    pendingWakeScopes.delete(key)
+    for (const [, fn] of liveWorkers) {
+      if (fn.profile && profile && fn.profile !== profile) continue
+      void fn()?.catch?.(() => {})
+    }
+  })
+}
+
+const MAX_TIMEOUT_MS = 2_147_483_647
+const WAKE_STATION_TIMEOUT_MS = 3_000
+const ERROR_RETRY_MS = 30_000
+const MIN_LEASE_FLOOR_MS = 1_000
+
+/**
+ * Computes the single earliest future deadline across local schedules, active/pending/stalled
+ * tasks, and retrying notifications. Never includes remote jobs owned by other stations.
+ */
+export function nextDeadline(snap, policy, at) {
+  if (!snap || !policy?.ok) return null
+  let earliest = Infinity
+  const consider = (ts) => {
+    if (Number.isFinite(ts) && ts < earliest) earliest = ts
+  }
+
+  for (const entry of policy.localJobs ?? []) {
+    const schedRec = findRecord(snap, "schedule", entry.job.id)
+    const paused = typeof schedRec?.data?.paused === "boolean" ? schedRec.data.paused : entry.job.paused
+    if (paused) continue
+    const due = schedRec?.data?.nextDue
+    if (Number.isFinite(due) && due > at) consider(due)
+  }
+
+  const orders = new Map(snap.orders.map((o) => [o.id, o]))
+  for (const task of snap.tasks) {
+    if (task.state === "leased" && Number.isFinite(task.until)) {
+      consider(Math.max(task.until, at + MIN_LEASE_FLOOR_MS))
+    } else if (task.state === "pending" && Number.isFinite(task.due) && task.due > at) {
+      consider(task.due)
+    } else if (task.kind === "station" && task.state === "uncertain") {
+      const order = orders.get(task.payload?.orderId)
+      const base = findRecord(snap, "delivery", task.id)?.data?.reportedAt ?? order?.updatedAt
+      if (Number.isFinite(base) && base + UNCERTAIN_MS > at) consider(base + UNCERTAIN_MS)
+    } else if (task.kind === "station" && task.state === "sent" && task.result?.sessionID) {
+      const order = orders.get(task.payload?.orderId)
+      const base = findRecord(snap, "delivery", task.id)?.data?.reportedAt ?? task.result?.sentAt ?? order?.updatedAt
+      if (Number.isFinite(base) && base + STALL_MS > at) consider(base + STALL_MS)
+    }
+  }
+
+  for (const rec of snap.records) {
+    if (rec.space === "notify" && rec.data?.status === "retrying") {
+      const nextAt = rec.data.nextAttemptAt
+      if (Number.isFinite(nextAt) && nextAt > at) consider(nextAt)
+    }
+  }
+
+  return Number.isFinite(earliest) ? earliest : null
 }
 
 export function createWorker({
@@ -71,7 +146,8 @@ export function createWorker({
 }) {
   const getPolicy = () => state?.policy ?? initialPolicy
   const leaseTtlMs = deps.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS
-  const tickMs = deps.tickMs ?? DEFAULT_TICK_MS
+  const setTimeoutFn = deps.setTimeoutFn ?? setTimeout
+  const clearTimeoutFn = deps.clearTimeoutFn ?? clearTimeout
   let timer = null
   let inFlight = null
   let nextRound = null
@@ -92,6 +168,9 @@ export function createWorker({
     try {
       const snap = await pass.read()
       const existing = findRecord(snap, "health", component)
+      if (existing?.data?.status === status && (existing.data.detail ?? null) === (detail ?? null)) {
+        return
+      }
       await pass.apply({
         type: "put",
         id: `health:${component}:${now()}:${existing?.version ?? 0}`,
@@ -333,8 +412,18 @@ export function createWorker({
       const currentTs = now()
       const flooredNow = Math.floor(currentTs / 60_000) * 60_000
 
-      // Initialize durable schedule record on first encounter
+      // Initialize durable schedule record on first encounter with computed nextDue
       if (!schedRec) {
+        const spec = `${baseJob.cron} ${baseJob.zone}`
+        let initNextDue = null
+        if (!baseJob.paused) {
+          try {
+            const plan = service.due(baseJob, flooredNow, currentTs)
+            initNextDue = plan?.nextDue ?? null
+          } catch {
+            initNextDue = null
+          }
+        }
         const initRes = await pass.apply({
           type: "put",
           id: `schedule:init:${baseJob.id}`,
@@ -346,8 +435,9 @@ export function createWorker({
             jobId: baseJob.id,
             paused: baseJob.paused,
             cursor: flooredNow,
+            spec,
             skipped: 0,
-            nextDue: null,
+            nextDue: initNextDue,
             lastAttempt: null,
             lastSuccess: null,
             lag: 0,
@@ -1423,23 +1513,58 @@ export function createWorker({
     }
     for (const root of roots) {
       if (!root || root === policy.canonicalDir) continue
-      try {
-        // Any location-scoped read boots that project and its plugins.
-        await ctx.agent.list({ location: { directory: root } })
+      const existing = liveWorkers.get(root)
+      if (existing) {
         unloadedRoots.delete(root)
-        void liveWorkers.get(root)?.().catch(() => {})
+        void existing()?.catch?.(() => {})
+        continue
+      }
+      let t = null
+      try {
+        // Any location-scoped read boots that project and its plugins; bound wait so one slow project never blocks HQ.
+        await Promise.race([
+          ctx.agent.list({ location: { directory: root } }),
+          new Promise((_, reject) => {
+            t = setTimeoutFn(() => reject(new Error("wake_station_timeout")), WAKE_STATION_TIMEOUT_MS)
+            if (t && typeof t.unref === "function") t.unref()
+          }),
+        ])
+        unloadedRoots.delete(root)
+        void liveWorkers.get(root)?.()?.catch?.(() => {})
       } catch (err) {
-        await report("project", err)
         if (unloadedRoots.has(root)) continue
         unloadedRoots.add(root)
+        await report("project", err)
         await recordHealth(`project:${sha256Hex(root).slice(0, 12)}`, "unavailable", clampString(String(err?.message ?? err), 200))
+      } finally {
+        if (t) clearTimeoutFn(t)
       }
     }
   }
 
+  function scheduleNextDeadline(snap, policy, at, fallbackAt = null) {
+    if (timer) {
+      clearTimeoutFn(timer)
+      timer = null
+    }
+    if (stopped || deps.disableTimer === true || !policy?.ok) return
+    const nextDue = snap ? nextDeadline(snap, policy, at) : null
+    const due = nextDue !== null && fallbackAt !== null
+      ? Math.min(nextDue, fallbackAt)
+      : (nextDue ?? fallbackAt)
+    if (due === null) return
+    const delay = Math.max(0, Math.min(MAX_TIMEOUT_MS, Math.ceil(due - at)))
+    timer = setTimeoutFn(() => {
+      timer = null
+      if (!stopped) void wake().catch(() => {})
+    }, delay)
+    if (timer && typeof timer.unref === "function") timer.unref()
+  }
+
   /**
-   * Single-flight tick combining recovery, verified terminal hold release, DAG admission,
-   * station dispatch, and scheduled jobs.
+   * Single-flight event-driven tick combining recovery, verified terminal hold release,
+   * DAG admission, station dispatch, notifications, and due automations.
+   * If a job hands off a new order, admits and dispatches it immediately in the same tick.
    */
   async function tick() {
     const policy = getPolicy()
@@ -1447,10 +1572,12 @@ export function createWorker({
     if (inFlight) return inFlight
 
     // One broken step must not stop the others: the fix for it needs them.
+    let stepFailed = false
     const step = async (where, run) => {
       try {
         return await run()
       } catch (error) {
+        stepFailed = true
         await report(where, error)
         return null
       }
@@ -1465,7 +1592,21 @@ export function createWorker({
       const notifications = await step("notify", () => drainHeadNotifications({ ctx, pass, state, now }))
       const schedules = await step("schedule", tickSchedules)
       const jobs = await step("jobs", pumpJobs)
+      if (Array.isArray(jobs) && jobs.some((j) => j?.outcome === "handed_off" || j?.lockHeld)) {
+        const extraAdmit = await step("admit", admitWaitingNodes)
+        if (extraAdmit?.admitted?.length) {
+          admission?.admitted?.push?.(...extraAdmit.admitted)
+          const extraDispatch = await step("dispatch", pumpStationDispatches)
+          if (extraDispatch?.length && Array.isArray(dispatches)) dispatches.push(...extraDispatch)
+        }
+      }
       await step("wake-stations", wakeStations)
+      if (!stopped && deps.disableTimer !== true) {
+        const at = now()
+        const finalSnap = await pass.read().catch(() => null)
+        const fallbackAt = stepFailed || !finalSnap ? at + ERROR_RETRY_MS : null
+        scheduleNextDeadline(finalSnap, policy, at, fallbackAt)
+      }
       return { recovery, releases, fixes, admission, dispatches, notifications, schedules, jobs }
     })()
 
@@ -1487,11 +1628,8 @@ export function createWorker({
 
   function startLoop() {
     const policy = getPolicy()
-    if (stopped || timer || !pass || !policy?.ok || deps.disableTimer === true) return
-    timer = setInterval(() => {
-      void tick().catch(() => {})
-    }, tickMs)
-    if (typeof timer.unref === "function") timer.unref()
+    if (stopped || !pass || !policy?.ok || deps.disableTimer === true) return
+    wake.profile = policy.profile
     liveWorkers.set(policy.canonicalDir, wake)
     void tick().catch(() => {})
   }
@@ -1500,7 +1638,7 @@ export function createWorker({
     stopped = true
     for (const [root, live] of liveWorkers) if (live === wake) liveWorkers.delete(root)
     if (timer) {
-      clearInterval(timer)
+      clearTimeoutFn(timer)
       timer = null
     }
     if (inFlight) {

@@ -581,17 +581,26 @@ test("Blocker #1: crash after terminal delivery write before finish recovers on 
     assert.equal(ctx.__test.prompts.length, 1)
     const sessionID = ctx.__test.prompts[0].sessionID
 
-    // Simulate crash right after terminal `delivery` record commits, before `finish`
-    crashOnFinish = true
-    await assert.rejects(
-      () =>
-        ctx.__test.invokeTool(
-          "pass_report",
-          { taskId: "dispatch:o1:n1", outcome: "done", summary: "Found root cause", ref: null },
-          { agent: "chef-de-partie", sessionID },
-        ),
-      /Simulated process crash/,
-    )
+    // Simulate a legacy stranded state (terminal delivery record committed while task stayed `sent`)
+    assert.ok((await pass1.apply({
+      type: "put",
+      id: "delivery:legacy-crash",
+      now: now(),
+      space: "delivery",
+      key: "dispatch:o1:n1",
+      version: 0,
+      data: {
+        taskId: "dispatch:o1:n1",
+        stationId: "demo",
+        source: "direct:o1:n1",
+        outcome: "done",
+        summary: "Found root cause",
+        ref: null,
+        evidence: null,
+        earlyTerminal: false,
+        reportedAt: now(),
+      },
+    })).ok)
 
     // Verify stranded state: delivery record is terminal "done", task is STILL "sent", node is STILL "reserved" & held!
     const strandedSnap = await pass1.read()

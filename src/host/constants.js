@@ -41,7 +41,6 @@ export const DEFAULT_LEASE_TTL_MS = 60_000
 // Past its lease, a worker can no longer send the prompt it was binding a session for.
 export const BINDING_STALE_MS = 2 * DEFAULT_LEASE_TTL_MS
 export const DEFAULT_CONSENT_TTL_MS = 300_000
-export const DEFAULT_TICK_MS = 15_000
 export const RETRY_DELAYS_MS = Object.freeze([30_000, 120_000, 480_000])
 
 export const HEAD_AGENT_ID = "head-chef"
@@ -59,6 +58,10 @@ export const HEAD_TOOLS = Object.freeze([
 ])
 
 export const STATION_TOOLS = Object.freeze(["pass_report", "pass_progress", "pass_admin"])
+
+export const WORKTREE_SPACE = "worktree"
+export const KNOWLEDGE_SPACE = "knowledge"
+export const supervisorBindingKey = (stationId) => `supervisor:${stationId}`
 
 export const REGISTER_PROJECT_TOOL = "pass_register_project"
 export const HOME_HEAD_TOOLS = Object.freeze([...HEAD_TOOLS, REGISTER_PROJECT_TOOL])
