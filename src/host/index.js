@@ -51,6 +51,21 @@ export function createEscoffierPlugin(providers) {
   })
 }
 
+async function probeMemoryHttp(url, timeoutMs) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  if (typeof timer.unref === "function") timer.unref()
+  try {
+    const res = await fetch(url, { method: "GET", signal: controller.signal })
+    await res.body?.cancel?.().catch(() => {})
+    return res.status < 500
+  } catch {
+    return false
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /**
  * Starts the Escoffier host runtime for a single OpenCode location context.
  * Contract (`docs/escoffier/contracts.md`):
@@ -74,21 +89,30 @@ export async function start(ctx, deps = {}) {
   // Optional Kitchen Memory probe: failure/absence marks degraded and NEVER halts dispatch
   let memoryHealth = "disabled"
   if (policy.ok && policy.memory) {
+    const timeoutMs = deps.memoryTimeoutMs ?? 500
     if (typeof deps.probeMemory === "function") {
+      let timer = null
       try {
         const ok = await Promise.race([
           Promise.resolve(deps.probeMemory()),
           new Promise((resolve) => {
-            const t = setTimeout(() => resolve(false), deps.memoryTimeoutMs ?? 500)
-            if (typeof t.unref === "function") t.unref()
+            timer = setTimeout(() => resolve(false), timeoutMs)
+            if (typeof timer.unref === "function") timer.unref()
           }),
         ])
         memoryHealth = ok ? "enabled" : "degraded"
       } catch {
         memoryHealth = "degraded"
+      } finally {
+        if (timer) clearTimeout(timer)
       }
     } else {
-      memoryHealth = "degraded"
+      const memoryUrl =
+        deps.memoryUrl ??
+        (deps.env ?? process.env).KITCHEN_MEMORY_URL ??
+        "http://127.0.0.1:8765/mcp"
+      const ok = await probeMemoryHttp(memoryUrl, timeoutMs)
+      memoryHealth = ok ? "enabled" : "degraded"
     }
   }
 

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import http from "node:http"
 import path from "node:path"
 import test from "node:test"
 import { openPass } from "../../src/pass/index.js"
@@ -433,6 +434,7 @@ test("B authority: switched root rejected, absent memory degrades cleanly withou
       product,
       now,
       kitchenHome: sb.kitchenHome,
+      probeMemory: async () => false,
       disableTimer: true,
       disableEventLoop: true,
     })
@@ -1017,6 +1019,74 @@ test("Work without verifyConsent succeeds even when forms and interactive permis
     assert.equal(schedRes.ok, true)
   } finally {
     if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Default HTTP memory probe: 200/400 -> enabled, 500/connection-refused -> degraded, deps.probeMemory takes precedence", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let server = null
+  let nextStatus = 200
+  try {
+    const { repo, dbPath } = setupHomeRepo(sb, { memory: true })
+    pass = await openPass({ file: dbPath, profile: "home" })
+
+    server = http.createServer((_req, res) => {
+      res.writeHead(nextStatus, { "content-type": "text/plain" })
+      res.end("ok")
+    })
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+    const { port } = server.address()
+    const memoryUrl = `http://127.0.0.1:${port}/mcp`
+
+    const runOnce = async (extraDeps = {}) => {
+      const ctx = createFakeCtx({
+        directory: repo,
+        options: { profile: "home", stations: [".opencode/stations/demo.json"], memory: true },
+      })
+      const cleanup = await start(ctx, {
+        pass,
+        service,
+        product,
+        now: () => 1_700_000_000_000,
+        kitchenHome: sb.kitchenHome,
+        memoryUrl,
+        memoryTimeoutMs: 500,
+        disableTimer: true,
+        disableEventLoop: true,
+        ...extraDeps,
+      })
+      try {
+        return cleanup.controller.state.memoryHealth
+      } finally {
+        await cleanup()
+      }
+    }
+
+    // 200 OK -> enabled
+    nextStatus = 200
+    assert.equal(await runOnce(), "enabled")
+
+    // 400 Bad Request (Streamable HTTP MCP bare GET) -> enabled
+    nextStatus = 400
+    assert.equal(await runOnce(), "enabled")
+
+    // 500 Internal Server Error -> degraded
+    nextStatus = 500
+    assert.equal(await runOnce(), "degraded")
+
+    // Explicit deps.probeMemory takes precedence over memoryUrl
+    nextStatus = 200
+    assert.equal(await runOnce({ probeMemory: async () => false }), "degraded")
+
+    // Connection refused after server closes -> degraded
+    await new Promise((resolve) => server.close(resolve))
+    server = null
+    assert.equal(await runOnce(), "degraded")
+  } finally {
+    if (server) await new Promise((resolve) => server.close(resolve))
     if (pass) await pass.close()
     sb.cleanup()
   }

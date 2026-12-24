@@ -54,6 +54,24 @@ export const HEAD_TOOLS = Object.freeze([
 export const REGISTER_PROJECT_TOOL = "pass_register_project"
 export const HOME_HEAD_TOOLS = Object.freeze([...HEAD_TOOLS, REGISTER_PROJECT_TOOL])
 
+export const KITCHEN_MEMORY_TOOLS = Object.freeze([
+  "kitchen-memory_memory_get_context",
+  "kitchen-memory_memory_search",
+  "kitchen-memory_memory_store_message",
+  "kitchen-memory_memory_add_preference",
+  "kitchen-memory_memory_add_entity",
+  "kitchen-memory_memory_add_fact",
+  "kitchen-memory_memory_get_entity",
+  "kitchen-memory_memory_create_relationship",
+  "kitchen-memory_memory_get_conversation",
+  "kitchen-memory_memory_list_sessions",
+  "kitchen-memory_memory_export_graph",
+  "kitchen-memory_memory_start_trace",
+  "kitchen-memory_memory_record_step",
+  "kitchen-memory_memory_complete_trace",
+  "kitchen-memory_graph_query",
+])
+
 export function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
 }

@@ -1,14 +1,15 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { registerAndVerifyAgents } from "../../src/host/agents.js"
+import { getAllowedToolsForAgent, registerAndVerifyAgents } from "../../src/host/agents.js"
+import { KITCHEN_MEMORY_TOOLS } from "../../src/host/constants.js"
 import { createFakeCtx } from "./helpers.mjs"
 
-async function registerHead(profile = "home") {
+async function registerHead(profile = "home", { memory = false } = {}) {
   const ctx = createFakeCtx()
-  const policy = { ok: true, profile, isHeadLocation: true }
+  const policy = { ok: true, profile, isHeadLocation: true, memory }
   const { enabledAgents } = await registerAndVerifyAgents(ctx, { policy })
   assert.equal(enabledAgents["head-chef"], true)
-  return { ctx, head: await ctx.agent.get({ agentID: "head-chef" }) }
+  return { ctx, policy, head: await ctx.agent.get({ agentID: "head-chef" }) }
 }
 
 test("Head Chef treats unrelated questions as conversation, not work orders", async () => {
@@ -59,5 +60,71 @@ test("Head Chef on Work HQ does not grant pass_register_project or Home registra
   await assert.rejects(
     ctx.__test.invokeTool("pass_register_project", {}, { agent: head.id }),
     /Denied: head-chef cannot execute tool pass_register_project/,
+  )
+})
+
+test("Head Chef grants explicit kitchen-memory_* tools when policy.memory === true and omits them when false", async () => {
+  // memory: true -> explicit non-wildcard kitchen-memory_* tools granted
+  const enabled = await registerHead("home", { memory: true })
+  const enabledBaseline = enabled.head.permissions.findLastIndex((rule) => rule.effect === "deny")
+  const enabledTail = enabled.head.permissions.slice(enabledBaseline + 1)
+  const enabledAllowActions = new Set(enabledTail.filter((r) => r.effect === "allow").map((r) => r.action))
+  for (const tool of KITCHEN_MEMORY_TOOLS) {
+    assert.equal(enabledAllowActions.has(tool), true, `expected permission for ${tool}`)
+    assert.equal(getAllowedToolsForAgent("head-chef", enabled.policy).has(tool), true)
+    assert.equal(tool.includes("*"), false)
+  }
+
+  const keptTools = enabled.ctx.__test.runContextHooks("head-chef", {
+    pass_status: {},
+    "kitchen-memory_memory_get_context": {},
+    "kitchen-memory_graph_query": {},
+    "kitchen-memory_unknown_tool": {},
+    shell: {},
+    edit: {},
+  })
+  assert.deepEqual(
+    Object.keys(keptTools).sort(),
+    ["kitchen-memory_graph_query", "kitchen-memory_memory_get_context", "pass_status"],
+  )
+
+  enabled.ctx.__test.tools.set("kitchen-memory_memory_get_context", {
+    id: "kitchen-memory_memory_get_context",
+    execute: async () => ({ content: JSON.stringify({ ok: true }) }),
+  })
+  const memRes = await enabled.ctx.__test.invokeTool(
+    "kitchen-memory_memory_get_context",
+    {},
+    { agent: "head-chef" },
+  )
+  assert.deepEqual(memRes, { ok: true })
+  await assert.rejects(
+    enabled.ctx.__test.invokeTool("kitchen-memory_unknown_tool", {}, { agent: "head-chef" }),
+    /Denied: head-chef cannot execute tool kitchen-memory_unknown_tool/,
+  )
+
+  // memory: false -> kitchen-memory_* tools omitted and denied
+  const disabled = await registerHead("home", { memory: false })
+  const disabledBaseline = disabled.head.permissions.findLastIndex((rule) => rule.effect === "deny")
+  const disabledAllowActions = new Set(
+    disabled.head.permissions
+      .slice(disabledBaseline + 1)
+      .filter((r) => r.effect === "allow")
+      .map((r) => r.action),
+  )
+  for (const tool of KITCHEN_MEMORY_TOOLS) {
+    assert.equal(disabledAllowActions.has(tool), false, `unexpected permission for ${tool}`)
+    assert.equal(getAllowedToolsForAgent("head-chef", disabled.policy).has(tool), false)
+  }
+
+  const strippedTools = disabled.ctx.__test.runContextHooks("head-chef", {
+    pass_status: {},
+    "kitchen-memory_memory_get_context": {},
+    "kitchen-memory_graph_query": {},
+  })
+  assert.deepEqual(Object.keys(strippedTools), ["pass_status"])
+  await assert.rejects(
+    disabled.ctx.__test.invokeTool("kitchen-memory_memory_get_context", {}, { agent: "head-chef" }),
+    /Denied: head-chef cannot execute tool kitchen-memory_memory_get_context/,
   )
 })

@@ -3,6 +3,7 @@ import {
   HEAD_AGENT_ID,
   HEAD_TOOLS,
   HOME_HEAD_TOOLS,
+  KITCHEN_MEMORY_TOOLS,
   SOUS_AGENT_ID,
   STATION_AGENT_ID,
 } from "./constants.js"
@@ -102,10 +103,14 @@ export function verifyEffectivePermissions(permissions, expectedAllowKeys, expec
 
 export function getAllowedToolsForAgent(agentId, policy) {
   if (agentId === HEAD_AGENT_ID) {
-    if (policy?.ok && policy.profile === "home" && policy.isHeadLocation) {
-      return new Set(HOME_HEAD_TOOLS)
+    const base =
+      policy?.ok && policy.profile === "home" && policy.isHeadLocation
+        ? HOME_HEAD_TOOLS
+        : HEAD_TOOLS
+    if (policy?.ok && policy.memory === true) {
+      return new Set([...base, ...KITCHEN_MEMORY_TOOLS])
     }
-    return new Set(HEAD_TOOLS)
+    return new Set(base)
   }
   if (agentId === SOUS_AGENT_ID) {
     return new Set()
@@ -168,9 +173,13 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
   const policy = state.policy
   const canRegisterHead = Boolean(policy?.ok && policy.isHeadLocation)
   const canRegisterProjects = Boolean(canRegisterHead && policy.profile === "home")
+  const canUseMemory = Boolean(canRegisterHead && policy.memory === true)
   const canRegisterAboyeur = await canGrantJira(policy, verifyJiraScope)
 
-  const headToolsForProfile = canRegisterProjects ? HOME_HEAD_TOOLS : HEAD_TOOLS
+  const headToolsForProfile = [
+    ...(canRegisterProjects ? HOME_HEAD_TOOLS : HEAD_TOOLS),
+    ...(canUseMemory ? KITCHEN_MEMORY_TOOLS : []),
+  ]
   const headAllowedRules = [
     ...headToolsForProfile.map((action) => ({ action, resource: "*" })),
     { action: "subagent", resource: SOUS_AGENT_ID },
