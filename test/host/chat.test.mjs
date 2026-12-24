@@ -18,6 +18,8 @@ test("Head Chef treats unrelated questions as conversation, not work orders", as
   assert.match(head.system, /Answer general questions directly as ordinary conversation, even when unrelated/)
   assert.match(head.system, /Unless the user clearly requests the action, do not create an order, call pass_\* tools, write to memory, or dispatch a station/)
   assert.match(head.system, /unavailable tools to verify current facts, say what you cannot verify/)
+  // Such a line in a brief beats the station's own landing rule, so finished work stayed open.
+  assert.match(head.system, /never write in a brief that the work must not be merged .* unless the user asked for that/)
   assert.match(head.system, /By default across all profiles \(Home and Work\) when no custom verifyConsent wrapper is installed/)
   assert.match(head.system, /dispatch, schedule, and settings proposals proceed directly once validated and atomically consumed/)
   assert.match(head.system, /when an operator installs a custom verifyConsent wrapper, all dispatch, schedule, and settings changes require explicit verified human consent/)
