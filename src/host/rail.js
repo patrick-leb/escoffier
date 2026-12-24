@@ -65,6 +65,186 @@ const VALID_COLUMNS = new Set(["orders", "cooking", "served"])
 const VALID_STATION_STATUSES = new Set(RAIL_STATION_STATUSES)
 const VALID_ASSIGNMENT_STATUSES = new Set(RAIL_ASSIGNMENT_STATUSES)
 const VALID_PUBLIC_ROLES = new Set(RAIL_PUBLIC_ROLES)
+const AUTOMATION_KEYS = [
+  "jobId",
+  "kind",
+  "paused",
+  "nextDue",
+  "lastAttempt",
+  "lastSuccess",
+  "skipped",
+  "lastError",
+  "lockActive",
+  "lockState",
+  "activeOrderId",
+  "activeSource",
+  "history",
+]
+const AUTOMATION_HISTORY_KEYS = [
+  "runId",
+  "at",
+  "status",
+  "reason",
+  "orderId",
+  "source",
+  "issueNumber",
+  "skips",
+]
+const SKIP_KEYS = [
+  "pull_request",
+  "assigned",
+  "label",
+  "too_new",
+  "already_tracked",
+  "suppressed",
+  "linked_pr",
+]
+const VALID_JOB_KINDS = new Set(["agent", "deterministic"])
+const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+
+function redactCode(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value !== "string" || value.length === 0) return null
+  return SAFE_REASON_CODE_RE.test(value) ? value : "redacted_error"
+}
+
+function sanitizeSkips(raw) {
+  if (!isPlainObject(raw)) return null
+  const out = {}
+  for (const key of SKIP_KEYS) {
+    const val = raw[key] ?? 0
+    if (!isNonNegativeInt(val)) return null
+    out[key] = val
+  }
+  return Object.keys(raw).every((k) => SKIP_KEYS.includes(k)) ? out : null
+}
+
+function sanitizeAutomations(raw) {
+  if (!Array.isArray(raw)) return null
+  const out = []
+  for (const item of raw) {
+    if (!hasExactKeys(item, AUTOMATION_KEYS)) return null
+    if (typeof item.jobId !== "string" || !isSafeId(item.jobId)) return null
+    if (!VALID_JOB_KINDS.has(item.kind)) return null
+    if (typeof item.paused !== "boolean") return null
+    if (
+      !isNullableFiniteNumber(item.nextDue) ||
+      !isNullableFiniteNumber(item.lastAttempt) ||
+      !isNullableFiniteNumber(item.lastSuccess)
+    ) return null
+    if (!isNonNegativeInt(item.skipped)) return null
+    if (item.lastError !== null && typeof item.lastError !== "string") return null
+    if (typeof item.lockActive !== "boolean") return null
+    if (
+      !isNullableString(item.lockState) ||
+      !isNullableString(item.activeOrderId) ||
+      !isNullableString(item.activeSource)
+    ) return null
+    if (!Array.isArray(item.history) || item.history.length > 20) return null
+    const history = []
+    for (const h of item.history) {
+      if (!hasExactKeys(h, AUTOMATION_HISTORY_KEYS)) return null
+      if (typeof h.runId !== "string" || typeof h.at !== "number" || !Number.isFinite(h.at)) return null
+      if (typeof h.status !== "string" || (h.reason !== null && typeof h.reason !== "string")) return null
+      if (!isNullableString(h.orderId) || !isNullableString(h.source)) return null
+      if (h.issueNumber !== null && (!Number.isInteger(h.issueNumber) || h.issueNumber < 1)) return null
+      const skips = sanitizeSkips(h.skips)
+      if (!skips) return null
+      history.push({
+        runId: h.runId,
+        at: h.at,
+        status: SAFE_REASON_CODE_RE.test(h.status) ? h.status : "unknown",
+        reason: redactCode(h.reason),
+        orderId: h.orderId,
+        source: h.source,
+        issueNumber: h.issueNumber,
+        skips,
+      })
+    }
+    out.push({
+      jobId: item.jobId,
+      kind: item.kind,
+      paused: item.paused,
+      nextDue: item.nextDue,
+      lastAttempt: item.lastAttempt,
+      lastSuccess: item.lastSuccess,
+      skipped: item.skipped,
+      lastError: redactCode(item.lastError),
+      lockActive: item.lockActive,
+      lockState: item.lockState === null ? null : redactCode(item.lockState),
+      activeOrderId: item.activeOrderId,
+      activeSource: item.activeSource,
+      history,
+    })
+  }
+  return out
+}
+
+export function collectRailAutomations({ snap, policy }) {
+  const jobs = policy?.jobs ?? []
+  if (!Array.isArray(jobs) || jobs.length === 0) return []
+  const records = new Map((snap?.records ?? []).map((r) => [`${r.space} ${r.key}`, r.data]))
+  const get = (space, key) => records.get(`${space} ${key}`)
+  const out = []
+  for (const entry of [...jobs].sort((a, b) => (a.job.id < b.job.id ? -1 : a.job.id > b.job.id ? 1 : 0))) {
+    const job = entry.job
+    if (!job || !isSafeId(job.id) || !VALID_JOB_KINDS.has(job.kind)) continue
+    const sched = get("schedule", job.id)
+    const lock = get("jobrun", job.id)
+    const backlog = get("backlog", job.id)
+    const histRec = get("backlog_history", job.id)
+    const rawEntries = Array.isArray(histRec?.entries) ? histRec.entries.slice(-20) : []
+    const history = rawEntries.map((e) => {
+      const skips = {}
+      for (const key of SKIP_KEYS) {
+        const val = e?.skips?.[key]
+        skips[key] = isNonNegativeInt(val) ? val : 0
+      }
+      return {
+        runId: typeof e?.runId === "string" ? e.runId : "",
+        at: typeof e?.at === "number" && Number.isFinite(e.at) ? e.at : 0,
+        status: typeof e?.status === "string" && SAFE_REASON_CODE_RE.test(e.status) ? e.status : "unknown",
+        reason: redactCode(e?.reason ?? null),
+        orderId: typeof e?.orderId === "string" ? e.orderId : null,
+        source: typeof e?.source === "string" ? e.source : null,
+        issueNumber: Number.isInteger(e?.issueNumber) && e.issueNumber >= 1 ? e.issueNumber : null,
+        skips,
+      }
+    })
+    const activeOrderId =
+      lock?.active === true && typeof lock.handedOffOrderId === "string"
+        ? lock.handedOffOrderId
+        : backlog?.state === "active" && typeof backlog.orderId === "string"
+          ? backlog.orderId
+          : null
+    const activeSource =
+      lock?.active === true && typeof lock.handedOffSource === "string"
+        ? lock.handedOffSource
+        : backlog?.state === "active" && typeof backlog.source === "string"
+          ? backlog.source
+          : null
+    out.push({
+      jobId: job.id,
+      kind: job.kind,
+      paused: typeof sched?.paused === "boolean" ? sched.paused : job.paused,
+      nextDue: isNullableFiniteNumber(sched?.nextDue) ? sched.nextDue : null,
+      lastAttempt: isNullableFiniteNumber(sched?.lastAttempt) ? sched.lastAttempt : null,
+      lastSuccess: isNullableFiniteNumber(sched?.lastSuccess) ? sched.lastSuccess : null,
+      skipped: isNonNegativeInt(sched?.skipped) ? sched.skipped : 0,
+      lastError: redactCode(sched?.lastError ?? null),
+      lockActive: lock?.active === true,
+      lockState: lock?.active === true
+        ? redactCode(lock.state ?? "active")
+        : typeof lock?.status === "string"
+          ? redactCode(lock.status)
+          : null,
+      activeOrderId,
+      activeSource,
+      history,
+    })
+  }
+  return out
+}
 
 function isNonNegativeInt(value) {
   return Number.isInteger(value) && value >= 0 && value <= Number.MAX_SAFE_INTEGER
@@ -118,8 +298,16 @@ export function validateSnapshotInput(input) {
 }
 
 export function sanitizeSnapshotOutput(raw) {
-  if (!hasExactKeys(raw, OUTPUT_KEYS)) {
+  const { automations: rawAutomations, ...rawRest } = isPlainObject(raw) ? raw : {}
+  if (!hasExactKeys(rawRest, OUTPUT_KEYS)) {
     return { ok: false, reason: "invalid_output_shape" }
+  }
+  let automations
+  if (rawAutomations !== undefined) {
+    automations = sanitizeAutomations(rawAutomations)
+    if (automations === null) {
+      return { ok: false, reason: "invalid_output_automations" }
+    }
   }
   if (typeof raw.asOf !== "number" || !Number.isFinite(raw.asOf)) {
     return { ok: false, reason: "invalid_output_as_of" }
@@ -310,6 +498,7 @@ export function sanitizeSnapshotOutput(raw) {
       total: raw.total,
       cards,
       stations,
+      ...(automations === undefined ? {} : { automations }),
     },
   }
 }
@@ -637,6 +826,10 @@ export async function registerRailRpc({
           offset: inputCheck.offset,
           stations: Object.freeze(registeredStations),
         })
+        const automations = collectRailAutomations({ snap, policy: recheck })
+        if (automations.length > 0 && isPlainObject(raw)) {
+          raw = { ...raw, automations }
+        }
       } catch {
         return rpcError(context, "unavailable", "Rail snapshot failed", "projection_failed")
       }

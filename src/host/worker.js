@@ -834,6 +834,13 @@ export function createWorker({
         product,
         policy,
         now,
+        kitchenHome,
+        readBoard: deps.readBoard,
+        activeLock: {
+          key: activeLockRecord.key,
+          version: activeLockRecord.version,
+          taskId: activeLockRecord.data.taskId,
+        },
       })
 
       // Reject handler returning explicit ok:false (never record lastSuccess or settle done!)
@@ -870,6 +877,26 @@ export function createWorker({
         result: safeResult,
       })
       await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
+      if (safeResult.keepLock === true && typeof safeResult.orderId === "string" && safeResult.orderId.length > 0) {
+        const ts = now()
+        await pass.apply({
+          type: "put",
+          id: `jobrun:handoff:${activeLockRecord.key}:${activeLockRecord.version}:${safeResult.orderId}`,
+          now: ts,
+          space: "jobrun",
+          key: activeLockRecord.key,
+          version: activeLockRecord.version,
+          data: {
+            ...activeLockRecord.data,
+            active: true,
+            state: "awaiting_terminal_release",
+            handedOffOrderId: safeResult.orderId,
+            handedOffNodeId: typeof safeResult.nodeId === "string" ? safeResult.nodeId : "n1",
+            handedOffSource: typeof safeResult.source === "string" ? safeResult.source : null,
+          },
+        })
+        return { ok: true, state: "done", lockHeld: true, outcome }
+      }
       await clearActiveJobLock(activeLockRecord, "done")
       return { ok: true, state: "done", outcome }
     } catch (err) {
@@ -1182,15 +1209,75 @@ export function createWorker({
     return { released, preserved }
   }
 
+  async function releaseBacklogLocks() {
+    const policy = getPolicy()
+    if (!pass || !policy?.ok) return []
+    const snap = await pass.read()
+    const released = []
+    for (const rec of snap.records) {
+      if (rec.space !== "jobrun" || rec.data?.active !== true) continue
+      const orderId = rec.data.handedOffOrderId
+      if (typeof orderId !== "string" || orderId.length === 0) continue
+      const nodeId = typeof rec.data.handedOffNodeId === "string" ? rec.data.handedOffNodeId : "n1"
+      const found = getOrderNode(snap, orderId, nodeId)
+      let finalStatus = null
+      if (!found) {
+        finalStatus = "missing_order"
+      } else if ((found.node.state === "done" || found.node.state === "failed") && !found.node.held) {
+        finalStatus = found.node.state
+      }
+      if (!finalStatus) continue
+      const ts = now()
+      const res = await pass.apply({
+        type: "put",
+        id: `jobrun:unlock:${rec.key}:${rec.version}:${finalStatus}`,
+        now: ts,
+        space: "jobrun",
+        key: rec.key,
+        version: rec.version,
+        data: {
+          ...rec.data,
+          active: false,
+          state: finalStatus,
+          finishedAt: ts,
+          status: finalStatus,
+          error: null,
+        },
+      })
+      if (res.ok) {
+        const backlogRec = findRecord(snap, "backlog", rec.key)
+        if (backlogRec?.data?.orderId === orderId && backlogRec.data.state === "active") {
+          await pass.apply({
+            type: "put",
+            id: `backlog:done:${rec.key}:${backlogRec.version}:${finalStatus}`,
+            now: ts,
+            space: "backlog",
+            key: rec.key,
+            version: backlogRec.version,
+            data: { ...backlogRec.data, state: finalStatus, finishedAt: ts },
+          }).catch(() => {})
+        }
+        released.push({ jobId: rec.key, orderId, nodeId, status: finalStatus })
+      }
+    }
+    return released
+  }
+
   /**
    * Stations only work while OpenCode has their project loaded, and a server restart unloads them.
-   * From HQ, load every station that holds a slot, then tell its worker to look now.
+   * From HQ, load every station that holds a slot or has an active unpaused scheduled job, then tell its worker to look now.
    */
   async function wakeStations() {
     const policy = getPolicy()
     if (stopped || !pass || !policy?.ok || !policy.isHeadLocation) return
-    const held = (await pass.read()).orders.flatMap((o) => o.nodes).filter((n) => n.held)
+    const snap = await pass.read()
+    const held = snap.orders.flatMap((o) => o.nodes).filter((n) => n.held)
     const roots = new Set(held.map((n) => policy.stationsById.get(n.station)?.root))
+    for (const entry of policy.jobs ?? []) {
+      const schedRec = findRecord(snap, "schedule", entry.job.id)
+      const paused = typeof schedRec?.data?.paused === "boolean" ? schedRec.data.paused : entry.job.paused
+      if (!paused && entry.root) roots.add(entry.root)
+    }
     for (const root of roots) {
       if (!root || root === policy.canonicalDir) continue
       try {
@@ -1218,6 +1305,7 @@ export function createWorker({
     inFlight = (async () => {
       const recovery = await recoverAndReconcile()
       const releases = await releaseVerifiedTerminalHolds()
+      await releaseBacklogLocks()
       const admission = await admitWaitingNodes()
       const dispatches = await pumpStationDispatches()
       const schedules = await tickSchedules()
