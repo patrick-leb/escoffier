@@ -21,7 +21,7 @@ Activation alone does not mean policy loading succeeded. Compare the actual serv
 | `missing_manifest`, `manifest_repo_root_mismatch` | Check every registered root, not just the active project. |
 | `options_widens_mode`, `options_widens_jobs` | Reduce the request to the private ceiling. Job objects must match exactly. |
 | `head_not_enabled_here` | Open the registered Head root and check effective agent isolation. |
-| `trusted_consent_unavailable` | The default plugin observes and plans only. Install [independent verification](approvals.md), not auto-allow. |
+| `trusted_consent_unavailable` | The call was aborted, or the installed [consent verifier](approvals.md) was unavailable. A default installation does not need a verifier. Check the order state, then make a new plan if needed. |
 | `unverified_consent_provenance` | Check the signer, full digest filename, form/session binding and deposit timing. A denied decision cannot be reused. |
 | `jira_scope_unverified` | Recheck [the actual Work MCP restrictions](providers.md#verify-one-work-jira-scope). A tool name or successful login does not prove isolation. |
 | `claim_verifier_unavailable`, `delivery_evidence_unavailable` | The trusted host adapter is missing. Do not substitute a model assertion or grant more permissions. |

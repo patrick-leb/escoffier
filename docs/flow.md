@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Design preview
 
-The diagram shows a configured deployment. By default the coordinator observes and plans. Dispatch and schedule changes require [independent approval](approvals.md); Jira requires [verified MCP scope](providers.md#verify-one-work-jira-scope).
+The diagram shows a configured deployment. By default, valid dispatch and schedule proposals go ahead without a separate approval prompt; install a [`verifyConsent` wrapper](approvals.md) to require one. Jira requires [verified MCP scope](providers.md#verify-one-work-jira-scope).
 
 ## Who does what?
 

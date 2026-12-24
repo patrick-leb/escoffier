@@ -22,7 +22,7 @@ Keep profiles on separate machines or isolated accounts with separate OpenCode c
 3. **Project options** select a subset. A project may disable a feature or lower automation, never add a channel, location or privilege.
 4. **At load** the host reads every registered manifest and computes a revision from the policy, effective settings and manifest digests. A bad manifest at another root can disable this location. Reload after edits; do not rely on a per-turn file refresh.
 
-For example, if the operator permits triage and the project chooses observe, intake observes only. If the project requests auto, the parser rejects it. No mode grants consent. `verifyConsent` and `verifyJiraScope` are independent [wrapper functions](providers.md), never configuration fields.
+For example, if the operator permits triage and the project chooses observe, intake observes only. If the project requests auto, the parser rejects it. `mode` controls intake only: it neither blocks nor approves a dispatch from Head Chef. `verifyConsent` and `verifyJiraScope` are independent [wrapper functions](providers.md), never configuration fields.
 
 ## Operator environment
 
@@ -74,7 +74,7 @@ See [tool inputs, responses and consent limits](tools.md). These are not termina
 | Caller | Tools | Boundary |
 |---|---|---|
 | Head Chef | `pass_status`, `pass_briefing` | Scoped reads |
-| Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule` | Draft a proposal; dispatch and schedule changes require verified consent |
+| Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule` | Draft a proposal; dispatch and schedule changes need approval only when `verifyConsent` is installed |
 | Bound station | `pass_report` | Checkpoints and results for its own task only |
 | Work discovery agent | `pass_intake_report` | Structured candidates for one pending Jira run, not a claim |
 | Sous Chef | None | Advice from supplied context only |

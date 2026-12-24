@@ -83,23 +83,25 @@ A build is `done` only when the host reads its pull request through `gh` and fin
 
 Planning stores a pending proposal, not a dispatch. The result includes `proposalId`, `digest`, `orderId`, `stations`, `modes`, `expiresAt` and `nextAction`. A blocked route needs clarification, not a larger order guessed by the model.
 
-**`pass_dispatch`** requires `{"proposalId":"<returned proposal ID>"}`; substitute the exact ID in the originating Head session. The default plugin refuses dispatch and schedule changes with `trusted_consent_unavailable` when no independent verifier is installed. The default lifetime is five minutes from proposal creation.
+**`pass_dispatch`** requires `{"proposalId":"<returned proposal ID>"}`; substitute the exact ID in the originating Head session. The default lifetime is five minutes from proposal creation.
+
+**By default there is no separate approval prompt.** The host checks the proposal, consumes it once and submits the order. The steps below apply only when the operator installs a `verifyConsent` wrapper:
 
 1. Where native permission hooks are available, choose **Allow once** only for the matching `escoffier_consent` request. `--auto`, silent grants and “always allow” do not satisfy this guard.
 2. Leave the form open. Review the **full proposal** independently. With the [signed verifier](approvals.md), deposit the signature for this session and form **before answering**.
 3. In the matching form, explicitly set `approve` to true and enter the displayed **first 12 hexadecimal characters** of the digest or the entire 64-character digest in `digest`. No approval is preselected. Matching ignores case and surrounding whitespace, not an arbitrary prefix length. The verifier must then return literal `true`.
 
-Reject or cancel if the scope differs. The host checks session, actor, form identity, proposal digest, loaded policy revision and expiry before consuming a decision once. A stale proposal needs a new plan. A digest identifies the proposal, **not the person responding**. See [the local client trust boundary](safety.md#an-order-is-not-an-approval).
+Reject or cancel if the scope differs. In both cases the host checks session, actor, proposal digest, loaded policy revision and expiry before consuming a decision once. A stale proposal needs a new plan. A digest identifies the proposal, **not the person responding**. See [the local client trust boundary](safety.md#an-order-is-not-an-approval).
 
-After consent, the host submits the order and returns `admitted` and `blocked` entries from an admission pass. Match them by order and node ID. A node waiting for prerequisites may be in neither list. The worker checks the queue asynchronously; the default tick interval is 15 seconds and lease duration is 60 seconds. Follow [the task and node states](recovery.md#read-a-dispatch-record), not the presence of an approval alone.
+After consuming the proposal, the host submits the order and returns `admitted` and `blocked` entries from an admission pass. Match them by order and node ID. A node waiting for prerequisites may be in neither list. The worker checks the queue asynchronously; the default tick interval is 15 seconds and lease duration is 60 seconds. Follow [the task and node states](recovery.md#read-a-dispatch-record), not the presence of a consumed proposal alone.
 
 ## Manage a schedule
 
-**`pass_schedule`** requires `{"jobId":"morning","action":"pause"}`. Valid actions: `pause`, `resume`, `run`. The job must be registered. This tool creates its own proposal and requires the same independent consent, even for pause. Pause and resume return `paused` and `cursor`; a manual run returns `taskId` and `runId` without changing the regular cadence. A paused job does not execute even a queued manual task. If you cannot obtain approval and need to stop execution, [unload the plugin](install.md#uninstall). See [clock behavior](recipes.md#plan-a-morning-briefing).
+**`pass_schedule`** requires `{"jobId":"morning","action":"pause"}`. Valid actions: `pause`, `resume`, `run`. The job must be registered. This tool creates its own proposal and follows the same rule: no separate prompt by default, and independent consent, even for pause, when `verifyConsent` is installed. Pause and resume return `paused` and `cursor`; a manual run returns `taskId` and `runId` without changing the regular cadence. A paused job does not execute even a queued manual task. If you cannot obtain approval and need to stop execution, [unload the plugin](install.md#uninstall). See [clock behavior](recipes.md#plan-a-morning-briefing).
 
 ## Manage kitchen settings
 
-**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (consent-gated via verified `escoffier_consent` Allow-once approval). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, and `station` (`{id, patch: {maxConcurrentWorktrees}}`). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent.
+**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `policy` (`mode`, `memory`), `rail`, `compaction`, `catalog`, `jobs`, and `station` (`{id, patch: {maxConcurrentWorktrees}}`). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent.
 
 ## Report to the station or Head
 

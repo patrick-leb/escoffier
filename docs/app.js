@@ -8,15 +8,15 @@
       badge: "Final Authority",
       title: "You · Executive Chef",
       summary:
-        "You set priorities, review proposals, and remain the only authority who can approve dispatch, schedule changes, or sensitive-path merges.",
+        "You set priorities, review proposals, and approve sensitive-path merges. Install a consent verifier to also approve every dispatch and schedule change.",
       can: [
         "Give plain-English orders and ask Head Chef for briefings or pass_status.",
-        "Review frozen proposals independently and sign consent (e.g., Ed25519 offline signer).",
+        "Review proposals and, with a verifier installed, sign consent (e.g., Ed25519 offline signer).",
         "Approve sensitive-path merges and resolve circuit-breaker escalations."
       ],
       cannot: [
-        "A chat reply saying “approved” never authorizes dispatch.",
-        "No agent or scripted OpenCode form reply can sign on your behalf."
+        "With a verifier installed, a chat reply saying “approved” never authorizes dispatch.",
+        "With a verifier installed, no agent or scripted form reply can sign on your behalf."
       ],
       ref: "docs/flow.md & docs/safety.md",
       docUrl: DOC_BASE + "safety.md",
@@ -40,7 +40,7 @@
       ],
       cannot: [
         "Never edits source code or runs arbitrary shell commands.",
-        "Cannot self-approve dispatch or schedule changes; requires independent verifyConsent."
+        "Cannot self-approve dispatch or schedule changes when verifyConsent is installed."
       ],
       ref: "docs/tools.md & docs/flow.md",
       docUrl: DOC_BASE + "tools.md",
@@ -106,7 +106,7 @@
       can: [
         "Prevent double-booking: a station with two slots counts an active ticket once across board and Pass.",
         "Preserve progress across restarts and /reload without replaying side effects.",
-        "Hold frozen proposals until verified consent consumes them once."
+        "Hold frozen proposals and consume each one once, after verified consent if configured."
       ],
       cannot: [
         "Never grants permissions or exposes raw SQL commands to agents.",
@@ -228,11 +228,11 @@
     },
     {
       ticketId: "CONSENT GATE · proposal p-o1",
-      chipText: "Blocked without verifyConsent",
+      chipText: "Waiting for your signature",
       chipClass: "amber",
-      heading: "2. Independent consent gate verifies the exact frozen request",
+      heading: "2. Optional consent gate verifies the exact frozen request",
       description:
-        "The default installation stops right here with trusted_consent_unavailable. A chat message saying “approved” is never enough. With an operator-installed verifier (such as the shipped Ed25519 offline signer), you choose Allow once, inspect the exported request, deposit the signature, and confirm the 12-hex (or 64-hex) digest.",
+        "The default installation skips this step and dispatches the valid proposal. This example shows an installation with a verifier, where a chat message saying “approved” is never enough. With an operator-installed verifier (such as the shipped Ed25519 offline signer), you choose Allow once, inspect the exported request, deposit the signature, and confirm the 12-hex (or 64-hex) digest.",
       dialogue: [
         {
           speaker: "Escoffier Host Guard",
@@ -255,7 +255,7 @@ export default createEscoffierPlugin({ profile: "home", verifyConsent })`,
         orders: [{ id: "o1", node: "n1", stage: "awaiting-approval", station: "demo", approval: true }],
         cooking: [],
         served: [],
-        note: "Highlighting needsApproval on The Rail only tells you where attention is needed. To act on a proposal, switch to Head Chef and complete independent consent."
+        note: "Highlighting needsApproval on The Rail only tells you where attention is needed. To act on a proposal, switch to Head Chef; with a verifier installed, complete independent consent there."
       }
     },
     {
@@ -264,7 +264,7 @@ export default createEscoffierPlugin({ profile: "home", verifyConsent })`,
       chipClass: "slate",
       heading: "3. The Pass admits the order, reserves a slot, and queues handoff",
       description:
-        "Once verified consent consumes the proposal once, The Pass transitions n1 from waiting to reserved on station demo and queues a single dispatch task. Reloading OpenCode will never submit a duplicate investigation.",
+        "Once the proposal is consumed, The Pass transitions n1 from waiting to reserved on station demo and queues a single dispatch task. Reloading OpenCode will never submit a duplicate investigation.",
       dialogue: [
         {
           speaker: "The Pass (pass.sqlite)",

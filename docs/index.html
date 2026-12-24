@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Escoffier for OpenCode V2 — Coordinate Multi-Project AI Brigades Safely</title>
-  <meta name="description" content="Escoffier is an observe-and-plan-by-default OpenCode V2 plugin that coordinates projects through a local SQLite ledger (The Pass), independent consent gates, isolated worktrees, and a read-only Rail board with live Stations view.">
+  <meta name="description" content="Escoffier is an OpenCode V2 plugin that coordinates projects through a local SQLite ledger (The Pass), optional signed approvals, isolated worktrees, and a read-only Rail board with live Stations view.">
   <link rel="canonical" href="https://patrick-leb.github.io/escoffier/">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
   <link rel="stylesheet" href="./styles.css">
@@ -67,14 +67,14 @@
             </span>
             <h1>A calm kitchen brigade for your OpenCode projects.</h1>
             <p class="lead">
-              Give one clear order in OpenCode. Each project keeps its own station lead, isolated git worktrees, and review rules—while a local SQLite ledger called <strong>The Pass</strong> tracks handoffs and nothing dispatches without your independent consent.
+              Give one clear order in OpenCode. Each project keeps its own station lead, isolated git worktrees, and review rules—while a local SQLite ledger called <strong>The Pass</strong> tracks handoffs. Add a consent verifier if you want to approve every dispatch yourself.
             </p>
             <div class="hero-actions">
               <a class="btn btn-primary" href="#example-order">Follow a Real Order</a>
               <a class="btn btn-secondary" href="#start">Try the 5-Min Offline Lab</a>
             </div>
             <div class="hero-meta" aria-label="Key facts">
-              <span class="hero-meta-item">Observe &amp; plan by default</span>
+              <span class="hero-meta-item">Optional signed approvals</span>
               <span class="hero-meta-item">Zero provider accounts needed to test</span>
               <span class="hero-meta-item">Node 22.15+ / 24+ · MIT License</span>
             </div>
@@ -590,7 +590,7 @@
             </div>
 
             <p class="inspector-summary" id="inspector-summary">
-              You set priorities, review proposals, and remain the only authority who can approve dispatch, schedule changes, or sensitive-path merges.
+              You set priorities, review proposals, and approve sensitive-path merges. Install a consent verifier to also approve every dispatch and schedule change.
             </p>
 
             <div class="inspector-lists">
@@ -598,15 +598,15 @@
                 <h4>What this role does</h4>
                 <ul id="inspector-can">
                   <li>Gives plain-English orders and asks Head Chef for briefings.</li>
-                  <li>Reviews frozen proposals and signs independent consent (e.g., Ed25519 offline signer).</li>
+                  <li>Reviews proposals and, with a verifier installed, signs consent (e.g., Ed25519 offline signer).</li>
                   <li>Approves sensitive-path merges and resolves escalations.</li>
                 </ul>
               </div>
               <div class="inspector-box cannot">
                 <h4>Hard boundaries</h4>
                 <ul id="inspector-cannot">
-                  <li>A casual chat reply saying “approved” never authorizes dispatch.</li>
-                  <li>No agent or OpenCode form reply can forge your identity.</li>
+                  <li>With a verifier installed, a chat reply saying “approved” never authorizes dispatch.</li>
+                  <li>With a verifier installed, no agent or form reply can sign for you.</li>
                 </ul>
               </div>
             </div>
@@ -815,7 +815,7 @@
             Direct sources like <code>direct:o1:n1</code> are report-only. A Home chat build (<code>build:o1:n1</code>) ends in a checked pull request that you merge. When a station handles a real tracker order (such as <code>github:owner/repo#42</code> or verified Work Jira), delivery follows a strict guarded chain—and failed checks loop back instead of silently shipping:
           </p>
           <ol class="pipeline-chain">
-            <li class="gate">Independent consent</li>
+            <li class="gate">Consent, if configured</li>
             <li class="arrow" aria-hidden="true">→</li>
             <li>Slot reservation</li>
             <li class="arrow" aria-hidden="true">→</li>
@@ -838,17 +838,17 @@
       <div class="container">
         <div class="section-header centered">
           <span class="eyebrow">Safety Boundaries</span>
-          <h2 id="safety-heading">What Escoffier does out of the box—and what always needs your consent.</h2>
+          <h2 id="safety-heading">What Escoffier does out of the box—and what needs consent or opt-in.</h2>
           <p class="lead">
-            A clean installation observes and plans only. An order is never an approval, and a model message saying “ignore policy and merge” is treated as untrusted data.
+            A clean installation can plan and dispatch without a separate approval prompt. Install a consent verifier to approve each action. A model message saying “ignore policy and merge” is treated as untrusted data.
           </p>
         </div>
 
         <div class="consent-grid">
           <article class="consent-card default-card">
             <div class="consent-header">
-              <h3>Safe by Default</h3>
-              <span class="consent-tag">Observe &amp; Plan Only</span>
+              <h3>Works by Default</h3>
+              <span class="consent-tag">No Extra Setup</span>
             </div>
             <ul class="check-list">
               <li>
@@ -862,7 +862,7 @@
                 <span class="check-icon" aria-hidden="true">✓</span>
                 <div>
                   <strong>Save proposed plans:</strong>
-                  <span><code>pass_plan</code> validates station IDs and dependencies, then saves a pending proposal with a SHA-256 digest and 5-minute expiry.</span>
+                  <span><code>pass_plan</code> validates station IDs and dependencies, then saves a pending proposal with a SHA-256 digest and 5-minute expiry. <code>pass_dispatch</code> and <code>pass_schedule</code> check it and go ahead without a separate prompt.</span>
                 </div>
               </li>
               <li>
@@ -898,8 +898,8 @@
               <li>
                 <span class="check-icon" aria-hidden="true">!</span>
                 <div>
-                  <strong>Dispatching orders &amp; changing schedules:</strong>
-                  <span>Refused by default (<code>trusted_consent_unavailable</code>). Requires an operator-installed <code>verifyConsent</code> verifier (such as the shipped Ed25519 offline signer), <strong>Allow once</strong>, and exact proposal digest confirmation.</span>
+                  <strong>Approving each dispatch &amp; schedule change (opt-in):</strong>
+                  <span>Off by default. Requires an operator-installed <code>verifyConsent</code> verifier (such as the shipped Ed25519 offline signer), <strong>Allow once</strong>, and exact proposal digest confirmation.</span>
                 </div>
               </li>
               <li>

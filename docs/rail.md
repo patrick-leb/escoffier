@@ -28,7 +28,7 @@ Both Desktop and Terminal views are thin read-only clients of the **Escoffier se
 
 **The Rail has no approvals and no actions.** It cannot approve or reject proposals, dispatch orders, pause or resume schedules, claim tickets, cancel work or clean up worktrees.
 
-When `highlightApprovals` is `true`, The Rail highlights cards where `needsApproval` is `true` (backed by pending proposals with a reliable future `expiresAt`) so you know where your attention is needed. To act on a proposal, switch to the Head Chef conversation and complete the [independent consent flow](approvals.md). Viewing or focusing a card or station on The Rail is never approval. See [safety boundaries](safety.md#an-order-is-not-an-approval).
+When `highlightApprovals` is `true`, The Rail highlights cards where `needsApproval` is `true` (backed by pending proposals with a reliable future `expiresAt`) so you know where your attention is needed. To act on a proposal, switch to the Head Chef conversation and dispatch it there, completing the [independent consent flow](approvals.md) if a verifier is installed. Viewing or focusing a card or station on The Rail is never approval. See [safety boundaries](safety.md#an-order-is-not-an-approval).
 
 ## Columns, stages and privacy contract
 

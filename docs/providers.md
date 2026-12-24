@@ -79,7 +79,7 @@ To stage this example in a **disposable** [Home sandbox](install.md#home-manifes
 ]
 ```
 
-The example starts **paused** and has no independent verifier. No calls should occur while paused, even with a queued manual task. To use `pass_schedule`, add [signed consent](approvals.md) to the same wrapper. A permitted run after resume should record `github:example/demo#7` as an observation without a revision or issue text. That is a `candidate` record, not an order or a field in `pass_status`. Use the automated tests above to inspect this behavior without a live approval session.
+The example starts **paused** and has no independent verifier. No calls should occur while paused, even with a queued manual task. `pass_schedule` therefore resumes a job without a separate approval prompt; add [signed consent](approvals.md) to the same wrapper to require one. A permitted run after resume should record `github:example/demo#7` as an observation without a revision or issue text. That is a `candidate` record, not an order or a field in `pass_status`. Use the automated tests above to inspect this behavior without a live approval session.
 
 ## What a binding can do
 
@@ -96,7 +96,7 @@ Functions may return values or promises. A forge `ref` is `{forge,repo,number,ba
 
 Throw on transport failure, with numeric `status` or `code` where available. For read handlers, `401`, `403` or `authFailure:true` pauses the job. Confirmed transient reads (`429`, `502`, `503` or `transient:true`) can retry after 30, 120 and 480 seconds, respecting longer `retryAfterMs`. Other failures stop the run. The wrapper suppresses raw error messages. A lower-level custom handler returning `{ok:false}` fails rather than advancing `lastSuccess`. Do not treat a missing handler, failed read or queued briefing as evidence that the source is current.
 
-`providers` is **not** a valid project option. Claim, memory and delivery verifiers are not factory ports. Independent consent authorizes new dispatches and tool-driven schedule changes, not the execution of each already enabled job. Start jobs paused; withdrawing a verifier alone does not pause existing jobs.
+`providers` is **not** a valid project option. Claim, memory and delivery verifiers are not factory ports. When installed, independent consent authorizes new dispatches and tool-driven schedule changes, not the execution of each already enabled job. Start jobs paused; withdrawing a verifier alone does not pause existing jobs.
 
 ## Verify one Work Jira scope
 
@@ -121,7 +121,7 @@ Include **both old and new paths** for GitHub and GitLab renames so a move out o
 1. The job reads the last position and outstanding obligations from The Pass. It uses known delivery receipts and verified dispositions when available.
 2. It writes a version-checked `drift` record keyed by job ID and a digest of the targets and normalized rules. It preserves verified resolutions and open items across retries. Health is recorded separately. Changing the rule set or target order can start a new key: reconcile the old obligations before switching.
 3. Each open item can produce a deterministic `candidate` with a `prop-drift-…` ID, `suggestedOrder`, `requiresHumanConsent: true` and `autoApproved: false`. A degraded poll can still save findings before the run fails. The last confirmed SHA can coexist with `degraded: true` and `lastErrorAt`. A successful check must be newer than the error to clear it. Recheck current obligations and source health; an old candidate is not proof that work is still needed.
-4. **A candidate ID is not a dispatch credential.** Review evidence, then present the suggested report-only order to Head Chef through `pass_plan`. Only the resulting fresh decision can enter [independent consent](approvals.md). There is no automatic downstream assignment, delivery, waiver or slot release.
+4. **A candidate ID is not a dispatch credential.** Review evidence, then present the suggested report-only order to Head Chef through `pass_plan`. Only the resulting fresh proposal can be dispatched, after [independent consent](approvals.md) if a verifier is installed. There is no automatic downstream assignment, delivery, waiver or slot release.
 
 ## Work Slack enrollment
 

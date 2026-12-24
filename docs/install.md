@@ -79,7 +79,7 @@ mkdir -p "$OPENCODE_KITCHEN_HOME/escoffier/$ESCOFFIER_PROFILE"
 }
 ```
 
-This is a **load-only** station. It is not a complete station manifest for development or merging. The default plugin can observe and plan; no independent verifier is installed. `observe` controls intake, not previously admitted work or already configured jobs. Keep the sandbox free of pending orders and provider credentials. For isolated standalone setups that want an explicit automatic compaction ceiling (for example `276000` tokens), add optional [`options.compaction`](configuration.md#project-options); omitting it leaves model windows unchanged.
+This is a **load-only** station. It is not a complete station manifest for development or merging. No independent verifier is installed, so a valid `pass_dispatch` goes ahead without a separate approval prompt. `observe` controls intake, not dispatch, previously admitted work or already configured jobs. Keep the sandbox free of pending orders and provider credentials. For isolated standalone setups that want an explicit automatic compaction ceiling (for example `276000` tokens), add optional [`options.compaction`](configuration.md#project-options); omitting it leaves model windows unchanged.
 
 ## 4. Inspect the sandbox
 
@@ -134,10 +134,10 @@ Both pairs are checked against the actual policy loader with temporary substitut
 ## What loading does not connect
 
 - The plugin registers coordinators (`head-chef` and `sous-chef`), not `chef-de-partie` or cook definitions. Real handoffs require those agents at the target location and a separately reviewed permission model. Never grant broad permissions just to clear a failed test.
-- The default entry point opens The Pass and loads service and product modules. It supplies no external provider bindings or independent consent. The [trusted wrapper factory](providers.md) accepts `verifyConsent`, `verifyJiraScope`, scoped jobs and an optional Work Slack transport. These are code, not JSON options.
+- The default entry point opens The Pass and loads service and product modules. It supplies no external provider bindings or consent verifier, so valid proposals go ahead without a separate approval prompt. The [trusted wrapper factory](providers.md) accepts `verifyConsent`, `verifyJiraScope`, scoped jobs and an optional Work Slack transport. These are code, not JSON options.
 - Unbound deterministic jobs are excluded from the factory's local worker. An existing task can remain pending. A lower-level worker that encounters an unsupported handler fails the task, not a successful no-op. A requested memory probe without an implementation reports degraded.
 - Claim ownership checks, delivery evidence for `pass_report` and an optional memory probe require separate lower-level host dependencies. Binding a scheduled forge reader does **not** enable delivery verification or merge authority.
-- For dispatch or schedule changes, follow [the signed approval cookbook](approvals.md). Work discovery separately requires [Jira scope verification](providers.md#verify-one-work-jira-scope). No approved Slack channel access comes with installation.
+- To require your approval for dispatch, schedule and settings changes, follow [the signed approval cookbook](approvals.md). Work discovery separately requires [Jira scope verification](providers.md#verify-one-work-jira-scope). No approved Slack channel access comes with installation.
 
 ## Upgrade and rollback
 

@@ -40,13 +40,13 @@ Consider what changes if you replace `demo` with `unknown` in your own copy: the
 
 ## 3. Rehearse the handoff
 
-The following is a rehearsal, not a transcript or slash-command syntax. For the verified load test, use [the sandbox](install.md). Real dispatch depends on a [trusted consent channel](tools.md#plan-before-dispatch) and an existing station agent, neither established by the smoke test.
+The following is a rehearsal, not a transcript or slash-command syntax. For the verified load test, use [the sandbox](install.md). Real dispatch depends on an existing station agent, which the smoke test does not establish.
 
 > **You:** Investigate the empty cart in the demo app. Report only.
 >
 > **Head Chef:** One investigation at `demo`. No edits or tracker changes. Ready for your review.
 
-The default plugin stops at the proposal. An operator must configure [independent consent](approvals.md), review the entire frozen request and supply the required attestation in addition to the form. A chat message saying “approved” is insufficient. After authorization, the intended progress is:
+By default, Head Chef can dispatch this proposal without a separate approval prompt. With [independent consent](approvals.md) installed, you must also review the entire frozen request, supply the required attestation and answer the form; a chat message saying “approved” is then insufficient. After dispatch, the intended progress is:
 
 | What you see | What it proves |
 |---|---|

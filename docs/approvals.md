@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Operator cookbook · Local preview
 
-**The default installation is observation and planning only for new work.** Head Chef can inspect status, prepare a briefing and save a proposed order. Without an independent `verifyConsent` function, `pass_dispatch` and `pass_schedule` refuse the action. Neither a chat reply nor an OpenCode form proves who approved it.
+**This setup is optional.** Without a `verifyConsent` function, `pass_dispatch`, `pass_schedule` and `pass_settings` go ahead with a valid proposal and no separate approval prompt. Install a verifier when you want to approve each one. Neither a chat reply nor an OpenCode form proves who approved it.
 
 This cookbook uses the shipped Ed25519 verifier. It signs **one frozen proposal for one session and one form**. It does not authorize a future proposal, a merge, a Jira claim or a Slack reply. It does not stop previously admitted work. Start with the disposable [Home sandbox](install.md), not production state.
 
@@ -130,4 +130,4 @@ writeFileSync(`${digest}.sig`, signature, { mode: 0o600, flag: "wx" })
 3. Check the tool outcome and [status](tools.md#read-status). The host verifies the signature after the form answer, checks the bound decision again and consumes it once. A successful order submission is not a completed station report.
 4. Remove the one-time signature and review copy per your retention policy after confirming settlement. The verifier reads the file; it does not delete it. Keep the key isolated. Never reuse evidence across sessions, forms or profiles.
 
-`trusted_consent_unavailable` means a verifier is missing or unavailable. `unverified_consent_provenance` means attestation failed: check the pinned key, ownership, directory, file mode, raw length and binding. A signature deposited after rejection cannot rescue that decision. On ambiguous outcomes, inspect state before retrying. If you cannot keep signing independent, stay in observation mode.
+`trusted_consent_unavailable` means the call was aborted or the installed verifier was unavailable. Removing the verifier does not block dispatch; it removes the approval step. `unverified_consent_provenance` means attestation failed: check the pinned key, ownership, directory, file mode, raw length and binding. A signature deposited after rejection cannot rescue that decision. On ambiguous outcomes, inspect state before retrying. If you cannot keep signing independent, do not treat these approvals as proof.

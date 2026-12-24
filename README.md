@@ -4,7 +4,7 @@
 
 Escoffier is designed to answer three questions across projects: **Who owns this work? What can start now? What needs my decision?** You give an order in OpenCode. Each project keeps its own lead, worktrees and review process. A shared local ledger called **The Pass** records the handoffs.
 
-**Observation and planning by default.** A clean installation can save proposals, not dispatch them or change schedules. Configure independent consent in trusted installation code first. Work Jira requires a separate site-specific scope check. These gates do not cancel previously admitted work.
+**Dispatch works by default.** Once Head Chef calls `pass_dispatch`, `pass_schedule` or `pass_settings`, a valid proposal goes ahead without a separate approval prompt. To require one, install a [`verifyConsent` wrapper](docs/approvals.md). Work Jira requires a separate site-specific scope check. These gates do not cancel previously admitted work.
 
 ## Start here
 
