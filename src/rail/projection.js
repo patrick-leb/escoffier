@@ -1,3 +1,4 @@
+import { attemptKey, parseCookSteps, projectProgress } from "./progress.js"
 import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -108,27 +109,36 @@ export function validateRailSettings(input) {
 function indexStationTasks(tasks) {
   const byKey = new Map()
   for (const task of tasks) {
-    if (!isPlainObject(task) || task.kind !== "station") continue
+    if (!isPlainObject(task) || task.kind !== "station" || task.state === "superseded") continue
     const orderId = task.payload?.orderId
     const nodeId = task.payload?.nodeId
     if (!isSafeSlug(orderId) || !isSafeSlug(nodeId)) continue
-    if (task.id !== `dispatch:${orderId}:${nodeId}`) continue
-    byKey.set(`${orderId}:${nodeId}`, task)
+    byKey.set(task.id, task)
   }
   return byKey
 }
 
-function indexReportTimes(records) {
-  const byTask = new Map()
+const taskIdOf = (order, node) => `dispatch:${attemptKey(order.id, node)}`
+
+function indexRecords(records, space) {
+  const byKey = new Map()
   for (const record of records) {
-    if (!isPlainObject(record) || record.space !== "delivery") continue
-    if (isReliableTimestamp(record.data?.reportedAt)) byTask.set(record.key, record.data.reportedAt)
+    if (isPlainObject(record) && record.space === space && isPlainObject(record.data)) byKey.set(record.key, record.data)
   }
-  return byTask
+  return byKey
 }
 
-function lastNewsAt(order, node, reportTimes) {
-  const times = [order.updatedAt, reportTimes.get(`dispatch:${order.id}:${node.id}`)].filter(isReliableTimestamp)
+function lastNewsAt(order, node, { deliveries, reported, evidence, asOf }) {
+  const id = taskIdOf(order, node)
+  const { board, activity } = evidence?.get(id) ?? {}
+  if (activity?.state === "active") return asOf
+  const times = [
+    order.updatedAt,
+    deliveries.get(id)?.reportedAt,
+    reported.get(id)?.reportedAt,
+    Date.parse(board?.updatedAt),
+    activity?.lastAt,
+  ].filter(isReliableTimestamp)
   return times.length > 0 ? Math.max(...times) : null
 }
 
@@ -219,7 +229,7 @@ function resolveOrderAgent(projectedNodes, stationAgents) {
   const allStations = new Set()
   for (const node of projectedNodes) {
     allStations.add(node.station)
-    if (node.state !== "done" && node.state !== "waiting" && node.state !== "reserved") {
+    if (!["done", "waiting", "reserved", "cancelled"].includes(node.state)) {
       activeStations.add(node.station)
     }
   }
@@ -255,7 +265,10 @@ function resolveOrderAgent(projectedNodes, stationAgents) {
 }
 
 function projectNodeState(node, task) {
-  if (node.state === "failed" || task?.state === "failed") return "failed"
+  if (node.state === "failed" || task?.state === "failed") {
+    // Only a cancel can end a node that never had a task.
+    return !task || task.result?.reason === "cancelled" ? "cancelled" : "failed"
+  }
   if (node.state === "done") return node.held === true ? "held" : "done"
   if (node.state === "reserved") {
     if (task?.state === "uncertain") return "uncertain"
@@ -266,7 +279,32 @@ function projectNodeState(node, task) {
   return "waiting"
 }
 
-function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds, reportTimes, asOf) {
+function nodeProgress(order, node, state, task, news) {
+  const id = taskIdOf(order, node)
+  const { board = null, pr = null, activity = null } = news.evidence.get(id) ?? {}
+  const label = state === "sent" ? runningLabel(lastNewsAt(order, node, news), news.asOf) : "running"
+  const delivery = news.deliveries.get(id)
+  const result = task?.result
+  const recorded = result?.note ?? result?.summary ?? result?.reason
+  // The last report before a cancel is not the reason for it.
+  const summary = state === "cancelled" ? result?.note : delivery?.summary || recorded
+  return projectProgress({
+    report: typeof node.source === "string" && node.source.startsWith("direct:"),
+    build: typeof node.source === "string" && node.source.startsWith("build:"),
+    started: state === "sent" || state === "failed" || isReliableTimestamp(task?.result?.sentAt),
+    state,
+    quiet: label === "running" ? null : label.slice("running, ".length),
+    board,
+    summary,
+    outcome: delivery?.outcome,
+    pr,
+    cook: parseCookSteps(news.reported.get(id)?.steps),
+    activity,
+  })
+}
+
+function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprovalOrderIds, news) {
+  const { asOf, evidence } = news
   if (!isPlainObject(order) || !isSafeSlug(order.id)) return null
   if (!Array.isArray(order.nodes) || order.nodes.length === 0) return null
 
@@ -276,19 +314,31 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   let allRawDone = true
   let noneStarted = true
   const sentNewsAt = []
+  const startTimes = []
 
   for (const node of order.nodes) {
     if (!isPlainObject(node) || !isSafeSlug(node.id) || !isSafeSlug(node.station)) return null
     if (seenNodeIds.has(node.id)) return null
     seenNodeIds.add(node.id)
 
-    const task = stationTasks.get(`${order.id}:${node.id}`) ?? null
+    const task = stationTasks.get(taskIdOf(order, node)) ?? null
     const state = projectNodeState(node, task)
-    projectedNodes.push({ id: node.id, station: node.station, state })
+    projectedNodes.push({
+      id: node.id,
+      station: node.station,
+      state,
+      label: state === "reserved" ? WAITING_FOR_COOK
+        : state === "sent" ? runningLabel(lastNewsAt(order, node, news), asOf)
+          : state,
+      ...(evidence ? { progress: nodeProgress(order, node, state, task, news) } : {}),
+    })
+    // A finished task keeps no send time, so its admission time stands in.
+    const startedAt = task?.result?.sentAt ?? task?.due
+    if (state !== "reserved" && isReliableTimestamp(startedAt)) startTimes.push(startedAt)
 
     if (node.held === true) hasHeld = true
     if (node.state !== "done") allRawDone = false
-    if (state === "sent") sentNewsAt.push(lastNewsAt(order, node, reportTimes))
+    if (state === "sent") sentNewsAt.push(lastNewsAt(order, node, news))
     if (state !== "reserved" && (node.state !== "waiting" || node.held === true)) noneStarted = false
   }
 
@@ -298,6 +348,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const allDone = projectedNodes.every((n) => n.state === "done")
   const blocked = hasFailed || hasUncertain
 
+  const nothingActive = !hasHeld && projectedNodes.every((n) => ["done", "waiting", "failed", "cancelled"].includes(n.state))
+
   let column
   let stage
   if (allDone && !hasHeld && !needsApproval && !blocked) {
@@ -306,6 +358,13 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
       ? "report delivered"
       : "served"
+  } else if (hasFailed && nothingActive) {
+    // Nobody cooks it any more, and unlike served work it must not expire unseen.
+    column = "orders"
+    stage = "failed, needs you"
+  } else if (nothingActive && !needsApproval && projectedNodes.some((n) => n.state === "cancelled")) {
+    column = projectedNodes.some((n) => n.state === "waiting") ? "orders" : "served"
+    stage = "cancelled"
   } else if (noneStarted && !hasFailed && !hasUncertain) {
     column = "orders"
     if (needsApproval) stage = "awaiting-approval"
@@ -322,6 +381,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     }
     else if (projectedNodes.some((n) => n.state === "leased")) stage = "leased"
     else if (projectedNodes.some((n) => n.state === "reserved")) stage = WAITING_FOR_COOK
+    else if (projectedNodes.some((n) => n.state === "cancelled")) stage = "cancelled"
     else stage = "waiting"
   }
 
@@ -339,12 +399,9 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     updatedAt,
     needsApproval,
     blocked,
-    nodes: projectedNodes.map((n) => {
-      if (n.state === "reserved") return { ...n, state: WAITING_FOR_COOK }
-      if (n.state !== "sent") return n
-      const label = runningLabel(lastNewsAt(order, n, reportTimes), asOf)
-      return label === "running" ? n : { ...n, state: label }
-    }),
+    ...(evidence ? { startedAt: column === "cooking" && startTimes.length > 0 ? Math.min(...startTimes) : null } : {}),
+    // "running" keeps the wire word "sent" for clients that already know it.
+    nodes: projectedNodes.map(({ state, label, ...n }) => ({ ...n, state: label === "running" ? "sent" : label })),
   }
 }
 
@@ -367,6 +424,7 @@ function projectPendingProposal(candidate, showAgent) {
 
 function compareOrdersColumn(a, b) {
   if (a.needsApproval !== b.needsApproval) return a.needsApproval ? -1 : 1
+  if (a.blocked !== b.blocked) return a.blocked ? -1 : 1
   const tsDiff = cardTimestamp(b) - cardTimestamp(a)
   if (tsDiff !== 0) return tsDiff
   return compareLex(a.id, b.id)
@@ -471,6 +529,8 @@ function validateRegisteredStations(input) {
 
 function toAssignmentStatus(nodeState) {
   if (nodeState === "sent") return "running"
+  // Only a cancelled node that still holds its slot gets here.
+  if (nodeState === "cancelled") return "held"
   if (
     nodeState === "leased" ||
     nodeState === "reserved" ||
@@ -507,7 +567,7 @@ function projectStations({
   stationTasks,
   stationAgents,
   pendingApprovalOrderIds,
-  reportTimes,
+  news,
 }) {
   const stationMap = new Map()
 
@@ -553,7 +613,7 @@ function projectStations({
 
     for (const node of order.nodes) {
       if (!isAllowedStation(node.station)) continue
-      const task = stationTasks.get(`${order.id}:${node.id}`) ?? null
+      const task = stationTasks.get(taskIdOf(order, node)) ?? null
       const nodeState = projectNodeState(node, task)
       const occupiesSlot = node.state === "reserved" || node.held === true
 
@@ -567,7 +627,7 @@ function projectStations({
           status,
           agent: status === "reserved" ? null : stationAgents.get(node.station) ?? null,
           // Views judge silence from this, so running work carries its latest news.
-          updatedAt: status === "running" ? lastNewsAt(order, node, reportTimes) : orderUpdatedAt,
+          updatedAt: status === "running" ? lastNewsAt(order, node, news) : orderUpdatedAt,
           needsApproval: orderNeedsApproval,
           blocked,
         })
@@ -634,6 +694,7 @@ export async function projectRail({
   query = "",
   offset = 0,
   stations,
+  evidence = null,
 } = {}) {
   if (!pass || typeof pass.read !== "function") {
     throw new TypeError("Invalid pass ledger")
@@ -665,7 +726,13 @@ export async function projectRail({
 
   const stationTasks = indexStationTasks(tasks)
   const stationAgents = validatedSettings.showAgent ? indexStationAgents(records) : new Map()
-  const reportTimes = indexReportTimes(records)
+  // `evidence` holds what the host read outside The Pass, by task id. Without it there are no checklists.
+  const news = {
+    deliveries: indexRecords(records, "delivery"),
+    reported: indexRecords(records, "progress"),
+    evidence,
+    asOf,
+  }
   const { pendingOrderProposals, pendingApprovalOrderIds } = collectPendingDecisions(records, asOf)
 
   const allCards = []
@@ -679,8 +746,7 @@ export async function projectRail({
       stationTasks,
       stationAgents,
       pendingApprovalOrderIds,
-      reportTimes,
-      asOf,
+      news,
     )
     if (!card) continue
     submittedOrderIds.add(card.id)
@@ -701,7 +767,7 @@ export async function projectRail({
     stationTasks,
     stationAgents,
     pendingApprovalOrderIds,
-    reportTimes,
+    news,
   })
 
   const isHistory = trimmedQuery !== ""

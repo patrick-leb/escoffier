@@ -208,6 +208,7 @@ export function createMockGuiHost(opts = {}) {
   const rpcCalls = []
   const openedPanels = []
   const toggledPanels = []
+  const openedUrls = []
   const storeValues = new Map()
 
   const rpcHandler =
@@ -264,6 +265,11 @@ export function createMockGuiHost(opts = {}) {
         return currentServer
       },
       Changed: ServersChanged,
+    },
+    System: {
+      OpenExternal(url) {
+        openedUrls.push(url)
+      },
     },
     Layout: {
       OpenPanel(id) {
@@ -330,6 +336,7 @@ export function createMockGuiHost(opts = {}) {
     rpcCalls,
     openedPanels,
     toggledPanels,
+    openedUrls,
     setLive(next) {
       live = next
       ServerConnected.Fire(next)

@@ -35,10 +35,37 @@ export interface RailCounts {
   served: number
 }
 
+export const RAIL_STEP_STATUSES = ["pending", "in_progress", "completed", "stopped"] as const
+export type RailStepStatus = (typeof RAIL_STEP_STATUSES)[number]
+
+export interface RailStep {
+  text: string
+  status: RailStepStatus
+  note: string | null
+}
+
+export interface RailActivity {
+  state: "active" | "idle" | "unknown"
+  count: number
+  lastAt: number | null
+  agents: { role: string; title: string }[]
+}
+
+export interface RailProgress {
+  /** The cook wrote the steps, so their ticks are its word. */
+  claimed: boolean
+  steps: RailStep[]
+  facts: string[]
+  title: string | null
+  pr: { number: number; url: string | null } | null
+  activity: RailActivity | null
+}
+
 export interface RailNode {
   id: string
   station: string
   state: string
+  progress: RailProgress | null
 }
 
 export interface RailCard {
@@ -49,6 +76,7 @@ export interface RailCard {
   agent: string | null
   createdAt: number | null
   updatedAt: number | null
+  startedAt: number | null
   needsApproval: boolean
   blocked: boolean
   nodes: RailNode[]
@@ -143,6 +171,38 @@ function asString(value: unknown, fallback = ""): string {
   return typeof value === "string" ? value : fallback
 }
 
+const PR_URL_RE = /^https:\/\/(github|gitlab)\.com\/[\w./-]+\/\d+$/
+
+/** Null when the server sent none (an older one) or sent something else than a checklist. */
+function normalizeProgress(raw: unknown): RailProgress | null {
+  if (!isRecord(raw) || !Array.isArray(raw.steps)) return null
+  const steps = raw.steps.filter(isRecord).map((s) => ({
+    text: asString(s.text),
+    status: RAIL_STEP_STATUSES.find((known) => known === s.status) ?? "pending",
+    note: asString(s.note) || null,
+  }))
+  if (steps.length === 0) return null
+  const pr = isRecord(raw.pr) ? raw.pr : null
+  const url = asString(pr?.url)
+  const activity = isRecord(raw.activity) ? raw.activity : null
+  const count = asNonNegativeInt(activity?.count, 0)
+  return {
+    claimed: asBoolean(raw.claimed, false),
+    steps,
+    facts: Array.isArray(raw.facts) ? raw.facts.filter((f): f is string => typeof f === "string") : [],
+    title: asString(raw.title) || null,
+    pr: pr && typeof pr.number === "number" ? { number: pr.number, url: PR_URL_RE.test(url) ? url : null } : null,
+    activity: activity && {
+      state: activity.state === "active" && count > 0 ? "active" : activity.state === "idle" ? "idle" : "unknown",
+      count,
+      lastAt: asNullableNumber(activity.lastAt),
+      agents: Array.isArray(activity.agents)
+        ? activity.agents.filter(isRecord).map((a) => ({ role: asString(a.role, "agent"), title: asString(a.title) }))
+        : [],
+    },
+  }
+}
+
 function normalizeNode(raw: unknown): RailNode | null {
   if (!isRecord(raw)) return null
   const id = asString(raw.id).trim()
@@ -151,6 +211,7 @@ function normalizeNode(raw: unknown): RailNode | null {
     id,
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
+    progress: normalizeProgress(raw.progress),
   }
 }
 
@@ -178,6 +239,7 @@ function normalizeCard(raw: unknown): RailCard | null {
     agent,
     createdAt: asNullableNumber(raw.createdAt),
     updatedAt: asNullableNumber(raw.updatedAt),
+    startedAt: asNullableNumber(raw.startedAt),
     needsApproval: asBoolean(raw.needsApproval, false),
     blocked: asBoolean(raw.blocked, false),
     nodes,
@@ -400,11 +462,15 @@ export function formatFreshness(asOfMs: number | null, nowMs: number): string {
   return `Updated ${hours}h ago`
 }
 
-export function formatOrderUpdated(timestampMs: number | null, nowMs: number): string {
+export function formatOrderUpdated(timestampMs: number | null, nowMs: number, label = "Order updated"): string {
   if (timestampMs === null || !Number.isFinite(timestampMs)) return ""
   const deltaSec = Math.max(0, Math.floor((nowMs - timestampMs) / 1000))
-  if (deltaSec < 5) return "Order updated just now"
-  return `Order updated ${formatElapsed(timestampMs, nowMs)} ago`
+  if (deltaSec < 5) return `${label} just now`
+  return `${label} ${formatElapsed(timestampMs, nowMs)} ago`
+}
+
+export function staleAfterMs(autoRefreshSeconds: number): number {
+  return (autoRefreshSeconds > 0 ? Math.max(autoRefreshSeconds * 2, 30) : 300) * 1000
 }
 
 export function isSnapshotStale(
@@ -413,8 +479,7 @@ export function isSnapshotStale(
   nowMs: number,
 ): boolean {
   if (asOfMs === null || !Number.isFinite(asOfMs)) return false
-  const thresholdSec = autoRefreshSeconds > 0 ? Math.max(autoRefreshSeconds * 2, 30) : 300
-  return nowMs - asOfMs > thresholdSec * 1000
+  return nowMs - asOfMs > staleAfterMs(autoRefreshSeconds)
 }
 
 export function clampPollIntervalSeconds(autoRefreshSeconds: number): number | null {

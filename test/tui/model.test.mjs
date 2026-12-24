@@ -1,6 +1,10 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import {
+  countWorkingAgents,
+  currentStepLine,
+  progressLines,
+  showsBlockedFlag,
   formatAssignmentStatus,
   isQuietAssignment,
   RAIL_QUIET_MS,
@@ -109,10 +113,11 @@ test("normalizeSnapshot: validates payload, applies defaults, and preserves full
     stations: ["api", "web"],
     agent: "chef-api",
     createdAt: 1_699_999_000_000,
+    startedAt: null,
     updatedAt: 1_699_999_900_000,
     needsApproval: true,
     blocked: false,
-    nodes: [{ id: "n1", station: "api", state: "running" }],
+    nodes: [{ id: "n1", station: "api", state: "running", progress: null }],
   })
 
   const defaults = normalizeSnapshot({ cards: [] })
@@ -650,4 +655,32 @@ test("station assignments say when nobody has picked work up and when a cook has
   assert.equal(formatAssignmentStatus(running, 1000 + RAIL_QUIET_MS), "Running, no news for 2h")
   assert.equal(isQuietAssignment({ status: "running", updatedAt: null }, 1e15), false)
   assert.equal(isQuietAssignment({ status: "held", updatedAt: 1000 }, 1e15), false)
+})
+
+test("progressLines and currentStepLine tell working, idle, stale and stopped apart in text", () => {
+  const list = (status, activity, note = null) => normalizeSnapshot({ cards: [{ id: "O", column: "cooking", nodes: [{ id: "n1", progress: {
+    claimed: true, title: null, facts: ["Checks running"], pr: { number: 7, url: "https://github.com/a/b/pull/7" }, activity,
+    steps: [{ text: "Read", status: "completed", note: null }, { text: "Fix", status, note }, { text: "Ready", status: "pending", note: null }],
+  } }] }] }).cards[0]
+  const active = { state: "active", count: 2, lastAt: 1, agents: [{ role: "cook-coder", title: "Write" }] }
+  const text = (card, opts) => progressLines(card.nodes[0].progress, { asOf: 3_600_000, ...opts }).map((l) => l.text.trim())
+
+  const card = list("in_progress", active)
+  assert.deepEqual(text(card), [
+    "✓ Read", "▶ Fix (working)", "2 agents working", "cook-coder: Write", "○ Ready",
+    "PR #7 https://github.com/a/b/pull/7", "Checks running", "Steps written by the cook; the last one is checked.",
+  ])
+  assert.equal(currentStepLine(card), "▶ 1/3 Fix")
+  assert.equal(countWorkingAgents([card, card]), 4)
+  assert.deepEqual(text(card, { stale: true }).slice(1, 3), ["● Fix", "Activity unknown"])
+  assert.equal(currentStepLine(card, { stale: true }), "● 1/3 Fix")
+
+  const idle = list("in_progress", { state: "idle", count: 0, lastAt: 0, agents: [] })
+  assert.equal(text(idle)[2], "No agent working right now (last activity 1h ago)")
+  const failed = list("stopped", null, "Failed. Reason: no access")
+  assert.deepEqual(text(failed).slice(1, 3), ["✗ Fix", "Failed. Reason: no access"])
+
+  assert.equal(currentStepLine({ nodes: [{ id: "n1", progress: null }] }), null)
+  assert.equal(showsBlockedFlag({ blocked: true, stage: "failed, needs you" }), false)
+  assert.equal(showsBlockedFlag({ blocked: true, stage: "implementing" }), true)
 })

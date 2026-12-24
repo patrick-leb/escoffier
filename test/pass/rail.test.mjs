@@ -329,16 +329,16 @@ test("failed and uncertain orders are blocked and never silently served", async 
 
   // Even 100 hours later, none of these are served or hidden by served retention
   const snap = await projectRail({ pass, now: 3030 + 100 * HOUR })
-  assert.deepEqual(snap.counts, { orders: 0, cooking: 3, served: 0 })
+  assert.deepEqual(snap.counts, { orders: 2, cooking: 1, served: 0 })
   assert.equal(snap.total, 3)
 
   const byId = new Map(snap.cards.map((c) => [c.id, c]))
-  assert.equal(byId.get("ord-failed").column, "cooking")
-  assert.equal(byId.get("ord-failed").stage, "failed")
+  assert.equal(byId.get("ord-failed").column, "orders")
+  assert.equal(byId.get("ord-failed").stage, "failed, needs you")
   assert.equal(byId.get("ord-failed").blocked, true)
 
-  assert.equal(byId.get("ord-partial-fail").column, "cooking")
-  assert.equal(byId.get("ord-partial-fail").stage, "failed")
+  assert.equal(byId.get("ord-partial-fail").column, "orders")
+  assert.equal(byId.get("ord-partial-fail").stage, "failed, needs you")
   assert.equal(byId.get("ord-partial-fail").blocked, true)
   assert.deepEqual(byId.get("ord-partial-fail").stations, ["core", "web"])
 

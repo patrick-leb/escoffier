@@ -1,6 +1,9 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
+  countWorkingAgents,
+  currentStepLine,
+  showsBlockedFlag,
   COLUMN_LABELS,
   RAIL_COLUMNS,
   countApprovalsAndBlocked,
@@ -533,22 +536,28 @@ export function RailBoard(props: RailBoardProps) {
           </text>
           <Show when={settings()?.showElapsedTime !== false}>
             <text fg={colors().textFaint}>
-              {formatElapsed(card.updatedAt ?? card.createdAt, snapshot()?.asOf)}
+              {formatElapsed(card.startedAt ?? card.updatedAt ?? card.createdAt, snapshot()?.asOf)}
             </text>
           </Show>
         </box>
 
         <box flexDirection="row" gap={1}>
           <text fg={colors().textMuted}>
-            {truncateText(card.stage, highlightApproval() || card.blocked ? Math.max(8, innerWidth - 4) : innerWidth)}
+            {truncateText(card.stage, highlightApproval() || showsBlockedFlag(card) ? Math.max(8, innerWidth - 4) : innerWidth)}
           </text>
           <Show when={highlightApproval()}>
             <text fg={colors().warning}>▲ APPROVAL</text>
           </Show>
-          <Show when={card.blocked}>
+          <Show when={showsBlockedFlag(card)}>
             <text fg={colors().error}>! BLOCKED</text>
           </Show>
         </box>
+
+        <Show when={currentStepLine(card, { stale: stale().stale })}>
+          {(line: () => string) => (
+            <text fg={card.blocked ? colors().error : colors().info}>{truncateText(line(), innerWidth)}</text>
+          )}
+        </Show>
 
         <text fg={colors().textFaint}>
           {truncateText(stationsText(), innerWidth)}
@@ -573,6 +582,7 @@ export function RailBoard(props: RailBoardProps) {
   function renderColumn(col: string, colWidth: number) {
     const isActiveCol = () => railState().selection?.column === col
     const cards = () => grouped()[col as "orders" | "cooking" | "served"] ?? []
+    const workingAgents = () => (stale().stale ? 0 : countWorkingAgents(cards()))
     const totalColCount = () => snapshot()?.counts?.[col] ?? cards().length
 
     onCleanup(() => {
@@ -602,7 +612,9 @@ export function RailBoard(props: RailBoardProps) {
           <text fg={isActiveCol() ? colors().accent : columnAccent(col, colors())}>
             {`${isActiveCol() ? "● " : ""}${COLUMN_LABELS[col as keyof typeof COLUMN_LABELS]}`}
           </text>
-          <text fg={colors().textMuted}>{String(totalColCount())}</text>
+          <text fg={colors().textMuted}>
+            {col === "cooking" && workingAgents() > 0 ? `${workingAgents()} working · ${totalColCount()}` : String(totalColCount())}
+          </text>
         </box>
 
         <Show
@@ -742,6 +754,7 @@ export function RailBoard(props: RailBoardProps) {
             card={detailCard()}
             settings={settings()}
             asOf={snapshot()?.asOf ?? Date.now()}
+            stale={stale().stale}
             width={termWidth()}
             onClose={() => props.controller.navigate("closeDetail")}
           />

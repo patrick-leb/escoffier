@@ -1152,7 +1152,7 @@ test("renders live Stations view with ALL registered stations (idle + active), c
   assert.ok(texts.includes("2/2 Pass"))
   assert.ok(texts.includes("At Pass cap"))
   assert.ok(texts.includes("ORD-10"))
-  assert.ok(texts.includes("Order updated 1m ago"))
+  assert.ok(texts.includes("Last news 1m ago"))
   assert.ok(texts.includes("ORD-11"))
   assert.ok(texts.includes("Order update unknown"))
   assert.ok(texts.includes("held-line"))

@@ -119,12 +119,95 @@ export function normalizeSettings(raw) {
   }
 }
 
+const STEP_MARKERS = Object.freeze({ completed: "✓", in_progress: "●", pending: "○", stopped: "✗" })
+
+// Null when the server sent no checklist (an older one).
+function normalizeProgress(raw) {
+  if (!isPlainObject(raw) || !Array.isArray(raw.steps)) return null
+  const steps = raw.steps.filter(isPlainObject).map((s) => ({
+    text: asString(s.text),
+    status: Object.hasOwn(STEP_MARKERS, asString(s.status)) ? s.status : "pending",
+    note: asString(s.note) || null,
+  }))
+  if (steps.length === 0) return null
+  const activity = isPlainObject(raw.activity) ? raw.activity : null
+  const count = asNonNegativeInt(activity?.count, 0)
+  return {
+    claimed: raw.claimed === true,
+    steps,
+    facts: Array.isArray(raw.facts) ? raw.facts.filter((f) => typeof f === "string") : [],
+    title: asString(raw.title) || null,
+    pr: typeof raw.pr?.number === "number" ? { number: raw.pr.number, url: asString(raw.pr.url) || null } : null,
+    activity: activity && {
+      state: activity.state === "active" && count > 0 ? "active" : activity.state === "idle" ? "idle" : "unknown",
+      count,
+      lastAt: asFiniteNumberOrNull(activity.lastAt),
+      agents: Array.isArray(activity.agents)
+        ? activity.agents.filter(isPlainObject).map((a) => ({ role: asString(a.role, "agent"), title: asString(a.title) }))
+        : [],
+    },
+  }
+}
+
+const agentCount = (n) => `${n} ${n === 1 ? "agent" : "agents"}`
+
+/** One checklist as text lines. Old data proves nothing about who works now, so `stale` hides it. */
+export function progressLines(progress, { asOf, stale = false } = {}) {
+  const activity = progress.activity
+  const active = !stale && activity?.state === "active"
+  const lines = []
+  for (const step of progress.steps) {
+    const working = step.status === "in_progress" && active
+    lines.push({ text: `${working ? "▶" : STEP_MARKERS[step.status]} ${step.text}${working ? " (working)" : ""}`, tone: step.status })
+    if (step.note) lines.push({ text: `    ${step.note}`, tone: step.status })
+    if (!activity || (step.status !== "in_progress" && step.status !== "stopped")) continue
+    if (active) {
+      lines.push({ text: `    ${agentCount(activity.count)} working`, tone: "in_progress" })
+      for (const a of activity.agents) {
+        lines.push({ text: `    ${a.title ? `${a.role}: ${a.title}` : a.role}`, tone: "in_progress" })
+      }
+    } else {
+      const last = activity.lastAt === null ? "" : ` (last activity ${formatElapsed(activity.lastAt, asOf)} ago)`
+      lines.push({
+        text: `    ${!stale && activity.state === "idle" ? `No agent working right now${last}` : "Activity unknown"}`,
+        tone: "pending",
+      })
+    }
+  }
+  if (progress.pr) lines.push({ text: `PR #${progress.pr.number}${progress.pr.url ? ` ${progress.pr.url}` : ""}`, tone: "completed" })
+  if (progress.facts.length > 0) lines.push({ text: progress.facts.join(" · "), tone: "completed" })
+  if (progress.claimed) lines.push({ text: "Steps written by the cook; the last one is checked.", tone: "pending" })
+  return lines
+}
+
+/** The one line a board card has room for: the step an order is at, and how many steps are done. */
+export function currentStepLine(card, { stale = false } = {}) {
+  for (const { progress } of card.nodes) {
+    const step = progress?.steps.find((s) => s.status === "in_progress" || s.status === "stopped")
+    if (!step) continue
+    const done = progress.steps.filter((s) => s.status === "completed").length
+    const working = !stale && step.status === "in_progress" && progress.activity?.state === "active"
+    return `${working ? "▶" : STEP_MARKERS[step.status]} ${done}/${progress.steps.length} ${step.text}`
+  }
+  return null
+}
+
+export function countWorkingAgents(cards) {
+  return (cards ?? []).flatMap((c) => c.nodes).reduce(
+    (sum, n) => sum + (n.progress?.activity?.state === "active" ? n.progress.activity.count : 0), 0)
+}
+
+export function showsBlockedFlag(card) {
+  return Boolean(card.blocked) && !/fail|uncertain|block/i.test(card.stage)
+}
+
 export function normalizeNode(raw) {
   if (!isPlainObject(raw)) return null
   return {
     id: asString(raw.id, "unknown"),
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
+    progress: normalizeProgress(raw.progress),
   }
 }
 
@@ -146,6 +229,7 @@ export function normalizeCard(raw) {
     stations,
     agent: typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null,
     createdAt: asFiniteNumberOrNull(raw.createdAt),
+    startedAt: asFiniteNumberOrNull(raw.startedAt),
     updatedAt: asFiniteNumberOrNull(raw.updatedAt),
     needsApproval: Boolean(raw.needsApproval),
     blocked: Boolean(raw.blocked),

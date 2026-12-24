@@ -4,7 +4,9 @@ import {
   COLUMN_LABELS,
   formatElapsed,
   formatTimestamp,
+  progressLines,
   resolveRailTheme,
+  showsBlockedFlag,
   truncateText,
 } from "../model.js"
 
@@ -12,6 +14,7 @@ export interface OrderDetailProps {
   readonly card: any
   readonly settings: any
   readonly asOf: number
+  readonly stale: boolean
   readonly width: number
   readonly onClose: () => void
 }
@@ -25,6 +28,13 @@ function nodeStateColor(state: string, colors: ReturnType<typeof resolveRailThem
     return colors.info
   }
   return colors.textMuted
+}
+
+function stepColor(tone: string, colors: ReturnType<typeof resolveRailTheme>) {
+  if (tone === "completed") return colors.success
+  if (tone === "in_progress") return colors.info
+  if (tone === "stopped") return colors.error
+  return colors.textFaint
 }
 
 export function OrderDetail(props: OrderDetailProps) {
@@ -67,7 +77,7 @@ export function OrderDetail(props: OrderDetailProps) {
             {" ▲ NEEDS APPROVAL "}
           </text>
         </Show>
-        <Show when={props.card.blocked}>
+        <Show when={showsBlockedFlag(props.card)}>
           <text fg={colors().error} bg={colors().errorBg}>
             {" ! BLOCKED "}
           </text>
@@ -93,7 +103,7 @@ export function OrderDetail(props: OrderDetailProps) {
         <Show when={props.settings?.showElapsedTime !== false}>
           <box flexDirection="row" gap={2}>
             <text fg={colors().textMuted}>
-              {`Elapsed: ${formatElapsed(props.card.createdAt ?? props.card.updatedAt, props.asOf)}`}
+              {`Elapsed: ${formatElapsed(props.card.startedAt ?? props.card.createdAt ?? props.card.updatedAt, props.asOf)}`}
             </text>
             <text fg={colors().textFaint}>
               {`Created: ${formatTimestamp(props.card.createdAt)}`}
@@ -116,6 +126,7 @@ export function OrderDetail(props: OrderDetailProps) {
           <scrollbox flexGrow={1} flexDirection="column" gap={0} paddingTop={1}>
             <For each={props.card.nodes}>
               {(node) => (
+                <box flexDirection="column" flexShrink={0}>
                 <box flexDirection="row" justifyContent="space-between" gap={2} paddingBottom={0}>
                   <text fg={colors().textBase}>
                     {truncateText(node.id, Math.max(12, Math.floor(contentWidth() * 0.35)))}
@@ -126,6 +137,13 @@ export function OrderDetail(props: OrderDetailProps) {
                   <text fg={nodeStateColor(node.state, colors())}>
                     {truncateText(node.state, Math.max(8, Math.floor(contentWidth() * 0.25)))}
                   </text>
+                </box>
+                <Show when={node.progress?.title}>
+                  <text fg={colors().textBase}>{node.progress.title}</text>
+                </Show>
+                <For each={node.progress ? progressLines(node.progress, { asOf: props.asOf, stale: props.stale }) : []}>
+                  {(line) => <text fg={stepColor(line.tone, colors())}>{line.text}</text>}
+                </For>
                 </box>
               )}
             </For>

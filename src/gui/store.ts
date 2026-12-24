@@ -8,6 +8,7 @@ import {
   isSnapshotStale,
   locationKey,
   normalizeSnapshot,
+  staleAfterMs,
 } from "./contract.ts"
 import type { RailColumn, RailSnapshot } from "./contract.ts"
 
@@ -153,14 +154,32 @@ export function createRailStore(deps: RailStoreDeps) {
     return locations.get(activeKey) ?? null
   }
 
+  // Nothing polls while the window is blurred or a request hangs, so a panel with a spinner
+  // must be redrawn once when its data goes stale, or it would keep turning on old news.
+  function scheduleStaleRedraw(state: LocationState) {
+    if (disposed || pollHandle !== null || activeKey !== state.key || !state.snapshot) return
+    const { asOf, settings, cards } = state.snapshot
+    if (!cards.some((c) => c.nodes.some((n) => n.progress?.activity?.state === "active"))) return
+    const seconds = (asOf + staleAfterMs(settings.autoRefreshSeconds) - now()) / 1000 + 1
+    if (seconds <= 0) return
+    pollHandle = deps.scheduleDelay(seconds, () => {
+      pollHandle = null
+      if (!disposed) deps.onChanged()
+    })
+  }
+
   function scheduleNextPoll(state: LocationState) {
+    if (!focused) scheduleStaleRedraw(state)
     if (disposed || !focused || activeKey !== state.key || !state.directory) return
     cancelPoll()
 
     const seconds = clampPollIntervalSeconds(
       state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds,
     )
-    if (seconds === null) return
+    if (seconds === null) {
+      scheduleStaleRedraw(state)
+      return
+    }
 
     const targetKey = state.key
     pollHandle = deps.scheduleDelay(seconds, () => {
@@ -191,6 +210,7 @@ export function createRailStore(deps: RailStoreDeps) {
 
     state.loading = true
     deps.onChanged()
+    scheduleStaleRedraw(state)
 
     const input = buildSnapshotInput(state.query, state.offset)
     const reqQuery = input.query
@@ -432,11 +452,12 @@ export function createRailStore(deps: RailStoreDeps) {
   function setFocused(isFocused: boolean) {
     if (disposed) return
     focused = isFocused
+    const state = getActiveState()
     if (!focused) {
       cancelPoll()
+      if (state) scheduleStaleRedraw(state)
       return
     }
-    const state = getActiveState()
     if (!state || !state.directory) return
     const autoRefresh =
       state.snapshot?.settings.autoRefreshSeconds ?? DEFAULT_RAIL_SETTINGS.autoRefreshSeconds

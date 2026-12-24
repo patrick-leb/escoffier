@@ -123,7 +123,7 @@ export function getAllowedToolsForAgent(agentId, policy) {
     return new Set(["pass_intake_report", ...(policy.jiraReadTools || [])])
   }
   if (agentId === STATION_AGENT_ID) {
-    return new Set(["pass_report"])
+    return new Set(["pass_report", "pass_progress"])
   }
   return new Set()
 }
@@ -425,8 +425,8 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       if (HOME_HEAD_TOOLS.includes(toolName) || toolName === "pass_intake_report") {
         throw new Error(`Denied: agent ${agentId} cannot invoke ${toolName}`)
       }
-      if (toolName === "pass_report" && agentId !== STATION_AGENT_ID) {
-        throw new Error(`Denied: only ${STATION_AGENT_ID} may invoke pass_report`)
+      if (["pass_report", "pass_progress"].includes(toolName) && agentId !== STATION_AGENT_ID) {
+        throw new Error(`Denied: only ${STATION_AGENT_ID} may invoke ${toolName}`)
       }
     })
     registrations.push(beforeReg)

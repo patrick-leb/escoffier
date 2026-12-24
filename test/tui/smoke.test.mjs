@@ -360,7 +360,14 @@ export default Plugin.define({
               updatedAt: Date.now() - 15_000,
               needsApproval: false,
               blocked: false,
-              nodes: [{ id: "n2", station: "tui", state: "running" }],
+              nodes: [{ id: "n2", station: "tui", state: "running", progress: {
+                claimed: true, title: "Smoke", facts: ["Checks running"], pr: { number: 7, url: null },
+                steps: [
+                  { text: "Read", status: "completed", note: null },
+                  { text: "Fix", status: "in_progress", note: "Checks running" },
+                ],
+                activity: { state: "active", count: 1, lastAt: null, agents: [{ role: "cook-coder", title: "Fix it" }] },
+              } }],
             },
             {
               id: "ORDER-SMOKE-3",

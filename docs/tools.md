@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers ten tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers eleven tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -140,6 +140,8 @@ These are restricted agent tools, not buttons for the operator. The examples sho
 The station must be active locally. The host rechecks the ready binding, live root, profile, agent, session and held `reserved` node. Only `leased`, `sent` and `uncertain` tasks can report. A `pending` task, a terminal delivery or a repeated latest checkpoint is rejected. A terminal report before `sent` is recorded for reconciliation, not permission to send the prompt again.
 
 All fields are required. `summary` is the complete report, up to 20,000 characters after control characters are removed. A longer one is refused with `summary_too_long` and the limit; nothing is recorded or cut, so the station can shorten it and report again. `outcome` is `claimed`, `claim-conflict`, `worktree-ready`, `pr-open`, `done` or `failed`. For tracker delivery, `pr-open` and `done` require `ref` with `forge` (`github` or `gitlab`), `repo` (1–200 characters), positive integer `number`, `base` (1–128 characters) and `head` (7–64 hexadecimal characters). Use `null` when no ref applies. The host checks a `claimed` report on the tracker and answers `claim_ownership_unverified` when the evidence is absent, incomplete or unreadable. A reported checkpoint alone proves neither ownership nor a merge. `finished: false` can mean a checkpoint or an early terminal report awaiting reconciliation.
+
+**`pass_progress`** shows the cook's plan as a checklist on [The Rail](rail.md#progress-checklist). It takes `taskId` and `steps`, a list of 1–12 `{ "text", "status" }` items. `text` is one plain line of up to 80 characters; `status` is `pending`, `in_progress` (at most one) or `completed`. Each call replaces the whole list, and an identical list changes nothing. It has the same caller checks as `pass_report`, refuses an attempt that was replaced by a retry, and can never change the state of an order or task.
 
 **`pass_intake_report`** requires the bound Work `aboyeur-jira` session and an active local agent run:
 

@@ -31,6 +31,7 @@ import {
   loadDynamicRegistrations,
 } from "./registration-tool.js"
 import { createRecoverTool } from "./recover-tool.js"
+import { createProgressTool } from "./progress-tool.js"
 import { matchesRepo } from "./providers.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
@@ -1198,6 +1199,8 @@ export async function registerTools({
         return jsonContent({ ok: true, jobId, runId, recorded })
       },
     })
+
+    editor.add(createProgressTool({ ctx, pass, state, now }))
 
     // 9. pass_report (bound station chef-de-partie ONLY)
     editor.add({

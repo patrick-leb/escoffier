@@ -132,7 +132,7 @@
       ],
       cannot: [
         "Zero approvals and zero actions—viewing or clicking a card or station never dispatches or mutates state.",
-        "Omits raw briefs, sources, task records, session bindings, and secrets by privacy contract."
+        "Shows short report excerpts and agent-written step titles, but omits raw briefs, full reports, sources, task records, session bindings, and secrets by privacy contract."
       ],
       ref: "docs/rail.md",
       docUrl: DOC_BASE + "rail.md",
@@ -223,7 +223,7 @@
         orders: [{ id: "o1", node: "n1", stage: "awaiting-approval", station: "demo", approval: true }],
         cooking: [],
         served: [],
-        note: "Not connected to a live server. In OpenCode (via server-rpc), The Rail shows card ID, column, stage, stations, timestamps, and approval flags—never raw briefs, ticket sources, session IDs, or secrets—with zero approve or dispatch buttons."
+        note: "Not connected to a live server. In OpenCode (via server-rpc), The Rail shows card ID, column, stage, stations, timestamps, approval flags, progress steps, and short report excerpts—never raw briefs, ticket sources, session IDs, or secrets—with zero approve or dispatch buttons."
       }
     },
     {

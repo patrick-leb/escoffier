@@ -211,7 +211,7 @@ export function setupRailWindow(
       const stale = store.isStale(state)
       const freshness = state?.snapshot ? formatFreshness(state.snapshot.asOf, nowMs) : ""
       const width = typeof props?.width === "number" ? Math.round(props.width) : 780
-      const memoVer = `${target.server ?? ""}:${target.directory ?? ""}:${width}:${isLive}:${stale}:${freshness}:${view.dark}:${searchEditor.Version()}:${changed.Version()}`
+      const memoVer = `${target.server ?? ""}:${target.directory ?? ""}:${width}:${isLive}:${stale}:${freshness}:${view.dark}:${view.reducedMotion}:${searchEditor.Version()}:${changed.Version()}`
 
       return view.Memo("escoffier-rail-panel", memoVer, () =>
         renderKanbanPanel({
@@ -255,6 +255,9 @@ export function setupRailWindow(
           },
           onSelectCompactColumn: (col) => {
             store.setCompactColumn(col)
+          },
+          onOpenUrl: (url) => {
+            ctx.GetService("System").OpenExternal(url)
           },
           onPrevPage: () => {
             store.prevPage()

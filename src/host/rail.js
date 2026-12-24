@@ -1,4 +1,6 @@
-import { hasExactKeys, isSafeId } from "./constants.js"
+import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
+import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
+import { STATION_AGENT_ID, buildTicket, hasExactKeys, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
 import { loadAndIntersectPolicy, safeRealpath, validateRailOptions } from "./policy.js"
 import {
   RAIL_ASSIGNMENT_STATUSES,
@@ -34,6 +36,10 @@ const CARD_KEYS = [
   "nodes",
 ]
 const NODE_KEYS = ["id", "station", "state"]
+const PROGRESS_KEYS = ["claimed", "steps", "facts", "title", "pr", "activity"]
+const STEP_STATES = new Set(["pending", "in_progress", "completed", "stopped"])
+const ACTIVITY_STATES = new Set(["active", "idle", "unknown"])
+const MAX_LISTED_AGENTS = 8
 const STATION_KEYS = [
   "id",
   "status",
@@ -65,6 +71,30 @@ function isNonNegativeInt(value) {
 
 function isNullableFiniteNumber(value) {
   return value === null || (typeof value === "number" && Number.isFinite(value))
+}
+
+const isNullableString = (value) => value === null || typeof value === "string"
+
+/** A copy with only the known fields, or null when the shape is wrong. */
+function sanitizeProgress(raw, showAgent) {
+  if (!hasExactKeys(raw, PROGRESS_KEYS) || typeof raw.claimed !== "boolean" || !isNullableString(raw.title)) return null
+  if (!Array.isArray(raw.steps) || !raw.steps.every((s) => hasExactKeys(s, ["text", "status", "note"]) &&
+      typeof s.text === "string" && STEP_STATES.has(s.status) && isNullableString(s.note))) return null
+  if (!Array.isArray(raw.facts) || !raw.facts.every((f) => typeof f === "string")) return null
+  const { pr, activity } = raw
+  if (pr !== null && !(hasExactKeys(pr, ["number", "url"]) && isNonNegativeInt(pr.number) && isNullableString(pr.url))) return null
+  if (activity !== null && !(hasExactKeys(activity, ["state", "count", "lastAt", "agents"]) &&
+      ACTIVITY_STATES.has(activity.state) && isNonNegativeInt(activity.count) && isNullableFiniteNumber(activity.lastAt) &&
+      Array.isArray(activity.agents) && activity.agents.every((a) => hasExactKeys(a, ["role", "title"]) &&
+        typeof a.role === "string" && typeof a.title === "string"))) return null
+  return {
+    claimed: raw.claimed,
+    steps: raw.steps.map((s) => ({ ...s })),
+    facts: [...raw.facts],
+    title: raw.title,
+    pr: pr && { ...pr },
+    activity: activity && { ...activity, agents: showAgent ? activity.agents.map((a) => ({ ...a })) : [] },
+  }
 }
 
 export function validateSnapshotInput(input) {
@@ -121,7 +151,8 @@ export function sanitizeSnapshotOutput(raw) {
 
   const cards = []
   for (const card of raw.cards) {
-    if (!hasExactKeys(card, CARD_KEYS)) {
+    const { startedAt, ...cardRest } = isPlainObject(card) ? card : {}
+    if (!hasExactKeys(cardRest, CARD_KEYS)) {
       return { ok: false, reason: "invalid_output_card_shape" }
     }
     if (typeof card.id !== "string") return { ok: false, reason: "invalid_output_card_id" }
@@ -136,6 +167,9 @@ export function sanitizeSnapshotOutput(raw) {
     if (!isNullableFiniteNumber(card.createdAt) || !isNullableFiniteNumber(card.updatedAt)) {
       return { ok: false, reason: "invalid_output_card_timestamps" }
     }
+    if (startedAt !== undefined && !isNullableFiniteNumber(startedAt)) {
+      return { ok: false, reason: "invalid_output_card_timestamps" }
+    }
     if (typeof card.needsApproval !== "boolean" || typeof card.blocked !== "boolean") {
       return { ok: false, reason: "invalid_output_card_flags" }
     }
@@ -144,7 +178,8 @@ export function sanitizeSnapshotOutput(raw) {
     }
     const nodes = []
     for (const node of card.nodes) {
-      if (!hasExactKeys(node, NODE_KEYS)) {
+      const { progress, ...nodeRest } = isPlainObject(node) ? node : {}
+      if (!hasExactKeys(nodeRest, NODE_KEYS)) {
         return { ok: false, reason: "invalid_output_node_shape" }
       }
       if (
@@ -154,10 +189,13 @@ export function sanitizeSnapshotOutput(raw) {
       ) {
         return { ok: false, reason: "invalid_output_node_fields" }
       }
+      const safeProgress = progress === undefined ? undefined : sanitizeProgress(progress, showAgent)
+      if (safeProgress === null) return { ok: false, reason: "invalid_output_node_progress" }
       nodes.push({
         id: node.id,
         station: node.station,
         state: node.state,
+        ...(safeProgress ? { progress: safeProgress } : {}),
       })
     }
     cards.push({
@@ -168,6 +206,7 @@ export function sanitizeSnapshotOutput(raw) {
       agent: showAgent ? card.agent : null,
       createdAt: card.createdAt,
       updatedAt: card.updatedAt,
+      ...(startedAt === undefined ? {} : { startedAt }),
       needsApproval: card.needsApproval,
       blocked: card.blocked,
       nodes,
@@ -272,6 +311,128 @@ export function sanitizeSnapshotOutput(raw) {
       stations,
     },
   }
+}
+
+/** All entries of one station board, found by ticket or by the source they work on. */
+function indexBoard(board, reg, ticketSources, profile) {
+  const byKey = new Map()
+  const add = (ticket, entry, active) => {
+    if (!isPlainObject(entry) || typeof ticket !== "string") return
+    const source = resolveBoardTicketSource(ticket, reg, ticketSources, profile).source
+    for (const key of [`ticket:${sanitizeSlug(ticket)}`, source]) {
+      if (key) byKey.set(key, [...(byKey.get(key) ?? []), { entry, active }])
+    }
+  }
+  for (const [ticket, entry] of Object.entries(board.active)) add(ticket, entry, true)
+  for (const entry of board.history ?? []) add(entry?.ticket, entry, false)
+  return byKey
+}
+
+/** The entry for this attempt: a closed one must be newer than the attempt and no newer than the order. */
+function findBoardEntry(index, order, node, since) {
+  const found = index.get(isBuildSource(node.source) ? `ticket:${buildTicket(order.id, node.id)}` : node.source) ?? []
+  if (node.held) {
+    const live = found.find((f) => f.active)
+    if (live) return live.entry
+  }
+  const at = ({ entry }) => Date.parse(entry.closedAt ?? entry.updatedAt)
+  return found
+    .filter((f) => !f.active && at(f) >= since && (node.held || Date.parse(f.entry.createdAt) <= order.updatedAt))
+    .sort((a, b) => at(b) - at(a))[0]?.entry ?? null
+}
+
+/** Who works in a station session right now, or null when OpenCode does not say in time. */
+async function readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs }) {
+  let timer
+  try {
+    const [root, children] = await Promise.race([
+      Promise.all([
+        ctx.session.get({ sessionID }),
+        ctx.session.list({ parentID: sessionID, limit: 50, order: "desc" }),
+      ]),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), timeoutMs) }),
+    ])
+    if (!Number.isFinite(root?.time?.busy) || !Array.isArray(children?.data)) return null
+    // `idle` keeps the end of the previous run while a new one is busy. After a crash `busy`
+    // stays behind for ever, so a run from before this server started does not count.
+    const isActive = ({ time }) => time?.busy > (time?.idle ?? -1) && time.busy >= processStartedAt
+    // shortcut: direct helpers only, walk the tree if helpers start to have their own helpers.
+    const sessions = [root, ...children.data.filter((s) => s?.parentID === sessionID && s.time?.created >= since)]
+    const active = sessions.filter(isActive)
+    return {
+      state: active.length > 0 ? "active" : "idle",
+      count: active.length,
+      lastAt: Math.max(...sessions.flatMap(({ time }) => [time.updated, time.busy, time.idle]).filter(Number.isSafeInteger)),
+      agents: active.slice(0, MAX_LISTED_AGENTS).map((s) => ({
+        role: s === root ? STATION_AGENT_ID : /^[\w-]{1,64}$/.test(s.agent) ? s.agent : "agent",
+        title: s === root ? "" : plainText(s.title, 100),
+      })),
+    }
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** What is known outside The Pass about each started task. Anything unreadable is simply left out. */
+export async function collectRailEvidence({
+  ctx, snap, policy, kitchenHome, readBoard = readBoardReadOnly, processStartedAt, timeoutMs = 500,
+}) {
+  const evidence = new Map()
+  const tasks = new Map(snap.tasks.map((t) => [t.id, t]))
+  const records = new Map(snap.records.map((r) => [`${r.space} ${r.key}`, r.data]))
+  const record = (space, key) => records.get(`${space} ${key}`)
+  const ticketSources = new Map(snap.records.filter((r) => r.space === "ticket").map((r) => [r.key, r.data?.source]))
+  const boards = new Map()
+  const running = new Map()
+
+  for (const order of snap.orders) {
+    for (const node of order.nodes) {
+      const id = `dispatch:${attemptKey(order.id, node)}`
+      const task = tasks.get(id)
+      if (!task) continue
+      const reg = policy.stationsById.get(node.station)
+      let board = null
+      if (reg) {
+        try {
+          if (!boards.has(reg.id)) {
+            const loaded = readBoard(reg.id, kitchenHome)
+            boards.set(reg.id, loaded.ok ? indexBoard(loaded.board, reg, ticketSources, policy.profile) : new Map())
+          }
+          board = findBoardEntry(boards.get(reg.id), order, node, task.result?.sentAt ?? task.due)
+        } catch {
+          boards.set(reg.id, new Map())
+        }
+      }
+      const ref = record("delivery", id)?.ref
+      const entry = {
+        board,
+        pr: pullRequest({
+          forge: policy.manifestsById?.get(node.station)?.forge?.type,
+          repo: reg?.forgeRepo,
+          pr: ref?.number ?? board?.pr,
+          prUrl: board?.prUrl,
+        }),
+        activity: null,
+      }
+      evidence.set(id, entry)
+      if (node.state === "reserved" && task.state === "sent") {
+        const sessionID = task.result?.sessionID ?? record("binding", node.station)?.sessionID
+        if (sessionID) running.set(sessionID, [...(running.get(sessionID) ?? []), { entry, since: task.result?.sentAt }])
+      }
+    }
+  }
+
+  await Promise.all([...running].map(async ([sessionID, work]) => {
+    const since = Math.min(...work.map((w) => w.since ?? NaN))
+    if (Number.isNaN(since)) return
+    const activity = await readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs })
+    if (work.length === 1) work[0].entry.activity = activity
+    // Several orders share this session: nobody working is true for all, but who works on which is not known.
+    else if (activity?.state === "idle") for (const { entry } of work) entry.activity = { ...activity, lastAt: null }
+  }))
+  return evidence
 }
 
 function rpcError(context, type, message, reason) {
@@ -452,8 +613,23 @@ export async function registerRailRpc({
 
       let raw
       try {
+        const snap = await readOnlyPass.read()
+        let evidence
+        try {
+          evidence = await collectRailEvidence({
+            ctx,
+            snap,
+            policy: recheck,
+            kitchenHome,
+            readBoard: deps.readBoard,
+            processStartedAt: deps.processStartedAt ?? Date.now() - process.uptime() * 1000,
+          })
+        } catch {
+          evidence = new Map()
+        }
         raw = await projectRail({
-          pass: readOnlyPass,
+          pass: Object.freeze({ read: async () => snap }),
+          evidence,
           now: ts,
           settings: Object.freeze({ ...(state.policy.rail ?? recheck.rail) }),
           query: inputCheck.query,

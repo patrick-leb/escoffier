@@ -17,6 +17,7 @@ import type {
   RailCard,
   RailColumn,
   RailNode,
+  RailProgress,
   RailSettings,
   RailStation,
   RailStationAssignment,
@@ -164,6 +165,7 @@ export type BadgeTone = "neutral" | "accent" | "subtle" | "warning" | "danger" |
 
 export function stageBadgeVariant(stage: string, column: RailColumn): BadgeTone {
   const s = stage.toLowerCase()
+  if (s.includes("cancel")) return "neutral"
   if (s.includes("fail") || s.includes("error") || s.includes("block") || s.includes("reject")) {
     return "danger"
   }
@@ -526,6 +528,7 @@ export interface PanelViewInput {
   onSubmitSearch: (text: string) => void
   onClearSearch: () => void
   onToggleCard: (cardId: string) => void
+  onOpenUrl: (url: string) => void
   onSelectCompactColumn: (col: CompactColumnFilter) => void
   onPrevPage: () => void
   onNextPage: () => void
@@ -861,6 +864,9 @@ function renderColumn(
   const { ui, state } = input
   const meta = COLUMN_META[column]
 
+  const activities = cards.flatMap((c) => c.nodes).map((n) => n.progress?.activity).filter((a) => a && a.state !== "unknown")
+  const working = activities.reduce((sum, a) => sum + (a?.count ?? 0), 0)
+
   const cardNodes =
     cards.length === 0
       ? [
@@ -868,7 +874,12 @@ function renderColumn(
             ui.text(meta.emptyHint, TEXT_MUTED),
           ]),
         ]
-      : cards.map((card) => renderCard(input, card, settings, Boolean(state?.expandedCards.has(card.id))))
+      : cards.map((card) => {
+          // Live and failed work shows its checklist at once; every other card opens on click.
+          const toggleKey = opensByDefault(card) ? `closed:${card.id}` : card.id
+          const toggled = Boolean(state?.expandedCards.has(toggleKey))
+          return renderCard(input, card, settings, toggled !== opensByDefault(card), toggleKey)
+        })
 
   return ui.frame(
     {
@@ -897,6 +908,13 @@ function renderColumn(
                 : "icon-weak",
         }),
         ui.text(meta.title, { size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
+        column === "cooking" && activities.length > 0 && !input.stale
+          ? ui.badge({
+              key: "rail-agents-working",
+              text: `${agentCount(working)} working`,
+              variant: working > 0 ? "accent" : "subtle",
+            })
+          : null,
         ui.badge({ text: String(count), variant: "subtle", mono: true }),
       ]),
       ui.col(
@@ -913,15 +931,22 @@ function renderColumn(
   )
 }
 
+const agentCount = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`
+
+const opensByDefault = (card: RailCard) =>
+  (card.column === "cooking" || card.blocked) && card.nodes.some((n) => n.progress !== null)
+
 function renderCard(
   input: PanelViewInput,
   card: RailCard,
   settings: RailSettings,
   expanded: boolean,
+  toggleKey: string,
 ): any {
   const { ui, view, nowMs } = input
+  const title = card.nodes.length === 1 ? card.nodes[0].progress?.title : null
   const showApprovalHighlight = settings.highlightApprovals && card.needsApproval
-  const elapsedSource = card.updatedAt ?? card.createdAt
+  const elapsedSource = card.startedAt ?? card.updatedAt ?? card.createdAt
   const elapsedLabel = settings.showElapsedTime ? formatElapsed(elapsedSource, nowMs) : ""
 
   const borderColor = showApprovalHighlight
@@ -940,14 +965,14 @@ function renderCard(
         cursor: "pointer",
         focusable: true,
         label: `Toggle details for order ${card.id}`,
-        onPress: view.Handler(() => input.onToggleCard(card.id)),
+        onPress: view.Handler(() => input.onToggleCard(toggleKey)),
       },
       [
         ui.icon(expanded ? "chevron-down" : "chevron-right", {
           size: 13,
           color: "icon-weak",
         }),
-        ui.text(card.id, TEXT_CARD_ID),
+        title ? ui.text(title, { ...TEXT_CARD_ID, mono: false }) : ui.text(card.id, TEXT_CARD_ID),
         elapsedLabel
           ? ui.text(elapsedLabel, {
               size: 11,
@@ -958,6 +983,7 @@ function renderCard(
           : null,
       ],
     ),
+    title ? ui.text(card.id, { ...TEXT_MUTED, mono: true, truncate: true }) : null,
     ui.row(ROW_WRAP, [
       ui.badge({
         text: card.stage,
@@ -970,7 +996,7 @@ function renderCard(
             icon: "warning",
           })
         : null,
-      card.blocked
+      card.blocked && !/fail|uncertain|block/i.test(card.stage)
         ? ui.badge({
             text: "Blocked",
             variant: "danger",
@@ -1002,7 +1028,7 @@ function renderCard(
 
   if (expanded) {
     cardChildren.push(ui.divider({ my: 2 }))
-    cardChildren.push(renderNodeDetails(ui, card))
+    cardChildren.push(renderNodeDetails(input, card))
   }
 
   return ui.frame(
@@ -1021,15 +1047,16 @@ function renderCard(
   )
 }
 
-function renderNodeDetails(ui: any, card: RailCard): any {
+function renderNodeDetails(input: PanelViewInput, card: RailCard): any {
+  const { ui } = input
   if (card.nodes.length === 0) {
     return ui.text("No node details recorded.", TEXT_MUTED)
   }
 
   return ui.col(
     { key: `rail-card-nodes-${card.id}`, w: "full", gap: 4 },
-    card.nodes.map((node: RailNode) =>
-      ui.row(
+    card.nodes.map((node: RailNode) => {
+      const row = ui.row(
         {
           key: `rail-node-${card.id}-${node.id}`,
           w: "full",
@@ -1049,9 +1076,109 @@ function renderNodeDetails(ui: any, card: RailCard): any {
             variant: nodeStateBadgeVariant(node.state),
           }),
         ],
-      ),
-    ),
+      )
+      if (!node.progress) return row
+      const list = renderChecklist(input, `${card.id}-${node.id}`, node.progress)
+      if (card.nodes.length === 1) return list
+      return ui.col({ key: `rail-node-group-${card.id}-${node.id}`, w: "full", gap: 4 }, [
+        row,
+        node.progress.title ? ui.text(node.progress.title, { ...TEXT_SUBTLE, wrap: true }) : null,
+        list,
+      ])
+    }),
   )
+}
+
+const STEP_ICON_SIZE = 14
+
+function renderStepIcon(input: PanelViewInput, status: string, spinning: boolean): any {
+  const { ui } = input
+  if (status === "completed") {
+    return ui.icon("circle-check-bold", { size: STEP_ICON_SIZE, color: "status-success", role: "img", label: "Done" })
+  }
+  if (status === "stopped") {
+    return ui.icon("circle-x", { size: STEP_ICON_SIZE, color: "status-danger", role: "img", label: "Stopped" })
+  }
+  if (spinning) return ui.loader({ size: STEP_ICON_SIZE, color: "accent", role: "img", label: "Working on this step" })
+  const current = status === "in_progress"
+  return ui.frame({
+    w: STEP_ICON_SIZE,
+    h: STEP_ICON_SIZE,
+    radius: STEP_ICON_SIZE / 2,
+    border: current ? "accent" : "border-weak",
+    borderWidth: current ? 3 : 1,
+    role: "img",
+    label: current ? "Current step" : "Not started",
+  })
+}
+
+function renderChecklist(input: PanelViewInput, key: string, progress: RailProgress): any {
+  const { ui, view, nowMs, stale, state } = input
+  const { steps, facts, pr } = progress
+  // Old data proves nothing about who works now.
+  const activity = progress.activity && stale ? { state: "unknown" as const, count: 0, lastAt: null, agents: [] } : progress.activity
+  const active = activity?.state === "active"
+  const showElapsed = state?.snapshot?.settings.showElapsedTime !== false
+
+  const activityLines: any[] = []
+  if (active) {
+    activityLines.push(ui.text(`${agentCount(activity.count)} working`, { size: 11, weight: "medium", color: "accent" }))
+    for (const agent of activity.agents) {
+      activityLines.push(
+        ui.text(agent.title ? `${agent.role}: ${agent.title}` : agent.role, { ...TEXT_SUBTLE, truncate: true }),
+      )
+    }
+    const unlisted = activity.count - activity.agents.length
+    if (activity.agents.length > 0 && unlisted > 0) activityLines.push(ui.text(`and ${unlisted} more`, TEXT_SUBTLE))
+  } else if (activity) {
+    const last =
+      showElapsed && activity.lastAt !== null ? ` (last activity ${formatElapsed(activity.lastAt, nowMs)} ago)` : ""
+    activityLines.push(
+      ui.text(activity.state === "idle" ? `No agent working right now${last}` : "Activity unknown", TEXT_SUBTLE),
+    )
+  }
+
+  const rows = steps.map((step, i) => {
+    const current = step.status === "in_progress"
+    const here = current || step.status === "stopped"
+    return ui.row({ key: `rail-step-${key}-${i}`, w: "full", gap: 8, align: "start", role: "listitem" }, [
+      renderStepIcon(input, step.status, current && active && !view.reducedMotion),
+      ui.col({ grow: 1, minW: 0, gap: 2 }, [
+        ui.text(current && active && view.reducedMotion ? `${step.text} (working)` : step.text, {
+          size: 12,
+          weight: here ? "semibold" : "normal",
+          color: here ? "text-strong" : step.status === "completed" ? "text-base" : "text-weaker",
+          wrap: true,
+        }),
+        step.note
+          ? ui.text(step.note, { size: 11, color: step.status === "stopped" ? "text-base" : "text-weak", wrap: true })
+          : null,
+        ...(here ? activityLines : []),
+      ]),
+    ])
+  })
+
+  const verified = [
+    pr
+      ? pr.url
+        ? ui.button({
+            key: `rail-pr-${key}`,
+            text: `PR #${pr.number}`,
+            icon: "outline-arrow-up-right",
+            size: "small",
+            variant: "ghost",
+            onPress: view.Handler(() => input.onOpenUrl(pr.url as string)),
+          })
+        : ui.text(`PR #${pr.number}`, TEXT_SUBTLE)
+      : null,
+    facts.length > 0 ? ui.text(facts.join(" · "), { ...TEXT_SUBTLE, wrap: true }) : null,
+  ].filter(Boolean)
+
+  return ui.col({ key: `rail-steps-${key}`, w: "full", gap: 6, px: 4, py: 2 }, [
+    ui.col({ w: "full", gap: 6, role: "list", label: "Progress" }, rows),
+    verified.length > 0 ? ui.row({ ...ROW_WRAP, w: "full" }, verified) : null,
+    progress.claimed ? ui.text("Steps written by the cook; the last one is checked.", TEXT_MUTED) : null,
+  ])
 }
 
 function renderStationsBody(
@@ -1759,7 +1886,7 @@ function renderStationAssignment(
   const showApproval = settings.highlightApprovals && assignment.needsApproval
   const orderUpdatedLabel = settings.showElapsedTime
     ? assignment.updatedAt !== null
-      ? formatOrderUpdated(assignment.updatedAt, nowMs)
+      ? formatOrderUpdated(assignment.updatedAt, nowMs, assignment.status === "running" ? "Last news" : undefined)
       : "Order update unknown"
     : ""
   const assignmentBorder = assignment.blocked

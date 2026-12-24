@@ -36,21 +36,35 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 
 | Column | Stages |
 |---|---|
-| `orders` | `awaiting-approval`, `waiting for a cook`, `queued` |
-| `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting` |
-| `served` | `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
+| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed, needs you`, `cancelled` (when later nodes were still waiting for the cancelled one) |
+| `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting`, `cancelled` (while its slot is still held) |
+| `served` | `cancelled`, `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
 
 **Waiting for a cook.** An order whose slot is held but which no cook has picked up stays in `orders`, without a chef's name. It moves to `cooking` as soon as any of its nodes has really started. If a later node then waits for a cook, the order stays in `cooking`.
 
-**Running, no news.** After two hours without news, `running` becomes, for example, `running, no news for 3h`. News is a change to the order or a report from its cook. This is a hint only: it does not prove that the cook stopped, it changes no stored state, and the order never moves to `failed` because of it. In an order with several running nodes, the card shows it only when all of them are quiet; each node shows its own silence. An order without timestamps is never marked.
+**Failed, needs you.** A failed order stays in `cooking` only while it holds a slot or other nodes are active. After that it moves to `orders`, which is not subject to served retention, and stays there until Head Chef retries it. A cancelled order was ended on purpose, so it reads `cancelled` and leaves the live board like served work.
+
+**Running, no news.** After two hours without news, `running` becomes, for example, `running, no news for 3h`. News is a change to the order, a report or checklist update from its cook, a change on the station board, or agent activity. This is a hint only: it does not prove that the cook stopped, it changes no stored state, and the order never moves to `failed` because of it. In an order with several running nodes, the card shows it only when all of them are quiet; each node shows its own silence. An order without timestamps is never marked.
 
 Selecting a card opens a read-only detail view limited strictly to the Rail privacy contract:
 
-- **Card fields:** `id`, `column`, `stage`, `stations`, `agent` (nullable), `createdAt`, `updatedAt`, `needsApproval`, `blocked` and `nodes`.
-- **Node fields:** `{id, station, state}` only.
-- **Omitted by privacy contract:** The Rail exposes **no sources, no task records, no dependency links, no slot holds and no agent or session bindings** (and no raw briefs, reports or secrets).
+- **Card fields:** `id`, `column`, `stage`, `stations`, `agent` (nullable), `createdAt`, `startedAt` (when a cook started, optional), `updatedAt`, `needsApproval`, `blocked` and `nodes`.
+- **Node fields:** `{id, station, state}`, plus an optional `progress` checklist, described below.
+- **Omitted by privacy contract:** The Rail exposes **no sources, no task records, no dependency links, no slot holds and no agent or session bindings** (and no raw briefs, full reports or local paths of its own). Text written by agents is shown as they wrote it, so do not let cooks put secrets in it.
 
 Display options only control presentation of those fields: `showAgent` toggles the card's nullable `agent` value, `showElapsedTime` toggles elapsed duration from card timestamps, and `highlightApprovals` highlights cards with `needsApproval`. Detail views provide no mutation controls.
+
+## Progress checklist
+
+Each started or stopped node shows its steps. Done steps are ticked, the current step stands out, and later steps are dimmed. Live and failed cards show the list at once; other cards show it when opened. In the Terminal, the card shows the current step and the detail view shows the list.
+
+**Where the steps come from.** The cook posts its own plan with [`pass_progress`](tools.md#report-to-the-station-or-head) and updates it as it works. Its ticks are claims, so The Rail always adds a last step of its own (**Ready for you to merge**, **Delivered** or **Report delivered**) and ticks it only when The Pass has the evidence. Without a plan, The Rail shows fixed steps, based on The Pass and the station board: workspace, code, pull request, checks and review. The pull request number, the board's review verdict and check status are shown apart from the cook's steps.
+
+**Who is working.** While an agent really works on the order, the icon of the current step spins, with the number of agents and each agent's role and session title. This is read from OpenCode's session activity at each refresh, not from the stored state. Otherwise the icon is still, with **No agent working right now** or **Activity unknown**. It is unknown when the snapshot is stale, when OpenCode does not answer in time, or when several running orders share the station's session. Only the station's session and its direct helpers are counted. The Cooking header adds up the agents on the page. With reduced motion, the icon stays still and the step says “working”.
+
+**Why it stopped.** A failed, cancelled or uncertain node shows the reason at the step where it stopped: the start of the cook's report, or the recorded reason. A delivered report-only order shows the start of its report.
+
+**Text from agents that is now shown:** report excerpts (up to 300 characters), checklist steps, and the titles of board entries and helper sessions. It appears as plain text, without control characters and shortened. Ask Head Chef for a full report. `showAgent: false` hides the roles and session titles, but not the count. Pull request links are built from the station's registered repository, never copied from agent text. A self-managed GitLab shows the number without a link.
 
 ## Live Stations
 

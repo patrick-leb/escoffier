@@ -64,6 +64,7 @@ test("Rail documentation matches committed Desktop 2.6.7 GUI, live Stations, TUI
     ["TUI keyboard shortcuts section", /Terminal keyboard shortcuts/],
     ["TUI navigation and history keys", /Shift\+H[\s\S]*PageUp[\s\S]*PageDown/],
     ["Real columns and stages", /`awaiting-approval`, `waiting for a cook`, `queued`[\s\S]*`failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting`/],
+    ["Report excerpts are shown", /report excerpts \(up to 300 characters\)/],
     ["Node privacy contract", /\{id, station, state\}/],
     ["Omitted fields privacy contract", /no sources, no task records, no dependency links, no slot holds and no agent or session bindings/i],
     ["Only successful completions served; failures stay visible", /Only successful completions are served; failures stay visible/],

@@ -250,7 +250,9 @@ export function buildStationDispatchPrompt({ task, stationReg }) {
             `- If you cannot deliver a PR, report failed with the reason. Never report done for an audit or a plan.`,
           ]
         : [`- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`]),
-    `- Report progress and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
+    `- Before you start, post your plan with pass_progress({ taskId: "${task.id}", steps: [{ text, status }] }): up to 12 short plain-English steps specific to this order, not generic phases.`,
+    `- Send the whole list again whenever a step starts or finishes. The Executive Chef follows it live; it does not replace pass_report.`,
+    `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: claimed | claim-conflict | worktree-ready | pr-open | done | failed.`,
   ]
   return lines.join("\n")

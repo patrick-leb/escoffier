@@ -25,6 +25,42 @@ export {
   RAIL_STATION_STATUSES,
 }
 
+const NULLABLE_STRING = { anyOf: [{ type: "string" }, { type: "null" }] }
+const NULLABLE_NUMBER = { anyOf: [{ type: "number" }, { type: "null" }] }
+const closed = (properties) => ({
+  type: "object",
+  properties,
+  required: Object.keys(properties),
+  additionalProperties: false,
+})
+
+// Optional on the wire: older servers do not send it, and older clients ignore it.
+const PROGRESS_SCHEMA = closed({
+  claimed: { type: "boolean" },
+  steps: {
+    type: "array",
+    items: closed({
+      text: { type: "string" },
+      status: { type: "string", enum: ["pending", "in_progress", "completed", "stopped"] },
+      note: NULLABLE_STRING,
+    }),
+  },
+  facts: { type: "array", items: { type: "string" } },
+  title: NULLABLE_STRING,
+  pr: { anyOf: [closed({ number: { type: "integer", minimum: 1 }, url: NULLABLE_STRING }), { type: "null" }] },
+  activity: {
+    anyOf: [
+      closed({
+        state: { type: "string", enum: ["active", "idle", "unknown"] },
+        count: { type: "integer", minimum: 0 },
+        lastAt: NULLABLE_NUMBER,
+        agents: { type: "array", items: closed({ role: { type: "string" }, title: { type: "string" } }) },
+      }),
+      { type: "null" },
+    ],
+  },
+})
+
 const ERROR_SCHEMA = {
   type: "object",
   properties: {
@@ -110,6 +146,7 @@ export const RailRpc = Rpc.define({
                 updatedAt: {
                   anyOf: [{ type: "number" }, { type: "null" }],
                 },
+                startedAt: NULLABLE_NUMBER,
                 needsApproval: { type: "boolean" },
                 blocked: { type: "boolean" },
                 nodes: {
@@ -120,6 +157,7 @@ export const RailRpc = Rpc.define({
                       id: { type: "string" },
                       station: { type: "string" },
                       state: { type: "string" },
+                      progress: PROGRESS_SCHEMA,
                     },
                     required: ["id", "station", "state"],
                     additionalProperties: false,
