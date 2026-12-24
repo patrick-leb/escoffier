@@ -477,6 +477,7 @@ export async function registerTools({
             ...(typeof r.data.orderId === "string" ? { orderId: r.data.orderId } : {}),
             ...(typeof r.data.nodeId === "string" ? { nodeId: r.data.nodeId } : {}),
             ...(typeof r.data.stationId === "string" ? { stationId: r.data.stationId } : {}),
+            ...(Array.isArray(r.data.options) && r.data.options.length > 0 ? { options: r.data.options } : {}),
           }))
 
         const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })

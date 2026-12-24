@@ -37,7 +37,73 @@ export const EXTERNAL_MERGE_SPACE = "extmerge"
 const MIN_DEADLINE_FLOOR_MS = 1_000
 const MAX_REASON_LEN = 500
 const MAX_ESC_SUMMARY_LEN = 1_000
-const ALLOWED_ESCALATE_KEYS = new Set(["orderId", "nodeId", "taskId", "stationId", "reason", "summary"])
+const MAX_ESCALATE_QUESTION_LEN = 400
+const MAX_ESCALATE_OPTIONS = 4
+const MAX_ESCALATE_OPTION_LABEL_LEN = 80
+const MAX_ESCALATE_OPTION_DESC_LEN = 160
+const ALLOWED_ESCALATE_KEYS = new Set(["orderId", "nodeId", "taskId", "stationId", "reason", "summary", "question", "options"])
+const ALLOWED_ESCALATE_OPTION_KEYS = new Set(["id", "label", "description", "recommended"])
+
+function normalizeEscalateOptions(rawOptions) {
+  if (rawOptions === undefined || rawOptions === null) return { ok: true, options: [] }
+  if (!Array.isArray(rawOptions) || rawOptions.length === 0 || rawOptions.length > MAX_ESCALATE_OPTIONS) {
+    return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+  }
+  const seenIds = new Set()
+  let recommendedCount = 0
+  const parsed = []
+  for (let i = 0; i < rawOptions.length; i++) {
+    const item = rawOptions[i]
+    if (!isPlainObject(item) || !hasOnlyAllowedKeys(item, ALLOWED_ESCALATE_OPTION_KEYS)) {
+      return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+    }
+    if (typeof item.label !== "string") {
+      return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+    }
+    const label = clampString(item.label, MAX_ESCALATE_OPTION_LABEL_LEN)
+    if (!label) {
+      return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+    }
+    let id = `opt-${i + 1}`
+    if (item.id !== undefined) {
+      if (!isSafeId(item.id)) return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+      id = item.id
+    }
+    if (seenIds.has(id)) return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+    seenIds.add(id)
+
+    let description = null
+    if (item.description !== undefined && item.description !== null) {
+      if (typeof item.description !== "string") {
+        return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+      }
+      const clampedDesc = clampString(item.description, MAX_ESCALATE_OPTION_DESC_LEN)
+      if (clampedDesc) description = clampedDesc
+    }
+
+    let recommended = false
+    if (item.recommended !== undefined) {
+      if (typeof item.recommended !== "boolean") {
+        return { ok: false, code: "invalid", reason: "invalid_escalate_options" }
+      }
+      recommended = item.recommended
+      if (recommended) recommendedCount++
+    }
+    if (recommendedCount > 1) {
+      return { ok: false, code: "invalid", reason: "multiple_recommended_options" }
+    }
+
+    parsed.push({
+      id,
+      label,
+      ...(description !== null ? { description } : {}),
+      ...(recommended ? { recommended: true } : {}),
+    })
+  }
+
+  parsed.sort((a, b) => (b.recommended ? 1 : 0) - (a.recommended ? 1 : 0))
+  return { ok: true, options: parsed }
+}
 const REBIND_REASONS = new Set([
   "bound_session_missing",
   "bound_session_not_found",
@@ -322,12 +388,17 @@ export async function escalateDecision({
   stationId = null,
   reason,
   summary = null,
+  question = null,
+  options = null,
   actor = "supervisor",
 }) {
   if (!pass || !state?.policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
   const safeReason = clampString(reason, MAX_REASON_LEN)
   if (!safeReason) return { ok: false, code: "invalid", reason: "invalid_escalate_reason" }
+  const normOpts = normalizeEscalateOptions(options)
+  if (!normOpts.ok) return normOpts
   const safeSummary = clampString(summary ?? safeReason, MAX_ESC_SUMMARY_LEN)
+  const safeQuestion = clampString(question ?? "", MAX_ESCALATE_QUESTION_LEN) || safeSummary || safeReason
 
   const id = `esc-${sha256Hex(`${stationId ?? ""}:${orderId ?? ""}:${nodeId ?? ""}:${taskId ?? ""}:${safeReason}:${safeSummary}`).slice(0, 16)}`
   const snap = await pass.read()
@@ -358,7 +429,8 @@ export async function escalateDecision({
     nodeId: nodeId ?? null,
     taskId: taskId ?? null,
     stationId: stationId ?? null,
-    question: safeSummary || safeReason,
+    question: safeQuestion,
+    ...(normOpts.options.length > 0 ? { options: normOpts.options } : {}),
     reason: safeReason,
     summary: safeSummary,
     origin: resolvedOrigin
@@ -433,7 +505,7 @@ export function createEscalateTool({ pass, state, now }) {
   return {
     name: "pass_escalate",
     description:
-      "Escalate a blocked or ambiguous station decision to the Executive Chef as a pending human_decision record. Never approves sensitive actions automatically.",
+      "Escalate a blocked or ambiguous station decision to the Executive Chef as a pending human_decision record. Provide a crisp plain-English question (1-2 sentences, no worktree paths/SHAs) and 3 structured options (recommended first, then 2 alternatives). Never approves sensitive actions automatically.",
     input: {
       type: "object",
       properties: {
@@ -443,6 +515,22 @@ export function createEscalateTool({ pass, state, now }) {
         stationId: { type: "string" },
         reason: { type: "string" },
         summary: { type: "string" },
+        question: { type: "string" },
+        options: {
+          type: "array",
+          maxItems: MAX_ESCALATE_OPTIONS,
+          items: {
+            type: "object",
+            properties: {
+              id: { type: "string" },
+              label: { type: "string" },
+              description: { type: "string" },
+              recommended: { type: "boolean" },
+            },
+            required: ["label"],
+            additionalProperties: false,
+          },
+        },
       },
       required: ["reason"],
       additionalProperties: false,
@@ -490,6 +578,8 @@ export function createEscalateTool({ pass, state, now }) {
           stationId,
           reason: input.reason,
           summary: input.summary ?? null,
+          question: input.question ?? null,
+          options: input.options ?? null,
           actor: context.agent,
         }),
       )

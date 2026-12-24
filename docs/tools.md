@@ -236,7 +236,7 @@ The host builds every GitHub request itself, reads each item back, and answers w
 
 **`pass_knowledge`** lets Head Chef inspect and maintain one capped, secret-scrubbed knowledge record per station (`space: "knowledge"`). It requires `action` (`"list"`, `"correct"`, or `"forget"`) and `stationId`. Optional fields are `scope`, `query`, `limit`, `entryId`, `text`, `userDecision`, `kind`, and `topic`. Corrections preserve provenance and use compare-and-swap retries; `userDecision: true` entries are protected from automatic compaction overwrites.
 
-**`pass_escalate`** lets a bound station or supervisor session (or Head Chef at `headRoot`) open a pending `human_decision` record in Pass (`space: "decision"`). It requires `reason` and accepts optional `orderId`, `nodeId`, `taskId`, `stationId`, and `summary`. It never grants approval automatically; Head Chef resolves pending human decisions via `pass_recover` with `action: "answer"`.
+**`pass_escalate`** lets a bound station or supervisor session (or Head Chef at `headRoot`) open a pending `human_decision` record in Pass (`space: "decision"`). It requires `reason` and accepts optional `orderId`, `nodeId`, `taskId`, `stationId`, `summary`, `question`, and `options` (`id`, `label`, `description`, `recommended`). It never grants approval automatically; Head Chef resolves pending human decisions via `pass_recover` with `action: "answer"`.
 
 **`pass_intake_report`** requires the bound Work `aboyeur-jira` session and an active local agent run:
 

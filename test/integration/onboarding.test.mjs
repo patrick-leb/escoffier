@@ -363,6 +363,7 @@ export default Plugin.define({
         "pass_schedule:*",
         "pass_settings:*",
         "pass_status:*",
+        "question:*",
       ])
       assert.ok(
         headPerms.asked.includes("escoffier_register_project:*"),

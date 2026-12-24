@@ -89,10 +89,17 @@ const SUPERVISOR_SCHEMA = closed({
   knowledgePending: { type: "integer", minimum: 0 },
 })
 
-const DECISION_OPTION_SCHEMA = closed({
-  id: { type: "string", maxLength: 64 },
-  label: { type: "string", maxLength: 80 },
-})
+const DECISION_OPTION_SCHEMA = {
+  type: "object",
+  properties: {
+    id: { type: "string", maxLength: 64 },
+    label: { type: "string", maxLength: 80 },
+    description: { type: "string", maxLength: 160 },
+    recommended: { type: "boolean" },
+  },
+  required: ["id", "label"],
+  additionalProperties: false,
+}
 
 const DECISIONS_SCHEMA = {
   type: "array",
@@ -101,7 +108,7 @@ const DECISIONS_SCHEMA = {
     id: { type: "string", maxLength: 128 },
     stationId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
     orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-    question: { type: "string", maxLength: 200 },
+    question: { type: "string", maxLength: 400 },
     options: { type: "array", maxItems: 8, items: DECISION_OPTION_SCHEMA },
     createdAt: NULLABLE_NUMBER,
     reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },

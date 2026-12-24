@@ -944,3 +944,76 @@ test("pass_recover action 'answer' delivers answer to bound order session and pa
   assert.equal("answer" in supNotif.data, false)
   assert.equal(JSON.stringify(supNotif.data).includes(answerText), false)
 })
+
+test("pass_escalate accepts structured question and options (putting recommended first), rejects multiple recommended, and formats Head Chef notification", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o2", nodes: [{ id: "n1", station: "demo", source: "build:o2:n1", after: [], brief: "Choice needed" }] },
+    head,
+  )
+  await k.tick()
+
+  const { escalateDecision, createEscalateTool } = await import("../../src/host/supervisor.js")
+  const { formatNotificationText } = await import("../../src/host/notifications.js")
+
+  // Reject multiple recommended: true options
+  const multiRec = await escalateDecision({
+    pass: k.pass,
+    state: k.state,
+    now: k.now,
+    stationId: "demo",
+    orderId: "o2",
+    nodeId: "n1",
+    reason: "placement_choice",
+    question: "Which placement?",
+    options: [
+      { id: "a", label: "Option A", recommended: true },
+      { id: "b", label: "Option B", recommended: true },
+    ],
+  })
+  assert.equal(multiRec.ok, false)
+  assert.equal(multiRec.reason, "multiple_recommended_options")
+
+  // Valid structured escalation reorders recommended first
+  const escTool = createEscalateTool({ pass: k.pass, state: k.state, now: k.now })
+  const toolResRaw = await escTool.execute(
+    {
+      stationId: "demo",
+      orderId: "o2",
+      nodeId: "n1",
+      reason: "placement_choice",
+      question: "Which anticyclone placement should we use?",
+      options: [
+        { id: "west", label: "Due west (-0.8 sigma)", description: "Closer to 180 deg with trades" },
+        { id: "opt", label: "Optimize for 180 deg", description: "Best vector without lift changes", recommended: true },
+        { id: "broaden", label: "Broaden scope", description: "Also adjust cove breeze" },
+      ],
+    },
+    { agent: HEAD_AGENT_ID, sessionID: head },
+  )
+  const toolRes = JSON.parse(toolResRaw.content)
+  assert.equal(toolRes.ok, true)
+
+  const statusRes = await k.invoke("pass_status", {}, { agent: HEAD_AGENT_ID, sessionID: head })
+  const dec = statusRes.pendingDecisions.find((d) => d.id === toolRes.decisionId)
+  assert.ok(dec)
+  assert.equal(dec.question, "Which anticyclone placement should we use?")
+  assert.equal(dec.options.length, 3)
+  assert.equal(dec.options[0].id, "opt")
+  assert.equal(dec.options[0].recommended, true)
+
+  const notifText = formatNotificationText({
+    kind: "human_decision",
+    decisionId: toolRes.decisionId,
+    orderId: "o2",
+    nodeId: "n1",
+    stationId: "demo",
+    reason: "placement_choice",
+    question: dec.question,
+    options: dec.options,
+  })
+  assert.match(notifText, /Optimize for 180 deg \(Recommended\)/)
+  assert.match(notifText, /question tool/)
+  assert.match(notifText, /pass_recover/)
+})

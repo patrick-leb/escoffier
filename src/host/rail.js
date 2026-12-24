@@ -135,9 +135,11 @@ const SUPERVISOR_KEYS = [
   "knowledgePending",
 ]
 const DECISION_KEYS = ["id", "stationId", "orderId", "question", "options", "createdAt", "reason"]
-const DECISION_OPTION_KEYS = ["id", "label"]
+const DECISION_OPTION_KEYS = new Set(["id", "label", "description", "recommended"])
 const MAX_DECISIONS = 50
 const MAX_DECISION_OPTIONS = 8
+const MAX_DECISION_QUESTION_LEN = 400
+const MAX_DECISION_OPTION_DESC_LEN = 160
 const SAFE_GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)$/i
 
 function isSecretLike(value) {
@@ -184,7 +186,12 @@ function sanitizeDecisionText(value, maxLen) {
     .replace(SECRET_TOKEN_RE, "[redacted]")
     .replace(SECRET_ASSIGN_RE, "$1=[redacted]")
     .replace(ABS_PATH_RE, "$1[path]")
-  return redacted.length > maxLen ? redacted.slice(0, maxLen) : redacted
+  if (redacted.length <= maxLen) return redacted
+  if (maxLen <= 1) return redacted.slice(0, maxLen)
+  const slice = redacted.slice(0, maxLen - 1)
+  const lastSpace = slice.lastIndexOf(" ")
+  const cut = lastSpace >= Math.floor(maxLen * 0.6) ? slice.slice(0, lastSpace).trimEnd() : slice.trimEnd()
+  return `${cut}…`
 }
 
 function sanitizeDecisions(raw) {
@@ -195,24 +202,35 @@ function sanitizeDecisions(raw) {
     if (typeof item.id !== "string" || !SAFE_DECISION_ID_RE.test(item.id)) return null
     if (item.stationId !== null && (typeof item.stationId !== "string" || !isSafeId(item.stationId))) return null
     if (item.orderId !== null && (typeof item.orderId !== "string" || !isSafeId(item.orderId))) return null
-    if (typeof item.question !== "string" || item.question.length > 200) return null
+    if (typeof item.question !== "string" || item.question.length > MAX_DECISION_QUESTION_LEN) return null
     if (!Array.isArray(item.options) || item.options.length > MAX_DECISION_OPTIONS) return null
     if (!isNullableFiniteNumber(item.createdAt)) return null
     if (item.reason !== null && typeof item.reason !== "string") return null
 
     const options = []
     for (const opt of item.options) {
-      if (!hasExactKeys(opt, DECISION_OPTION_KEYS)) return null
+      if (!isPlainObject(opt)) return null
+      for (const k of Object.keys(opt)) {
+        if (!DECISION_OPTION_KEYS.has(k)) return null
+      }
       if (typeof opt.id !== "string" || !isSafeId(opt.id)) return null
       if (typeof opt.label !== "string" || opt.label.length > 80) return null
-      options.push({ id: opt.id, label: sanitizeDecisionText(opt.label, 80) })
+      if (opt.description !== undefined && (typeof opt.description !== "string" || opt.description.length > MAX_DECISION_OPTION_DESC_LEN)) return null
+      if (opt.recommended !== undefined && typeof opt.recommended !== "boolean") return null
+      const description = typeof opt.description === "string" ? sanitizeDecisionText(opt.description, MAX_DECISION_OPTION_DESC_LEN) : ""
+      options.push({
+        id: opt.id,
+        label: sanitizeDecisionText(opt.label, 80),
+        ...(description ? { description } : {}),
+        ...(opt.recommended === true ? { recommended: true } : {}),
+      })
     }
 
     out.push({
       id: item.id,
       stationId: item.stationId,
       orderId: item.orderId,
-      question: sanitizeDecisionText(item.question, 200),
+      question: sanitizeDecisionText(item.question, MAX_DECISION_QUESTION_LEN),
       options,
       createdAt: item.createdAt,
       reason: item.reason === null ? null : redactCode(item.reason),
