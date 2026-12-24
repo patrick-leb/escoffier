@@ -225,7 +225,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest }) {
   const reportOnly = isDirectSource(source)
   const build = isBuildSource(source)
   const ticket = build ? buildTicket(orderId, nodeId) : null
-  const { requireCi, notes } = stationRules(manifest)
+  const { requireCi, landing, notes } = stationRules(manifest)
   const lines = [
     `[ESCOFFIER DISPATCH]`,
     `taskId: ${task.id}`,
@@ -245,11 +245,19 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest }) {
       : build
         ? [
             `- Build this and open a pull request. There is no external ticket to claim: this order is the claim.`,
-            `- Use exactly "${ticket}" as the worktree-manager ticket. Work only in that worktree, never in the primary checkout.`,
+            `- Use exactly "${ticket}" as the worktree-manager ticket. Work only in that worktree, never in the primary checkout${landing === "merge" ? ", except to run this project's own landing commands" : ""}.`,
             `- Before reporting done: open the PR against the station's base branch, get ${requireCi ? "CI green and " : ""}an internal review PASS, and record the PR's full head SHA on the board (--head-sha).`,
             `- Report done with ref { forge, repo, number, base, head } for that PR. The host checks it on the forge. If it answers delivery_not_verified, resolve the listed reasons and report again.`,
-            `- Never merge this PR, even if merge-guard allows it. Merging is the Executive Chef's decision.`,
-            `- After done is accepted, confirm the worktree is clean and its HEAD is pushed, then clean it up with --final-state PR_OPEN. The slot stays held until you do.`,
+            ...(landing === "merge"
+              ? [
+                  `- You also land this change on the base branch. Report done while the PR is still open: the host then answers ready_to_land. Never land before that answer.`,
+                  `- Then land exactly that reviewed commit the way this project does it: follow its notes below, then its AGENTS.md or docs. If they name no way, merge the PR. Never force-push and never bypass a check, hold or queue.`,
+                  `- If landing is refused or its checks fail, count it as a CI fix round, fix it in the worktree, push, get a new review of the new head, and report done again. When the rounds run out, report failed and leave the PR open.`,
+                  `- Once the forge shows the PR as merged, report done again with the same ref.`,
+                  `- If done is accepted while the PR is still open, it touches sensitive files: leave the merge to the Executive Chef.`,
+                ]
+              : [`- Never merge this PR, even if merge-guard allows it. Merging is the Executive Chef's decision.`]),
+            `- After done is accepted, confirm the worktree is clean and its HEAD is pushed, then clean it up with --final-state ${landing === "merge" ? "MERGED, or PR_OPEN if the PR is still open" : "PR_OPEN"}. The slot stays held until you do.`,
             `- If you cannot deliver a PR, report failed with the reason. Never report done for an audit or a plan.`,
           ]
         : [`- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`]),

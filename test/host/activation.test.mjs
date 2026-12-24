@@ -34,8 +34,9 @@ async function kitchen(t, projects) {
     jobs: [], catalog: [{ product: "HQ", area: "main", station: "hq", requires: [] }],
     jiraReadTools: [], slack: { enabled: false, team: null, channels: [] },
   })
+  const forge = { pr: null }
   const pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
-  const deps = { pass, service, product, kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true }
+  const deps = { pass, service, product, kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true, forgeRead: async () => forge.pr }
   const ctx = createFakeCtx({ directory: hq, options: { profile: "home" } })
   const cleanups = [await start(ctx, deps)]
   t.after(async () => {
@@ -50,7 +51,7 @@ async function kitchen(t, projects) {
     assert.equal((await call("pass_register_project", { path: roots[name], product: name, station: name })).registered, true)
   }
   return {
-    sb, pass, roots, call, file,
+    sb, pass, roots, call, file, forge,
     policy: () => fs.readFileSync(file, "utf8"),
     manifest: (name) => path.join(roots[name], ".opencode", "stations", `${name}.json`),
     activate: (...activate) => call("pass_settings", { action: "apply", changes: { activate } }),
@@ -104,6 +105,7 @@ test("activate refuses what it cannot prove and then changes nothing", async (t)
     [[{ station: "nobranch", baseBranch: "../x y" }], "invalid_station_base_branch"],
     [[{ station: "good", requireCi: "no" }], "invalid_station_require_ci"],
     [[{ station: "good", notes: "x".repeat(4001) }], "station_notes_too_long"],
+    [[{ station: "good", landing: "yolo" }], "invalid_station_landing"],
     [[{ station: "good", color: "red" }], "invalid_station_patch"],
     [[], "invalid_activate_change"],
   ]) assert.equal((await k.activate(...items)).reason, reason)
@@ -161,11 +163,11 @@ test("each station keeps its own rules, and a change reaches its cooks without a
   const notes = "Run make check.\nEvery commit needs an issue number."
   assert.equal((await k.activate({ station: "shop", requireCi: false, maxConcurrentWorktrees: 4, notes }, { station: "docs" })).ok, true)
   const rules = async (id) => {
-    const { requireCi, maxConcurrentWorktrees, baseBranch, notes } = (await k.call("pass_settings", { action: "get" })).settings.stations.find((s) => s.id === id)
-    return { requireCi, maxConcurrentWorktrees, baseBranch, notes }
+    const { requireCi, maxConcurrentWorktrees, baseBranch, landing, notes } = (await k.call("pass_settings", { action: "get" })).settings.stations.find((s) => s.id === id)
+    return { requireCi, maxConcurrentWorktrees, baseBranch, landing, notes }
   }
-  assert.deepEqual(await rules("shop"), { requireCi: false, maxConcurrentWorktrees: 4, baseBranch: "main", notes })
-  assert.deepEqual(await rules("docs"), { requireCi: true, maxConcurrentWorktrees: 2, baseBranch: "main", notes: null })
+  assert.deepEqual(await rules("shop"), { requireCi: false, maxConcurrentWorktrees: 4, baseBranch: "main", landing: "pull-request", notes })
+  assert.deepEqual(await rules("docs"), { requireCi: true, maxConcurrentWorktrees: 2, baseBranch: "main", landing: "pull-request", notes: null })
 
   const booted = { shop: await k.boot(k.roots.shop), docs: await k.boot(k.roots.docs) }
   let order = 0
@@ -186,7 +188,7 @@ test("each station keeps its own rules, and a change reaches its cooks without a
 
   const patch = (patch) => k.call("pass_settings", { action: "apply", changes: { station: { id: "shop", patch } } })
   assert.equal((await patch({ requireCi: true, baseBranch: "trunk", notes: null })).ok, true)
-  assert.deepEqual(await rules("shop"), { requireCi: true, maxConcurrentWorktrees: 4, baseBranch: "trunk", notes: null })
+  assert.deepEqual(await rules("shop"), { requireCi: true, maxConcurrentWorktrees: 4, baseBranch: "trunk", landing: "pull-request", notes: null })
   const file = JSON.parse(fs.readFileSync(k.manifest("shop"), "utf8"))
   assert.deepEqual([file.forge.type, file.approvalGate.requireInternalReviewer, "notes" in file], ["github", true, false])
   assert.equal(booted.shop.state.policy.manifestsById.get("shop").forge.baseBranch, "trunk")
@@ -205,4 +207,54 @@ test("a project's own station file is used as it is", async (t) => {
   assert.equal(done.activated[0].notes, "Ours")
   assert.equal(done.activated[0].newFile, undefined)
   assert.equal(fs.readFileSync(k.manifest("shop"), "utf8"), before)
+})
+
+test("a station that lands its own changes needs a go-ahead first and proof after", async (t) => {
+  const k = await kitchen(t, { shop: {}, docs: {} })
+  const notes = "Land with ./land.sh <branch>."
+  assert.equal((await k.activate({ station: "shop", requireCi: false, landing: "merge", notes }, { station: "docs" })).ok, true)
+  const build = async (station, orderId) => {
+    const { ctx, worker } = await k.boot(k.roots[station])
+    const plan = await k.call("pass_plan", { product: station, areas: ["main"], orderId, brief: "Add it", mode: "build" })
+    assert.equal((await k.call("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+    await worker.tick()
+    const { text, sessionID } = ctx.__test.prompts.at(-1)
+    const ref = { forge: "github", repo: `example/${station}`, number: 5, base: "main", head: "a".repeat(40) }
+    const board = path.join(k.sb.kitchenHome, "state", station, "board.json")
+    fs.mkdirSync(path.dirname(board), { recursive: true })
+    const pr = (change = {}, verdict = "PASS") => {
+      k.forge.pr = { ...ref, state: "open", mergeSha: null, files: ["src/a.js"], ci: "unknown", approvals: 0, unresolved: 0, mergeable: true, complete: true, ...change }
+      fs.writeFileSync(board, JSON.stringify({ stationId: station, history: [], active: { [`${orderId}-n1`]: {
+        worktreePath: path.join(k.sb.kitchenHome, "worktrees", station, `${orderId}-n1`), state: "PR_OPEN",
+        internalReviewVerdict: verdict, headSha: ref.head, counters: {}, errorSignatures: {} } } }))
+    }
+    const done = () => ctx.__test.invokeTool("pass_report", { taskId: `dispatch:${orderId}:n1`, outcome: "done", summary: "Done", ref }, { agent: "chef-de-partie", sessionID })
+    return { text, pr, done }
+  }
+
+  const landed = await build("shop", "o1")
+  assert.match(landed.text, /Never land before that answer/)
+  assert.doesNotMatch(landed.text, /Never merge this PR/)
+  assert.ok(landed.text.endsWith(notes))
+  landed.pr({}, "PENDING")
+  assert.equal((await landed.done()).reason, "delivery_not_verified")
+  landed.pr()
+  assert.equal((await landed.done()).reason, "ready_to_land")
+  const merged = { state: "merged", mergeSha: "c".repeat(40), mergeable: false }
+  landed.pr({ ...merged, head: "b".repeat(40) })
+  assert.equal((await landed.done()).reason, "delivery_not_verified", "another commit landed")
+  landed.pr({ ...merged, files: ["src/auth/login.js"] })
+  assert.equal((await landed.done()).reason, "delivery_not_verified", "sensitive files are not the station's to land")
+  landed.pr(merged)
+  const accepted = await landed.done()
+  assert.equal(accepted.ok, true, JSON.stringify(accepted))
+
+  const sensitive = await build("shop", "o2")
+  sensitive.pr({ files: ["src/auth/login.js"] })
+  assert.equal((await sensitive.done()).ok, true, "left open for the user to merge")
+
+  const normal = await build("docs", "o3")
+  assert.match(normal.text, /Never merge this PR/)
+  normal.pr({ ci: "passed" })
+  assert.equal((await normal.done()).ok, true)
 })

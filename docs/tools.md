@@ -54,9 +54,23 @@ Projects differ, so each station has its own rules. Tell Home Head Chef, for exa
 | `requireCi` | `true`: a build order is done only when CI is green. `false`: CI is not looked at, even if a check fails; cooks run the project's own checks and list them in the pull request. Work stations cannot turn it off. |
 | `baseBranch` | The branch pull requests go to. |
 | `maxConcurrentWorktrees` | How many tickets the station works on at once (1 to 64). |
+| `landing` | `pull-request` (default): a build order ends at a checked pull request that you merge. `merge`: the station also [lands it](#let-a-station-land-its-own-changes). Home only. |
 | `notes` | Up to 4,000 characters on how the project works. Cooks get them with every new order. New notes replace old ones; `null` removes them. |
 
 Rules live in the station's file in the project and apply to the next order, without a restart. Internal review is always required. `{"action":"get"}` shows the rules of every station.
+
+## Let a station land its own changes
+
+With `landing` set to `merge`, a build order is done when its change is on the base branch. Escoffier does not need to know how your project lands changes. Say it in the station's notes or the project's `AGENTS.md`: the merge button, a merge queue, a merge train, or a script on another machine. With no instructions, the station merges the pull request.
+
+1. The station opens a pull request, which holds the evidence whatever way the change lands.
+2. It reports done. The host checks internal review, and CI if the station requires it, and answers `ready_to_land`.
+3. The station runs the project's own process. If that refuses the change, the station fixes it, gets a new review and starts again from step 2, within `maxCiFixRounds`.
+4. It reports done again. The host accepts it only when GitHub shows the reviewed commit's pull request as merged.
+
+- **Sensitive files:** a change that touches the station's `sensitivePaths` stops at the open pull request, for you to merge.
+- **Outside the merge button:** GitHub marks a pull request as merged when its commits reach the base branch. A process that rewrites commits (rebase or squash) outside GitHub leaves it open, so the order cannot finish as done.
+- **Settings in your shell profile:** cooks do not load it. If a command needs variables from `~/.zshrc`, say so in the notes, for example “run it with `zsh -ic '…'`”.
 
 ## Plan before dispatch
 

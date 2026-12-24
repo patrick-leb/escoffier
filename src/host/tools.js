@@ -1,3 +1,4 @@
+import { stationRules } from "./activation.js"
 import {
   ABOYEUR_AGENT_ID,
   HEAD_AGENT_ID,
@@ -221,7 +222,8 @@ const STATION_RULES_SCHEMA = {
   maxConcurrentWorktrees: { type: "integer" },
   requireCi: { type: "boolean", description: "Home only. False when the project has no CI on pull requests, or its checks run locally." },
   baseBranch: { type: "string", description: "Branch that pull requests go to." },
-  notes: { type: ["string", "null"], description: "How this project works, in the user's words, up to 4,000 characters: checks to run, commit rules, what to leave alone. Cooks get it with every order. Replaces the old notes; null removes them." },
+  landing: { type: "string", enum: ["pull-request", "merge"], description: "Home only. pull-request (default): a build order ends at a checked pull request the user merges. merge: the station also lands it on the base branch, the way the project's notes or docs say (merge button, merge queue, script)." },
+  notes: { type: ["string", "null"], description: "How this project works, in the user's words, up to 4,000 characters: checks to run, commit rules, how changes land, what to leave alone. Cooks get it with every order. Replaces the old notes; null removes them." },
 }
 
 export async function registerTools({
@@ -1470,16 +1472,21 @@ export async function registerTools({
               sharedAudited: Boolean(boardEntry?.sharedAudited),
               humanApproved: Boolean(boardEntry?.humanApproved),
             }
-            const reconciled = product.reconcile({
-              // A finished build is an open PR, not a merge, so sensitive files are left to the person merging.
-              station: build ? { ...manifest, sensitivePaths: [] } : manifest,
-              expected: ref,
-              observed,
-              review,
-            })
+            const check = (station) => product.reconcile({ station, expected: ref, observed, review })
+            const lands = build && stationRules(manifest).landing === "merge"
+            // An open PR with sensitive files is left to the person merging, so they do not block it.
+            const reconciled = check(build && !(lands && observed.state === "merged") ? { ...manifest, sensitivePaths: [] } : manifest)
             evidence = { observedState: observed.state, reconcile: reconciled }
             const delivered = reconciled?.action === "external-merge" ||
               (reconciled?.action === "eligible" && (build || observed.state === "merged"))
+            if (delivered && lands && observed.state === "open" && check(manifest).action === "eligible") {
+              return jsonContent({
+                ok: false,
+                code: "blocked",
+                reason: "ready_to_land",
+                nextAction: "Every check passed. Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
+              })
+            }
             if (!delivered) {
               return jsonContent({
                 ok: false,

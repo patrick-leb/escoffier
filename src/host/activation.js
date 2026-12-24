@@ -5,7 +5,8 @@ import { loadStationManifest, safeRealpath } from "./policy.js"
 import { loadRegistrations } from "./registrations.js"
 import { isValidBranch } from "../product/validation.js"
 
-const RULE_KEYS = new Set(["maxConcurrentWorktrees", "requireCi", "baseBranch", "notes"])
+const RULE_KEYS = new Set(["maxConcurrentWorktrees", "requireCi", "baseBranch", "landing", "notes"])
+const LANDINGS = ["pull-request", "merge"]
 const MAX_NOTES_LEN = 4_000
 
 function defaultBranch(root) {
@@ -56,6 +57,7 @@ export const stationRules = (manifest) => ({
   maxConcurrentWorktrees: manifest?.maxConcurrentWorktrees ?? null,
   requireCi: manifest?.profile === "work" || manifest?.approvalGate?.requireCiGreen !== false,
   baseBranch: manifest?.forge?.baseBranch ?? null,
+  landing: manifest?.profile !== "work" && manifest?.landing === "merge" ? "merge" : "pull-request",
   notes: clampString(manifest?.notes, MAX_NOTES_LEN) || null,
 })
 
@@ -70,6 +72,8 @@ export function checkStationRules(patch, profile) {
   if (rules.requireCi !== undefined && typeof rules.requireCi !== "boolean") return { ok: false, reason: "invalid_station_require_ci" }
   if (rules.requireCi === false && profile === "work") return { ok: false, reason: "ci_always_required_on_work" }
   if (rules.baseBranch !== undefined && !isValidBranch(rules.baseBranch)) return { ok: false, reason: "invalid_station_base_branch" }
+  if (rules.landing !== undefined && !LANDINGS.includes(rules.landing)) return { ok: false, reason: "invalid_station_landing" }
+  if (rules.landing === "merge" && profile === "work") return { ok: false, reason: "landing_is_home_only" }
   if (rules.notes !== undefined && rules.notes !== null) {
     rules.notes = clampString(rules.notes, Infinity)
     if (!rules.notes) return { ok: false, reason: "invalid_station_notes" }
@@ -80,11 +84,12 @@ export function checkStationRules(patch, profile) {
   return { ok: true, rules }
 }
 
-export function withStationRules(manifest, { maxConcurrentWorktrees, requireCi, baseBranch, notes }) {
+export function withStationRules(manifest, { maxConcurrentWorktrees, requireCi, baseBranch, landing, notes }) {
   const next = { ...manifest }
   if (maxConcurrentWorktrees !== undefined) next.maxConcurrentWorktrees = maxConcurrentWorktrees
   if (requireCi !== undefined) next.approvalGate = { ...next.approvalGate, requireCiGreen: requireCi }
   if (baseBranch !== undefined) next.forge = { ...next.forge, baseBranch }
+  if (landing !== undefined) next.landing = landing
   if (notes) next.notes = notes
   else if (notes === null) delete next.notes
   return next
