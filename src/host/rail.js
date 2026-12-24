@@ -38,6 +38,9 @@ const CARD_KEYS = [
 ]
 const NODE_KEYS = ["id", "station", "state"]
 const PROGRESS_KEYS = ["claimed", "steps", "facts", "title", "pr", "activity"]
+const PR_STATE_KEYS = ["state", "checkedAt", "source", "stale"]
+const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
+const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
 const STEP_STATES = new Set(["pending", "in_progress", "completed", "stopped"])
 const ACTIVITY_STATES = new Set(["active", "idle", "unknown"])
 const MAX_LISTED_AGENTS = 8
@@ -269,14 +272,27 @@ function isNullableFiniteNumber(value) {
 
 const isNullableString = (value) => value === null || typeof value === "string"
 
+function sanitizePrState(raw) {
+  if (!hasExactKeys(raw, PR_STATE_KEYS)) return null
+  if (!VALID_PR_STATES.has(raw.state) || !VALID_PR_SOURCES.has(raw.source)) return null
+  if (!isNullableFiniteNumber(raw.checkedAt) || typeof raw.stale !== "boolean") return null
+  return { state: raw.state, checkedAt: raw.checkedAt, source: raw.source, stale: raw.stale }
+}
+
 /** A copy with only the known fields, or null when the shape is wrong. */
 function sanitizeProgress(raw, showAgent) {
-  if (!hasExactKeys(raw, PROGRESS_KEYS) || typeof raw.claimed !== "boolean" || !isNullableString(raw.title)) return null
+  const { prState: rawPrState, ...rest } = isPlainObject(raw) ? raw : {}
+  if (!hasExactKeys(rest, PROGRESS_KEYS) || typeof raw.claimed !== "boolean" || !isNullableString(raw.title)) return null
   if (!Array.isArray(raw.steps) || !raw.steps.every((s) => hasExactKeys(s, ["text", "status", "note"]) &&
       typeof s.text === "string" && STEP_STATES.has(s.status) && isNullableString(s.note))) return null
   if (!Array.isArray(raw.facts) || !raw.facts.every((f) => typeof f === "string")) return null
   const { pr, activity } = raw
   if (pr !== null && !(hasExactKeys(pr, ["number", "url"]) && isNonNegativeInt(pr.number) && isNullableString(pr.url))) return null
+  let prState
+  if (rawPrState !== undefined) {
+    prState = sanitizePrState(rawPrState)
+    if (prState === null) return null
+  }
   if (activity !== null && !(hasExactKeys(activity, ["state", "count", "lastAt", "agents"]) &&
       ACTIVITY_STATES.has(activity.state) && isNonNegativeInt(activity.count) && isNullableFiniteNumber(activity.lastAt) &&
       Array.isArray(activity.agents) && activity.agents.every((a) => hasExactKeys(a, ["role", "title"]) &&
@@ -287,6 +303,7 @@ function sanitizeProgress(raw, showAgent) {
     facts: [...raw.facts],
     title: raw.title,
     pr: pr && { ...pr },
+    ...(prState === undefined ? {} : { prState }),
     activity: activity && { ...activity, agents: showAgent ? activity.agents.map((a) => ({ ...a })) : [] },
   }
 }
@@ -380,7 +397,7 @@ export function sanitizeSnapshotOutput(raw) {
     }
     const nodes = []
     for (const node of card.nodes) {
-      const { progress, ...nodeRest } = isPlainObject(node) ? node : {}
+      const { progress, lane, phase, nodeStage, dependsOn, waitingOn, dismissed, ...nodeRest } = isPlainObject(node) ? node : {}
       if (!hasExactKeys(nodeRest, NODE_KEYS)) {
         return { ok: false, reason: "invalid_output_node_shape" }
       }
@@ -391,6 +408,24 @@ export function sanitizeSnapshotOutput(raw) {
       ) {
         return { ok: false, reason: "invalid_output_node_fields" }
       }
+      if (lane !== undefined && !VALID_COLUMNS.has(lane)) {
+        return { ok: false, reason: "invalid_output_node_lane" }
+      }
+      if (phase !== undefined && typeof phase !== "string") {
+        return { ok: false, reason: "invalid_output_node_phase" }
+      }
+      if (nodeStage !== undefined && typeof nodeStage !== "string") {
+        return { ok: false, reason: "invalid_output_node_stage" }
+      }
+      if (dependsOn !== undefined && (!Array.isArray(dependsOn) || !dependsOn.every((d) => typeof d === "string"))) {
+        return { ok: false, reason: "invalid_output_node_deps" }
+      }
+      if (waitingOn !== undefined && (!Array.isArray(waitingOn) || !waitingOn.every((d) => typeof d === "string"))) {
+        return { ok: false, reason: "invalid_output_node_deps" }
+      }
+      if (dismissed !== undefined && typeof dismissed !== "boolean") {
+        return { ok: false, reason: "invalid_output_node_dismissed" }
+      }
       const safeProgress = progress === undefined ? undefined : sanitizeProgress(progress, showAgent)
       if (safeProgress === null) return { ok: false, reason: "invalid_output_node_progress" }
       nodes.push({
@@ -398,6 +433,12 @@ export function sanitizeSnapshotOutput(raw) {
         station: node.station,
         state: node.state,
         ...(safeProgress ? { progress: safeProgress } : {}),
+        ...(lane === undefined ? {} : { lane }),
+        ...(phase === undefined ? {} : { phase }),
+        ...(nodeStage === undefined ? {} : { nodeStage }),
+        ...(dependsOn === undefined ? {} : { dependsOn: [...dependsOn] }),
+        ...(waitingOn === undefined ? {} : { waitingOn: [...waitingOn] }),
+        ...(dismissed === undefined ? {} : { dismissed }),
       })
     }
     cards.push({
@@ -580,7 +621,7 @@ async function readSessionActivity({ ctx, sessionID, since, processStartedAt, ti
 
 /** What is known outside The Pass about each started task. Anything unreadable is simply left out. */
 export async function collectRailEvidence({
-  ctx, snap, policy, kitchenHome, readBoard = readBoardReadOnly, processStartedAt, timeoutMs = 500,
+  ctx, snap, policy, kitchenHome, readBoard = readBoardReadOnly, readPrStatus = null, readPrBatch = null, maxPrRefreshes = 12, processStartedAt, timeoutMs = 500,
 }) {
   const evidence = new Map()
   const tasks = new Map(snap.tasks.map((t) => [t.id, t]))
@@ -589,6 +630,7 @@ export async function collectRailEvidence({
   const ticketSources = new Map(snap.records.filter((r) => r.space === "ticket").map((r) => [r.key, r.data?.source]))
   const boards = new Map()
   const running = new Map()
+  const prTargets = []
 
   for (const order of snap.orders) {
     for (const node of order.nodes) {
@@ -596,6 +638,7 @@ export async function collectRailEvidence({
       const task = tasks.get(id)
       if (!task) continue
       const reg = policy.stationsById.get(node.station)
+      const manifest = policy.manifestsById?.get(node.station)
       let board = null
       if (reg) {
         try {
@@ -609,17 +652,34 @@ export async function collectRailEvidence({
         }
       }
       const ref = record("delivery", id)?.ref
+      const forge = manifest?.forge?.type
+      const repo = reg?.forgeRepo
+      const pr = pullRequest({
+        forge,
+        repo,
+        pr: ref?.number ?? board?.pr,
+        prUrl: board?.prUrl,
+      })
       const entry = {
         board,
-        pr: pullRequest({
-          forge: policy.manifestsById?.get(node.station)?.forge?.type,
-          repo: reg?.forgeRepo,
-          pr: ref?.number ?? board?.pr,
-          prUrl: board?.prUrl,
-        }),
+        pr,
         activity: null,
+        ...(manifest?.landing !== undefined ? { landing: manifest.landing ?? null } : {}),
       }
       evidence.set(id, entry)
+      if (pr && (typeof readPrBatch === "function" || typeof readPrStatus === "function") && forge && repo) {
+        const priority =
+          node.state === "reserved" || node.held === true ? 0
+            : node.state === "done" ? 1
+              : 2
+        prTargets.push({
+          key: `${forge}:${repo}#${pr.number}`,
+          ref: { forge, repo, number: pr.number },
+          priority,
+          updatedAt: Number.isFinite(order.updatedAt) ? order.updatedAt : 0,
+          entry,
+        })
+      }
       if (node.state === "reserved" && task.state === "sent") {
         const sessionID = task.result?.sessionID ?? record("binding", bindingKey(node.station, order.id))?.sessionID
         if (sessionID) running.set(sessionID, [...(running.get(sessionID) ?? []), { entry, since: task.result?.sentAt }])
@@ -627,14 +687,64 @@ export async function collectRailEvidence({
     }
   }
 
-  await Promise.all([...running].map(async ([sessionID, work]) => {
-    const since = Math.min(...work.map((w) => w.since ?? NaN))
-    if (Number.isNaN(since)) return
-    const activity = await readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs })
-    if (work.length === 1) work[0].entry.activity = activity
-    // Several steps of the order share this session: nobody working is true for all, but who works on which is not known.
-    else if (activity?.state === "idle") for (const { entry } of work) entry.activity = { ...activity, lastAt: null }
-  }))
+  const prPromise = (async () => {
+    if (prTargets.length === 0) return
+    prTargets.sort((a, b) => a.priority - b.priority || b.updatedAt - a.updatedAt)
+    const byKey = new Map()
+    const orderedRefs = []
+    for (const target of prTargets) {
+      const list = byKey.get(target.key)
+      if (list) list.push(target.entry)
+      else {
+        byKey.set(target.key, [target.entry])
+        orderedRefs.push(target.ref)
+      }
+    }
+    if (typeof readPrBatch === "function") {
+      let batch
+      try {
+        batch = await readPrBatch(orderedRefs)
+      } catch {
+        batch = null
+      }
+      for (const [key, entries] of byKey) {
+        const status =
+          sanitizePrState(batch?.get(key)) ?? { state: "unknown", checkedAt: null, source: "unavailable", stale: false }
+        for (const entry of entries) entry.prState = status
+      }
+      return
+    }
+    const uniqueRefs = [...byKey.entries()].slice(0, Math.max(0, maxPrRefreshes))
+    await Promise.all(uniqueRefs.map(async ([key, entries]) => {
+      const sample = prTargets.find((t) => t.key === key)
+      let status
+      try {
+        const res = await readPrStatus(sample.ref)
+        status = sanitizePrState(res) ?? { state: "unknown", checkedAt: null, source: "unavailable", stale: false }
+      } catch {
+        status = { state: "unknown", checkedAt: null, source: "unavailable", stale: false }
+      }
+      for (const entry of entries) entry.prState = status
+    }))
+    for (const [key, entries] of byKey) {
+      if (entries[0]?.prState !== undefined) continue
+      for (const entry of entries) {
+        entry.prState = { state: "unknown", checkedAt: null, source: "unavailable", stale: false }
+      }
+    }
+  })()
+
+  await Promise.all([
+    prPromise,
+    ...[...running].map(async ([sessionID, work]) => {
+      const since = Math.min(...work.map((w) => w.since ?? NaN))
+      if (Number.isNaN(since)) return
+      const activity = await readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs })
+      if (work.length === 1) work[0].entry.activity = activity
+      // Several steps of the order share this session: nobody working is true for all, but who works on which is not known.
+      else if (activity?.state === "idle") for (const { entry } of work) entry.activity = { ...activity, lastAt: null }
+    }),
+  ])
   return evidence
 }
 
@@ -825,6 +935,8 @@ export async function registerRailRpc({
             policy: recheck,
             kitchenHome,
             readBoard: deps.readBoard,
+            readPrStatus: deps.readPrStatus,
+            readPrBatch: deps.readPrBatch,
             processStartedAt: deps.processStartedAt ?? Date.now() - process.uptime() * 1000,
           })
         } catch {

@@ -1,3 +1,4 @@
+import { classifyNodeLane } from "./grouping.js"
 import { attemptKey, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
 import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
@@ -282,7 +283,7 @@ function projectNodeState(node, task) {
 
 function nodeProgress(order, node, state, task, news) {
   const id = taskIdOf(order, node)
-  const { board = null, pr = null, activity = null } = news.evidence.get(id) ?? {}
+  const { board = null, pr = null, prState, landing, activity = null } = news.evidence.get(id) ?? {}
   const label = state === "sent" ? runningLabel(lastNewsAt(order, node, news), news.asOf) : "running"
   const delivery = news.deliveries.get(id)
   const result = task?.result
@@ -299,6 +300,8 @@ function nodeProgress(order, node, state, task, news) {
     summary,
     outcome: delivery?.outcome,
     pr,
+    ...(prState !== undefined ? { prState } : {}),
+    ...(landing !== undefined ? { landing } : {}),
     cook: parseCookSteps(news.reported.get(id)?.steps),
     activity,
   })
@@ -316,14 +319,56 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   let noneStarted = true
   const sentNewsAt = []
   const startTimes = []
+  const needsApproval = pendingApprovalOrderIds.has(order.id)
+  const orderDismissal = news.dismissals.get(order.id)
+  const doneUnheldIds = new Set(
+    order.nodes
+      .filter((n) => isPlainObject(n) && isSafeSlug(n.id) && n.state === "done" && n.held !== true)
+      .map((n) => n.id),
+  )
 
   for (const node of order.nodes) {
     if (!isPlainObject(node) || !isSafeSlug(node.id) || !isSafeSlug(node.station)) return null
     if (seenNodeIds.has(node.id)) return null
     seenNodeIds.add(node.id)
 
-    const task = stationTasks.get(taskIdOf(order, node)) ?? null
+    const id = taskIdOf(order, node)
+    const task = stationTasks.get(id) ?? null
     const state = projectNodeState(node, task)
+    const progress = evidence ? nodeProgress(order, node, state, task, news) : undefined
+    let laneMeta = {}
+    if (evidence) {
+      const ev = evidence.get(id) ?? {}
+      const dependsOn = Array.isArray(node.after) ? node.after.filter(isSafeSlug) : []
+      const waitingOn = dependsOn.filter((dep) => !doneUnheldIds.has(dep))
+      const nodeDismissed =
+        state === "failed" &&
+        node.held !== true &&
+        !needsApproval &&
+        Array.isArray(orderDismissal?.taskIds) &&
+        orderDismissal.taskIds.includes(id)
+      const classified = classifyNodeLane({
+        nodeState: state,
+        held: node.held === true,
+        needsApproval: needsApproval && state !== "done" && state !== "cancelled",
+        dismissed: nodeDismissed,
+        boardState: ev.board?.state ?? null,
+        outcome: news.deliveries.get(id)?.outcome ?? null,
+        activity: ev.activity ?? null,
+        prState: ev.prState ?? null,
+        report: typeof node.source === "string" && node.source.startsWith("direct:"),
+        waitingOn,
+      })
+      laneMeta = {
+        progress,
+        lane: classified.lane,
+        phase: classified.phase,
+        nodeStage: classified.stage,
+        dependsOn,
+        waitingOn,
+        dismissed: classified.dismissed,
+      }
+    }
     projectedNodes.push({
       id: node.id,
       station: node.station,
@@ -331,7 +376,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
       label: state === "reserved" ? WAITING_FOR_COOK
         : state === "sent" ? runningLabel(lastNewsAt(order, node, news), asOf)
           : state,
-      ...(evidence ? { progress: nodeProgress(order, node, state, task, news) } : {}),
+      ...laneMeta,
     })
     // A finished task keeps no send time, so its admission time stands in.
     const startedAt = task?.result?.sentAt ?? task?.due
@@ -343,7 +388,6 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     if (state !== "reserved" && (node.state !== "waiting" || node.held === true)) noneStarted = false
   }
 
-  const needsApproval = pendingApprovalOrderIds.has(order.id)
   const hasFailed = projectedNodes.some((n) => n.state === "failed")
   const hasUncertain = projectedNodes.some((n) => n.state === "uncertain")
   const allDone = projectedNodes.every((n) => n.state === "done")
@@ -490,7 +534,7 @@ function selectBalancedLiveOrder(buckets, pageSize) {
   ]
 }
 
-function matchesQuery(card, needle) {
+export function matchesQuery(card, needle) {
   if (card.id.toLowerCase().includes(needle)) return true
   if (card.column.toLowerCase().includes(needle)) return true
   if (card.stage.toLowerCase().includes(needle)) return true
@@ -502,6 +546,13 @@ function matchesQuery(card, needle) {
     if (node.id.toLowerCase().includes(needle)) return true
     if (node.station.toLowerCase().includes(needle)) return true
     if (node.state.toLowerCase().includes(needle)) return true
+    if (typeof node.phase === "string" && node.phase.toLowerCase().includes(needle)) return true
+    if (typeof node.nodeStage === "string" && node.nodeStage.toLowerCase().includes(needle)) return true
+    if (typeof node.progress?.title === "string" && node.progress.title.toLowerCase().includes(needle)) return true
+    if (typeof node.progress?.pr?.number === "number") {
+      const prNum = node.progress.pr.number
+      if (`#${prNum}`.includes(needle) || `pr #${prNum}`.includes(needle)) return true
+    }
   }
   return false
 }

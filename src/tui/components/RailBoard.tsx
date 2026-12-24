@@ -1,26 +1,29 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import {
+  countWaitingChecks,
   countWorkingAgents,
   currentStepLine,
-  showsBlockedFlag,
-  COLUMN_LABELS,
-  RAIL_COLUMNS,
-  countApprovalsAndBlocked,
   findCardById,
+  flattenCardsToTaskItems,
   formatElapsed,
   formatFreshness,
+  formatPrStatusLabel,
   formatStationsTabLabel,
   formatTimestamp,
   getPaginationInfo,
   getQueryMode,
   getResponsiveLayout,
   getStaleState,
-  groupCardsByColumn,
+  groupItemsByLane,
   isPaginatedSnapshot,
   resolveRailTheme,
   scrollContainerToItem,
+  showsBlockedFlag,
   truncateText,
+  COLUMN_LABELS,
+  RAIL_COLUMNS,
+  countApprovalsAndBlocked,
 } from "../model.js"
 import { OrderDetail } from "./OrderDetail.tsx"
 import { StationsView } from "./StationsView.tsx"
@@ -85,8 +88,23 @@ export function RailBoard(props: RailBoardProps) {
   const settings = createMemo(() => snapshot()?.settings)
   const activeView = createMemo(() => railState().view ?? "board")
   const stations = createMemo(() => snapshot()?.stations ?? null)
-  const grouped = createMemo(() => groupCardsByColumn(snapshot()?.cards ?? []))
   const queryMode = createMemo(() => getQueryMode(railState().query))
+  const isolatedOrderId = createMemo(() => railState().isolatedOrderId ?? null)
+  const flattened = createMemo(() => flattenCardsToTaskItems(snapshot()?.cards ?? []))
+  const visibleItems = createMemo(() =>
+    queryMode() === "live"
+      ? flattened().items.filter((item: any) => !item.dismissed)
+      : flattened().items,
+  )
+  const displayedItems = createMemo(() => {
+    const iso = isolatedOrderId()
+    return iso ? visibleItems().filter((item: any) => item.orderId === iso) : visibleItems()
+  })
+  const grouped = createMemo(() => groupItemsByLane(displayedItems()))
+  const isolatedSummary = createMemo(() => {
+    const iso = isolatedOrderId()
+    return iso ? flattened().orderSummaries.get(iso) ?? null : null
+  })
   const badges = createMemo(() => countApprovalsAndBlocked(snapshot()?.cards ?? []))
   const isPaginated = createMemo(() => isPaginatedSnapshot(snapshot(), railState().offset))
   const stale = createMemo(() =>
@@ -104,11 +122,14 @@ export function RailBoard(props: RailBoardProps) {
       snapshot()?.cards?.length ?? 0,
     ),
   )
-  const detailCard = createMemo(() =>
-    activeView() === "board"
-      ? findCardById(snapshot()?.cards ?? [], railState().selection?.detailCardId)
-      : null,
-  )
+  const detailCard = createMemo(() => {
+    if (activeView() !== "board") return null
+    const id = railState().selection?.detailCardId
+    if (!id) return null
+    const item = displayedItems().find((it: any) => it.key === id || it.orderId === id)
+    if (item) return item
+    return findCardById(snapshot()?.cards ?? [], id)
+  })
 
   const columnScrollRefs = new Map<string, any>()
   const cardRefs = new Map<string, any>()
@@ -130,7 +151,7 @@ export function RailBoard(props: RailBoardProps) {
     const syncScroll = () => {
       if (cancelled) return
       const scrollEl = columnScrollRefs.get(col)
-      const cardEl = cardRefs.get(`${col}:${card.id}`)
+      const cardEl = cardRefs.get(`${col}:${card.key ?? card.id}`)
       scrollContainerToItem(scrollEl, cardEl, {
         isFirst: clampedIdx === 0,
         isLast: clampedIdx === cards.length - 1,
@@ -167,6 +188,10 @@ export function RailBoard(props: RailBoardProps) {
   function handleBackOrClose() {
     if (railState().selection?.detailCardId) {
       props.controller.navigate("closeDetail")
+      return
+    }
+    if (railState().isolatedOrderId) {
+      props.controller.clearIsolatedOrder()
       return
     }
     props.onExit()
@@ -399,6 +424,16 @@ export function RailBoard(props: RailBoardProps) {
         },
       },
       {
+        id: "escoffier.rail.isolate",
+        title: "Isolate selected order across lanes",
+        bind: "o",
+        run: () => {
+          if (activeView() === "board" && !railState().selection?.detailCardId) {
+            props.controller.toggleIsolateSelected()
+          }
+        },
+      },
+      {
         id: "escoffier.rail.clear",
         title: "Return to live Rail",
         bind: "c",
@@ -483,17 +518,27 @@ export function RailBoard(props: RailBoardProps) {
     return "Manual"
   })
 
-  function renderCard(card: any, col: string, idx: number, colWidth: number) {
+  function renderCard(item: any, col: string, idx: number, colWidth: number) {
+    const card = { ...item, id: item.key ?? item.id }
     const isSelected = () =>
       railState().selection?.column === col && railState().selection?.index === idx
+    const isIsolated = () => isolatedOrderId() === item.orderId
     const highlightApproval = () =>
-      Boolean(settings()?.highlightApprovals ?? true) && Boolean(card.needsApproval)
+      Boolean(settings()?.highlightApprovals ?? true) && Boolean(item.needsApproval)
     const innerWidth = Math.max(14, colWidth - 4)
+    const summary = flattened().orderSummaries.get(item.orderId) ?? null
+    const depsDone = (item.dependsOn ?? []).filter((d: string) => !(item.waitingOn ?? []).includes(d))
+    const depParts: string[] = []
+    if ((item.waitingOn ?? []).length > 0) depParts.push(`Waits on: ${item.waitingOn.join(", ")}`)
+    if (depsDone.length > 0) depParts.push(`After: ${depsDone.map((d: string) => `${d} (done)`).join(", ")}`)
+    const depLine = depParts.join(" · ")
+    const prLabel = item.progress?.pr ? formatPrStatusLabel(item.progress.pr, item.progress.prState) : ""
 
     const borderColor = () => {
       if (isSelected()) return highlightApproval() ? colors().warning : colors().accent
       if (highlightApproval()) return colors().warning
-      if (card.blocked) return colors().error
+      if (item.blocked) return colors().error
+      if (isIsolated()) return colors().accent
       return colors().border
     }
 
@@ -503,8 +548,21 @@ export function RailBoard(props: RailBoardProps) {
       return colors().bgRaised
     }
 
-    const stationsText = () =>
-      card.stations.length > 0 ? card.stations.join(", ") : "no stations"
+    const stageColor = () => {
+      if (item.phase === "blocked") return colors().error
+      if (item.phase === "ci-wait" || item.phase === "review-wait" || item.phase === "merge-wait" || item.phase === "awaiting-approval") {
+        return colors().warning
+      }
+      if (item.phase === "coding") return colors().info
+      if (item.phase === "served" || item.phase === "report-delivered") return colors().success
+      return colors().textMuted
+    }
+
+    const fullId = item.synthetic ? item.orderId : `${item.orderId} / ${item.nodeId}`
+    const elapsedSource =
+      item.lane === "cooking"
+        ? (item.startedAt ?? item.updatedAt ?? item.createdAt)
+        : (item.updatedAt ?? item.createdAt)
 
     const cardKey = `${col}:${card.id}`
     onCleanup(() => {
@@ -532,47 +590,60 @@ export function RailBoard(props: RailBoardProps) {
       >
         <box flexDirection="row" justifyContent="space-between" gap={1}>
           <text fg={isSelected() ? colors().textSelection : colors().textBase}>
-            {`${isSelected() ? "▸ " : ""}${truncateText(card.id, Math.max(10, innerWidth - 8))}`}
+            {`${isSelected() ? "▸ " : ""}${truncateText(item.taskName, Math.max(10, innerWidth - 8))}`}
           </text>
           <Show when={settings()?.showElapsedTime !== false}>
             <text fg={colors().textFaint}>
-              {formatElapsed(card.startedAt ?? card.updatedAt ?? card.createdAt, snapshot()?.asOf)}
+              {formatElapsed(elapsedSource, snapshot()?.asOf)}
             </text>
           </Show>
         </box>
 
-        <box flexDirection="row" gap={1}>
-          <text fg={colors().textMuted}>
-            {truncateText(card.stage, highlightApproval() || showsBlockedFlag(card) ? Math.max(8, innerWidth - 4) : innerWidth)}
+        <box flexDirection="row" justifyContent="space-between" gap={1}>
+          <text fg={colors().accent}>
+            {`${item.badge.symbol} ${item.badge.label}`}
           </text>
+          <Show when={summary}>
+            <text fg={summary.blocked > 0 ? colors().error : colors().textFaint}>
+              {summary.progressLabel}
+            </text>
+          </Show>
+        </box>
+
+        <text fg={colors().textFaint}>{fullId}</text>
+
+        <box flexDirection="row" gap={1}>
+          <text fg={stageColor()}>{item.stage}</text>
           <Show when={highlightApproval()}>
             <text fg={colors().warning}>▲ APPROVAL</text>
           </Show>
-          <Show when={showsBlockedFlag(card)}>
+          <Show when={showsBlockedFlag(item)}>
             <text fg={colors().error}>! BLOCKED</text>
           </Show>
         </box>
 
-        <Show when={currentStepLine(card, { stale: stale().stale })}>
+        <Show when={depLine}>
+          <text fg={colors().textFaint}>{depLine}</text>
+        </Show>
+
+        <Show when={prLabel}>
+          <text fg={item.progress?.prState?.state === "merged" ? colors().success : colors().textMuted}>
+            {prLabel}
+          </text>
+        </Show>
+
+        <Show when={item.lane !== "served" && currentStepLine(item, { stale: stale().stale })}>
           {(line: () => string) => (
-            <text fg={card.blocked ? colors().error : colors().info}>{truncateText(line(), innerWidth)}</text>
+            <text fg={item.blocked ? colors().error : colors().info}>{truncateText(line(), innerWidth)}</text>
           )}
         </Show>
 
-        <text fg={colors().textFaint}>
-          {truncateText(stationsText(), innerWidth)}
-        </text>
-
         <Show when={!layout().showCompactMeta}>
           <box flexDirection="row" justifyContent="space-between" gap={1}>
-            <Show when={settings()?.showAgent !== false}>
-              <text fg={colors().textFaint}>
-                {truncateText(card.agent ?? "unassigned", Math.max(8, innerWidth - 10))}
-              </text>
+            <text fg={colors().textFaint}>{item.station}</text>
+            <Show when={settings()?.showAgent !== false && item.agent}>
+              <text fg={colors().textFaint}>{truncateText(item.agent, Math.max(8, innerWidth - 10))}</text>
             </Show>
-            <text fg={colors().textFaint}>
-              {`${card.nodes.length} node${card.nodes.length === 1 ? "" : "s"}`}
-            </text>
           </box>
         </Show>
       </box>
@@ -581,9 +652,10 @@ export function RailBoard(props: RailBoardProps) {
 
   function renderColumn(col: string, colWidth: number) {
     const isActiveCol = () => railState().selection?.column === col
-    const cards = () => grouped()[col as "orders" | "cooking" | "served"] ?? []
-    const workingAgents = () => (stale().stale ? 0 : countWorkingAgents(cards()))
-    const totalColCount = () => snapshot()?.counts?.[col] ?? cards().length
+    const items = () => grouped()[col as "orders" | "cooking" | "served"] ?? []
+    const workingAgents = () => (stale().stale ? 0 : countWorkingAgents(items()))
+    const waitingChecks = () => (stale().stale ? 0 : countWaitingChecks(items()))
+    const totalColCount = () => items().length
 
     onCleanup(() => {
       columnScrollRefs.delete(col)
@@ -613,12 +685,16 @@ export function RailBoard(props: RailBoardProps) {
             {`${isActiveCol() ? "● " : ""}${COLUMN_LABELS[col as keyof typeof COLUMN_LABELS]}`}
           </text>
           <text fg={colors().textMuted}>
-            {col === "cooking" && workingAgents() > 0 ? `${workingAgents()} working · ${totalColCount()}` : String(totalColCount())}
+            {col === "cooking" && workingAgents() > 0
+              ? `${workingAgents()} working · ${totalColCount()}`
+              : col === "cooking" && waitingChecks() > 0
+                ? `${waitingChecks()} waiting checks · ${totalColCount()}`
+                : String(totalColCount())}
           </text>
         </box>
 
         <Show
-          when={cards().length > 0}
+          when={items().length > 0}
           fallback={
             <box paddingTop={1}>
               <text fg={colors().textFaint}>(empty)</text>
@@ -634,8 +710,8 @@ export function RailBoard(props: RailBoardProps) {
             flexDirection="column"
             paddingTop={1}
           >
-            <For each={cards()}>
-              {(card, idx) => renderCard(card, col, idx(), colWidth)}
+            <For each={items()}>
+              {(item, idx) => renderCard(item, col, idx(), colWidth)}
             </For>
           </scrollbox>
         </Show>
@@ -746,6 +822,24 @@ export function RailBoard(props: RailBoardProps) {
         </box>
       </Show>
 
+      {/* Order isolation banner */}
+      <Show when={isolatedOrderId()}>
+        <box
+          flexDirection="row"
+          justifyContent="space-between"
+          paddingLeft={1}
+          paddingRight={1}
+          backgroundColor={colors().bgSelection}
+        >
+          <text fg={colors().textSelection}>
+            {`ORDER: ${isolatedSummary() ? `${isolatedSummary().badge.symbol} ${isolatedSummary().badge.label} · ` : ""}${isolatedOrderId()}${isolatedSummary() ? ` · ${isolatedSummary().progressLabel}` : ""}`}
+          </text>
+          <text fg={colors().textMuted} onMouseUp={() => props.controller.clearIsolatedOrder()}>
+            [c / Esc / o] Clear filter
+          </text>
+        </box>
+      </Show>
+
       {/* Main Content */}
       <Show
         when={!detailCard()}
@@ -843,7 +937,7 @@ export function RailBoard(props: RailBoardProps) {
                   <For each={RAIL_COLUMNS}>
                     {(col) => {
                       const active = () => railState().selection?.column === col
-                      const count = () => snapshot()?.counts?.[col] ?? grouped()[col].length
+                      const count = () => grouped()[col].length
                       return (
                         <box
                           paddingLeft={1}
@@ -891,8 +985,8 @@ export function RailBoard(props: RailBoardProps) {
               ? "↑/↓ station  f filter  s board  r refresh  Esc back"
               : "j/k or ↑/↓ station  •  f or 1/2/3 filter (All/Active/Idle)  •  s/Tab board  •  r refresh  •  Esc back"
             : layout().mode === "narrow"
-              ? "←/→ col  ↑/↓ card  Enter detail  s stations  / search  Esc back"
-              : "h/l or ←/→ col  •  j/k or ↑/↓ card  •  Enter detail  •  s/Tab stations  •  / search  •  Shift+H history  •  c live  •  [/] page  •  r refresh  •  Esc back"}
+              ? "←/→ col  ↑/↓ task  Enter detail  o isolate  / search  Esc back"
+              : "h/l or ←/→ col  •  j/k or ↑/↓ task  •  Enter detail  •  o isolate order  •  s/Tab stations  •  / search  •  Shift+H history  •  c clear  •  [/] page  •  r refresh  •  Esc back"}
         </text>
         <text fg={colors().textFaint}>Read-only</text>
       </box>

@@ -1,3 +1,7 @@
+import { assignOrderBadges, classifyNodeLane, flattenCardsToTaskItems } from "../rail/grouping.js"
+
+export { assignOrderBadges, classifyNodeLane, flattenCardsToTaskItems }
+
 export const RAIL_PAGE_SIZE = 60
 export const RAIL_MAX_QUERY_LENGTH = 256
 export const RAIL_MAX_STATIONS = 256
@@ -120,6 +124,35 @@ export function normalizeSettings(raw) {
 }
 
 const STEP_MARKERS = Object.freeze({ completed: "✓", in_progress: "●", pending: "○", stopped: "✗" })
+const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
+const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
+const WAIT_PHASES = new Set(["ci-wait", "review-wait", "merge-wait"])
+
+export function formatPrStatusLabel(pr, prState) {
+  if (!pr) return ""
+  const prefix = `PR #${pr.number}`
+  if (!prState) return prefix
+  if (prState.stale && prState.state !== "unknown") {
+    return `${prefix} · Last known: ${prState.state} (stale)`
+  }
+  if (prState.state === "merged") return `${prefix} · Merged`
+  if (prState.state === "closed") return `${prefix} · Closed`
+  if (prState.state === "open") return `${prefix} · Open`
+  return `${prefix} · Status unavailable`
+}
+
+function normalizePrState(raw) {
+  if (!isPlainObject(raw)) return undefined
+  const state = asString(raw.state)
+  const source = asString(raw.source)
+  if (!VALID_PR_STATES.has(state) || !VALID_PR_SOURCES.has(source)) return undefined
+  return {
+    state,
+    checkedAt: asFiniteNumberOrNull(raw.checkedAt),
+    source,
+    stale: raw.stale === true,
+  }
+}
 
 // Null when the server sent no checklist (an older one).
 function normalizeProgress(raw) {
@@ -132,12 +165,14 @@ function normalizeProgress(raw) {
   if (steps.length === 0) return null
   const activity = isPlainObject(raw.activity) ? raw.activity : null
   const count = asNonNegativeInt(activity?.count, 0)
+  const prState = normalizePrState(raw.prState)
   return {
     claimed: raw.claimed === true,
     steps,
     facts: Array.isArray(raw.facts) ? raw.facts.filter((f) => typeof f === "string") : [],
     title: asString(raw.title) || null,
     pr: typeof raw.pr?.number === "number" ? { number: raw.pr.number, url: asString(raw.pr.url) || null } : null,
+    ...(prState ? { prState } : {}),
     activity: activity && {
       state: activity.state === "active" && count > 0 ? "active" : activity.state === "idle" ? "idle" : "unknown",
       count,
@@ -152,15 +187,18 @@ function normalizeProgress(raw) {
 const agentCount = (n) => `${n} ${n === 1 ? "agent" : "agents"}`
 
 /** One checklist as text lines. Old data proves nothing about who works now, so `stale` hides it. */
-export function progressLines(progress, { asOf, stale = false } = {}) {
+export function progressLines(progress, { asOf, stale = false, completed = false } = {}) {
   const activity = progress.activity
-  const active = !stale && activity?.state === "active"
+  const active = !stale && !completed && activity?.state === "active" && activity.count > 0
   const lines = []
+  if (completed && progress.claimed) {
+    lines.push({ text: "Recorded cook checklist (not updated after completion)", tone: "pending" })
+  }
   for (const step of progress.steps) {
     const working = step.status === "in_progress" && active
     lines.push({ text: `${working ? "▶" : STEP_MARKERS[step.status]} ${step.text}${working ? " (working)" : ""}`, tone: step.status })
     if (step.note) lines.push({ text: `    ${step.note}`, tone: step.status })
-    if (!activity || (step.status !== "in_progress" && step.status !== "stopped")) continue
+    if (!activity || completed || (step.status !== "in_progress" && step.status !== "stopped")) continue
     if (active) {
       lines.push({ text: `    ${agentCount(activity.count)} working`, tone: "in_progress" })
       for (const a of activity.agents) {
@@ -174,40 +212,76 @@ export function progressLines(progress, { asOf, stale = false } = {}) {
       })
     }
   }
-  if (progress.pr) lines.push({ text: `PR #${progress.pr.number}${progress.pr.url ? ` ${progress.pr.url}` : ""}`, tone: "completed" })
+  if (progress.pr) {
+    const statusLabel = formatPrStatusLabel(progress.pr, progress.prState)
+    lines.push({ text: `${statusLabel}${progress.pr.url ? ` ${progress.pr.url}` : ""}`, tone: "completed" })
+  }
   if (progress.facts.length > 0) lines.push({ text: progress.facts.join(" · "), tone: "completed" })
-  if (progress.claimed) lines.push({ text: "Steps written by the cook; the last one is checked.", tone: "pending" })
+  if (progress.claimed && !completed) {
+    lines.push({ text: "Steps written by the cook; the last one is checked.", tone: "pending" })
+  }
   return lines
 }
 
 /** The one line a board card has room for: the step an order is at, and how many steps are done. */
 export function currentStepLine(card, { stale = false } = {}) {
-  for (const { progress } of card.nodes) {
+  const progressList = Array.isArray(card?.nodes)
+    ? card.nodes.map((n) => n?.progress)
+    : [card?.progress]
+  for (const progress of progressList) {
     const step = progress?.steps.find((s) => s.status === "in_progress" || s.status === "stopped")
     if (!step) continue
     const done = progress.steps.filter((s) => s.status === "completed").length
-    const working = !stale && step.status === "in_progress" && progress.activity?.state === "active"
+    const working = !stale && step.status === "in_progress" && progress.activity?.state === "active" && progress.activity.count > 0
     return `${working ? "▶" : STEP_MARKERS[step.status]} ${done}/${progress.steps.length} ${step.text}`
   }
   return null
 }
 
-export function countWorkingAgents(cards) {
-  return (cards ?? []).flatMap((c) => c.nodes).reduce(
-    (sum, n) => sum + (n.progress?.activity?.state === "active" ? n.progress.activity.count : 0), 0)
+export function countWorkingAgents(cardsOrItems) {
+  const list = cardsOrItems ?? []
+  let sum = 0
+  for (const entry of list) {
+    if (Array.isArray(entry?.nodes)) {
+      for (const n of entry.nodes) {
+        if (n.progress?.activity?.state === "active" && n.progress.activity.count > 0) {
+          sum += n.progress.activity.count
+        }
+      }
+    } else if (entry?.progress?.activity?.state === "active" && entry.progress.activity.count > 0) {
+      sum += entry.progress.activity.count
+    }
+  }
+  return sum
+}
+
+export function countWaitingChecks(items) {
+  return (items ?? []).filter((item) => item?.lane === "cooking" && WAIT_PHASES.has(item.phase)).length
 }
 
 export function showsBlockedFlag(card) {
-  return Boolean(card.blocked) && !/fail|uncertain|block/i.test(card.stage)
+  return Boolean(card.blocked) && !/fail|uncertain|block|escalat/i.test(card.stage)
 }
 
 export function normalizeNode(raw) {
   if (!isPlainObject(raw)) return null
+  const lane = RAIL_COLUMNS.includes(raw.lane) ? raw.lane : undefined
+  const phase = typeof raw.phase === "string" && raw.phase.length > 0 ? raw.phase : undefined
+  const nodeStage = typeof raw.nodeStage === "string" && raw.nodeStage.length > 0 ? raw.nodeStage : undefined
+  const dependsOn = Array.isArray(raw.dependsOn) ? raw.dependsOn.filter((d) => typeof d === "string") : undefined
+  const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d) => typeof d === "string") : undefined
+  const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
   return {
     id: asString(raw.id, "unknown"),
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
     progress: normalizeProgress(raw.progress),
+    ...(lane !== undefined ? { lane } : {}),
+    ...(phase !== undefined ? { phase } : {}),
+    ...(nodeStage !== undefined ? { nodeStage } : {}),
+    ...(dependsOn !== undefined ? { dependsOn } : {}),
+    ...(waitingOn !== undefined ? { waitingOn } : {}),
+    ...(dismissed !== undefined ? { dismissed } : {}),
   }
 }
 
@@ -588,8 +662,20 @@ export function groupCardsByColumn(cards) {
   const grouped = { orders: [], cooking: [], served: [] }
   if (!Array.isArray(cards)) return grouped
   for (const card of cards) {
-    if (card && grouped[card.column]) {
-      grouped[card.column].push(card)
+    const col = card?.lane ?? card?.column
+    if (card && grouped[col]) {
+      grouped[col].push(card)
+    }
+  }
+  return grouped
+}
+
+export function groupItemsByLane(items) {
+  const grouped = { orders: [], cooking: [], served: [] }
+  if (!Array.isArray(items)) return grouped
+  for (const item of items) {
+    if (item && grouped[item.lane]) {
+      grouped[item.lane].push(item)
     }
   }
   return grouped
@@ -671,7 +757,12 @@ export function createInitialSelection() {
 
 export function findCardById(cards, cardId) {
   if (!cardId || !Array.isArray(cards)) return null
-  return cards.find((c) => c?.id === cardId) ?? null
+  return cards.find((c) => c?.id === cardId || c?.key === cardId) ?? null
+}
+
+export function findTaskItemByKey(items, itemKey) {
+  if (!itemKey || !Array.isArray(items)) return null
+  return items.find((item) => item?.key === itemKey || item?.orderId === itemKey) ?? null
 }
 
 export function getSelectedCard(columnsMap, selection) {
@@ -681,6 +772,10 @@ export function getSelectedCard(columnsMap, selection) {
   const idx = Math.max(0, Math.min(list.length - 1, asNonNegativeInt(selection?.index, 0)))
   return list[idx] ?? null
 }
+
+const entryId = (c) => c?.key ?? c?.id
+
+const matchesEntry = (c, id) => entryId(c) === id || c?.id === id || c?.orderId === id
 
 export function clampSelection(columnsMap, selection) {
   const col = RAIL_COLUMNS.includes(selection?.column) ? selection.column : "orders"
@@ -694,7 +789,7 @@ export function clampSelection(columnsMap, selection) {
       ...(columnsMap?.cooking ?? []),
       ...(columnsMap?.served ?? []),
     ]
-    if (!allCards.some((c) => c.id === detailCardId)) {
+    if (!allCards.some((c) => matchesEntry(c, detailCardId))) {
       detailCardId = null
     }
   }
@@ -707,7 +802,7 @@ export function selectCardById(columnsMap, selection, cardId, { openDetail = fal
   }
   for (const col of RAIL_COLUMNS) {
     const list = columnsMap?.[col] ?? []
-    const idx = list.findIndex((c) => c?.id === cardId)
+    const idx = list.findIndex((c) => matchesEntry(c, cardId))
     if (idx >= 0) {
       return {
         column: col,
@@ -729,7 +824,7 @@ export function moveSelection(columnsMap, selection, action) {
   if (action === "openDetail") {
     const card = getSelectedCard(columnsMap, current)
     if (!card) return current
-    return { ...current, detailCardId: card.id }
+    return { ...current, detailCardId: entryId(card) }
   }
 
   // While detail view is open, ignore board navigation actions

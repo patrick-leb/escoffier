@@ -41,18 +41,18 @@ const spinners = (tree) => findAll(tree, (n) => n.type === "loader").length
 test("the current step spins and names its agents while they work", async () => {
   const { host, render } = await open([card({}, progress())])
   const tree = render()
-  const current = findByKey(tree, "rail-step-ORD-1-n1-1")
+  const current = findByKey(tree, "rail-step-ORD-1::n1-1")
   assert.equal(current.children[0].type, "loader")
   assert.equal(current.children[0].props.label, "Working on this step")
   assert.equal(spinners(tree), 1)
-  const texts = collectText(findByKey(tree, "rail-card-ORD-1"))
-  for (const t of ["Fix the empty cart", "ORD-1", "32m", "3 agents working", "cook-coder: Write it", "cook-tester: Test it"]) {
+  const texts = collectText(findByKey(tree, "rail-card-ORD-1::n1"))
+  for (const t of ["Fix the empty cart", "ORD-1 / n1", "32m", "3 agents working", "cook-coder: Write it", "cook-tester: Test it"]) {
     assert.ok(texts.includes(t), t)
   }
   assert.equal(findByKey(tree, "rail-agents-working").props.text, "3 agents working")
   // The header folds a live card.
-  findByKey(tree, "rail-card-header-ORD-1").props.onPress({})
-  assert.equal(findByKey(render(), "rail-steps-ORD-1-n1"), null)
+  findByKey(tree, "rail-card-header-ORD-1::n1").props.onPress({})
+  assert.equal(findByKey(render(), "rail-steps-ORD-1::n1"), null)
   host.dispose()
 })
 
@@ -71,7 +71,7 @@ test("idle, unknown and reduced motion keep a still icon with words", async () =
   let { host, render } = await open([card({}, idle, unknown)])
   let tree = render()
   assert.equal(spinners(tree), 0)
-  assert.equal(findByKey(tree, "rail-step-ORD-1-n1-1").children[0].props.label, "Current step")
+  assert.equal(findByKey(tree, "rail-step-ORD-1::n1-1").children[0].props.label, "Current step")
   assert.ok(collectText(tree).includes("No agent working right now (last activity 6m ago)"))
   assert.ok(collectText(tree).includes("Activity unknown"))
   host.dispose()
@@ -110,9 +110,9 @@ test("the spinner stops when a refresh fails, and when data goes stale without p
 test("the pull request opens only through a checked link", async () => {
   const pr = (url) => progress({ activity: null, pr: { number: 7, url }, facts: ["Checks running"] })
   const { host, render } = await open([card({}, pr(URL), pr("javascript:alert(1)"))])
-  findByKey(render(), "rail-pr-ORD-1-n1").props.onPress({})
+  findByKey(render(), "rail-pr-ORD-1::n1").props.onPress({})
   assert.deepEqual(host.openedUrls, [URL])
-  assert.equal(findByKey(render(), "rail-pr-ORD-1-n2"), null)
+  assert.equal(findByKey(render(), "rail-pr-ORD-1::n2"), null)
   assert.ok(collectText(render()).includes("PR #7"))
   assert.ok(collectText(render()).includes("Checks running"))
   host.dispose()
@@ -121,11 +121,19 @@ test("the pull request opens only through a checked link", async () => {
 test("a failed order shows its reason at the step where it stopped, with one status", async () => {
   const why = "Failed. Reason: no access"
   const failed = progress({ activity: null, claimed: false, steps: [steps[0], step("Fix the cart", "stopped", why)] })
-  const { host, render } = await open([card({ column: "orders", stage: "failed, needs you", blocked: true, startedAt: null }, failed)])
-  const node = findByKey(render(), "rail-card-ORD-1")
-  assert.ok(collectText(findByKey(node, "rail-step-ORD-1-n1-1")).includes(why))
-  assert.equal(findByKey(node, "rail-step-ORD-1-n1-1").children[0].props.label, "Stopped")
+  const { host, render } = await open([
+    card({
+      column: "orders",
+      stage: "failed, needs you",
+      blocked: true,
+      startedAt: null,
+      nodes: [{ id: "n1", station: "demo", state: "failed", progress: failed }],
+    }),
+  ])
+  const node = findByKey(render(), "rail-card-ORD-1::n1")
+  assert.ok(collectText(findByKey(node, "rail-step-ORD-1::n1-1")).includes(why))
+  assert.equal(findByKey(node, "rail-step-ORD-1::n1-1").children[0].props.label, "Stopped")
   const badges = findAll(node, (n) => n.type === "badge").map((n) => [n.props.text, n.props.variant])
-  assert.deepEqual(badges, [["failed, needs you", "danger"], ["demo", "neutral"]])
+  assert.deepEqual(badges, [["0/1 done · 1 blocked", "danger"], ["failed, needs you", "danger"], ["demo", "neutral"]])
   host.dispose()
 })

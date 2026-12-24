@@ -10,6 +10,7 @@ import { registerCompactionModelTransform } from "./compaction.js"
 import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { registerRailRpc } from "./rail.js"
+import { createRailPrReader } from "./rail-pr.js"
 import { followSettings, mergePersistedSettingsIntoPolicy, readSettingsFile, sleepingProjects } from "./settings.js"
 import { registerTools } from "./tools.js"
 import { createWorker } from "./worker.js"
@@ -23,6 +24,12 @@ async function runForge(cmd, args) {
   return stdout
 }
 
+// Short-timeout read-only forge runner for Rail PR reconciliation.
+async function runRailForge(cmd, args) {
+  const { stdout } = await promisify(execFile)(cmd, args, { timeout: 3_000, maxBuffer: 2 * 1024 * 1024 })
+  return stdout
+}
+
 // Only a trusted installation wrapper supplies ports. Never resolve code or
 // handler names from project options, manifests, or queued task payloads.
 export function createEscoffierPlugin(providers) {
@@ -33,6 +40,7 @@ export function createEscoffierPlugin(providers) {
     id: "escoffier",
     async setup(ctx) {
       let pass
+      const railPr = createRailPrReader({ run: runRailForge })
       const boot = () =>
         start(ctx, {
           service,
@@ -40,6 +48,8 @@ export function createEscoffierPlugin(providers) {
           providers: providers ?? {},
           forgeRead: product.createGitHubEvidenceReader({ run: runForge }),
           verifyGitHubClaim: product.createGitHubClaimVerifier({ run: runForge }),
+          readPrStatus: railPr.read,
+          readPrBatch: railPr.readBatch,
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,
           async openPass(options) {
             const mod = await import("../pass/index.js")
