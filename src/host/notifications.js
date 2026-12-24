@@ -12,6 +12,7 @@ import {
   sha256Hex,
   supervisorBindingKey,
 } from "./constants.js"
+import { bindingKey } from "../pass/validate.js"
 import { safeRealpath } from "./policy.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
@@ -20,6 +21,7 @@ export const NOTIFY_SPACE = "notify"
 export const NOTIFY_MAX_PER_TICK = 8
 export const NOTIFY_MAX_ATTEMPTS = 4
 export const SUPERVISOR_RECIPIENT = "supervisor"
+export const ORDER_RECIPIENT = "order"
 
 const TERMINAL_NOTIFY_STATUSES = new Set([
   "delivered",
@@ -196,13 +198,18 @@ export async function enqueueNotifyEvent({
   mode = null,
   orderComplete = false,
   recipient = null,
+  answer = null,
 }) {
   if (!pass || typeof eventKey !== "string" || !KEY_RE.test(eventKey) || typeof kind !== "string" || !kind) {
     return { ok: false, code: "invalid", reason: "invalid_notify_event" }
   }
-  if (recipient !== null && recipient !== "head" && recipient !== SUPERVISOR_RECIPIENT) {
+  if (recipient !== null && recipient !== "head" && recipient !== SUPERVISOR_RECIPIENT && recipient !== ORDER_RECIPIENT) {
     return { ok: false, code: "invalid", reason: "invalid_notify_recipient" }
   }
+  const safeAnswer =
+    recipient === ORDER_RECIPIENT && kind === "human_decision_answered" && typeof answer === "string" && answer.trim().length > 0
+      ? clampString(answer.trim(), 2_000)
+      : null
   const ts = now()
   const res = await pass.apply({
     type: "put",
@@ -215,7 +222,8 @@ export async function enqueueNotifyEvent({
       eventKey,
       status: "pending",
       source: "explicit",
-      ...(recipient === SUPERVISOR_RECIPIENT ? { recipient: SUPERVISOR_RECIPIENT } : {}),
+      ...(recipient === SUPERVISOR_RECIPIENT || recipient === ORDER_RECIPIENT ? { recipient } : {}),
+      ...(safeAnswer !== null ? { answer: safeAnswer } : {}),
       orderId: typeof orderId === "string" ? orderId : null,
       nodeId: typeof nodeId === "string" ? nodeId : null,
       taskId: typeof taskId === "string" ? taskId : null,
@@ -422,6 +430,11 @@ export function formatNotificationText(event) {
   if (event.mode) lines.push(`mode: ${event.mode}`)
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
+  if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
+    lines.push(`answer: ${event.answer}`)
+    lines.push("Executive Chef answered your escalation. Resume the order using this answer.")
+    return lines.join("\n")
+  }
   if (event.orderId) lines.push(`orderComplete: ${event.orderComplete ? "true" : "false"}`)
   if (event.ref) {
     lines.push(`ref: ${event.ref.forge}:${event.ref.repo}#${event.ref.number} base=${event.ref.base} head=${event.ref.head}`)
@@ -490,9 +503,14 @@ async function drainNotifications({
   for (const rec of notifyRecords.values()) {
     const d = rec.data
     if (!d || d.source !== "explicit") continue
-    const recipient = d.recipient === SUPERVISOR_RECIPIENT ? SUPERVISOR_RECIPIENT : null
-    if (recipient === SUPERVISOR_RECIPIENT && !canSupervisor) continue
-    if (recipient !== SUPERVISOR_RECIPIENT && !canHead) continue
+    const recipient =
+      d.recipient === SUPERVISOR_RECIPIENT
+        ? SUPERVISOR_RECIPIENT
+        : d.recipient === ORDER_RECIPIENT
+          ? ORDER_RECIPIENT
+          : null
+    if ((recipient === SUPERVISOR_RECIPIENT || recipient === ORDER_RECIPIENT) && !canSupervisor) continue
+    if (recipient === null && !canHead) continue
     if (candidates.has(rec.key)) continue
     candidates.set(rec.key, {
       eventKey: rec.key,
@@ -505,9 +523,10 @@ async function drainNotifications({
       mode: d.mode ?? null,
       outcome: d.outcome ?? null,
       reason: d.reason ?? null,
+      ...(typeof d.answer === "string" ? { answer: d.answer } : {}),
       orderComplete: Boolean(d.orderComplete),
       ref: safeRef(d.ref ?? null),
-      origin: recipient === SUPERVISOR_RECIPIENT
+      origin: recipient !== null
         ? null
         : (d.orderId ? resolveOrderOrigin(snap, d.orderId, policy.profile) : null),
     })
@@ -590,17 +609,18 @@ async function drainNotifications({
     }
 
     const isSupervisor = event.recipient === SUPERVISOR_RECIPIENT
+    const isOrder = event.recipient === ORDER_RECIPIENT
     let targetSessionID = null
     let expectedRoot = policy.headRoot
     let expectedAgent = HEAD_AGENT_ID
     let targetBinding = null
 
-    if (isSupervisor) {
+    if (isSupervisor || isOrder) {
       const stationId = event.stationId
       const stationReg = stationId ? policy.stationsById?.get(stationId) : null
-      if (!stationId || !stationReg) {
+      if (!stationId || !stationReg || (isOrder && !event.orderId)) {
         processed++
-        await persistNotify(existing, event, { status: "skipped", reason: "supervisor_station_missing" })
+        await persistNotify(existing, event, { status: "skipped", reason: isOrder ? "order_target_missing" : "supervisor_station_missing" })
         stats.skipped++
         continue
       }
@@ -610,19 +630,20 @@ async function drainNotifications({
       processed++
       expectedRoot = stationReg.root
       expectedAgent = STATION_AGENT_ID
-      const supRec = findRecord(snap, "binding", supervisorBindingKey(stationId))
-      const supData = supRec?.data
-      if (!supData || supData.status !== "ready" || !supData.sessionID) {
-        await retryOrUnavailable(existing, event, "supervisor_not_ready", (existing?.data?.attempts ?? 0) + 1)
+      const key = isOrder ? bindingKey(stationId, event.orderId) : supervisorBindingKey(stationId)
+      const bindRec = findRecord(snap, "binding", key)
+      const bindData = bindRec?.data
+      if (!bindData || bindData.status !== "ready" || !bindData.sessionID) {
+        await retryOrUnavailable(existing, event, isOrder ? "order_session_not_ready" : "supervisor_not_ready", (existing?.data?.attempts ?? 0) + 1)
         continue
       }
-      if (supData.profile !== policy.profile) {
+      if (bindData.profile !== policy.profile) {
         await persistNotify(existing, event, { status: "skipped", reason: "profile_mismatch" })
         stats.skipped++
         continue
       }
-      targetSessionID = supData.sessionID
-      targetBinding = supData
+      targetSessionID = bindData.sessionID
+      targetBinding = bindData
     } else {
       const origin = event.origin ?? (event.orderId ? resolveOrderOrigin(snap, event.orderId, policy.profile) : null)
       processed++

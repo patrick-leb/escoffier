@@ -472,6 +472,11 @@ export async function registerTools({
             reason: r.data.reason ?? null,
             digest: r.data.digest ?? null,
             expiresAt: r.data.proposal?.expiresAt ?? null,
+            ...(typeof r.data.question === "string" ? { question: r.data.question } : {}),
+            ...(typeof r.data.summary === "string" ? { summary: r.data.summary } : {}),
+            ...(typeof r.data.orderId === "string" ? { orderId: r.data.orderId } : {}),
+            ...(typeof r.data.nodeId === "string" ? { nodeId: r.data.nodeId } : {}),
+            ...(typeof r.data.stationId === "string" ? { stationId: r.data.stationId } : {}),
           }))
 
         const dynamicRegs = await loadDynamicRegistrations({ kitchenHome, policy, deps })

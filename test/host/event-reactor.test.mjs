@@ -267,3 +267,71 @@ test("failed tick step arms 30s fallback retry timer so worker never sleeps perm
     sb.cleanup()
   }
 })
+
+test("deterministic job completion unlocks jobrun atomically in batch without triggering active_lock_without_handoff", async () => {
+  const sb = makeTempSandbox("escoffier-reactor-jobrun-")
+  try {
+    let nowTs = 1_700_000_000_000
+    const job = { id: "demo-job", handler: "deterministic", schedule: "*/10 * * * *", station: "demo" }
+    const policy = makePolicy(sb.base, sb.kitchenHome, {
+      jobs: [{ job, root: sb.base, paused: false, stations: [] }],
+      localJobs: [{ job, root: sb.base, paused: false, stations: [] }],
+    })
+    let worker
+    const pass = await openPass({
+      file: policy.dbPath,
+      profile: "home",
+      onWrite: () => worker?.notifyPassWrite(),
+    })
+    const timers = makeFakeTimers()
+    worker = createWorker({
+      ctx: { location: { directory: sb.base } },
+      pass,
+      service,
+      product: {},
+      policy,
+      state: { policy, settings: {}, enabledAgents: {}, verificationErrors: {} },
+      now: () => nowTs,
+      kitchenHome: sb.kitchenHome,
+      workerId: "w-jobrun",
+      deps: {
+        setTimeoutFn: timers.setTimeoutFn,
+        clearTimeoutFn: timers.clearTimeoutFn,
+        jobHandlers: {
+          [job.id]: async () => ({ ok: true, empty: true }),
+        },
+      },
+    })
+
+    const enqRes = await pass.apply({
+      type: "enqueue",
+      id: "enq:jobrun:1",
+      now: nowTs,
+      taskId: "job:demo-job:1",
+      kind: "job",
+      target: "demo-job",
+      payload: { at: nowTs, runId: "demo-job:1", manual: true },
+      due: nowTs,
+    })
+    assert.equal(enqRes.ok, true)
+
+    await worker.tick()
+    // Allow any coalesced onWrite follow-up tick to run as well.
+    nowTs += 10
+    await worker.tick()
+
+    const snap = await pass.read()
+    const lockRec = snap.records.find((r) => r.space === "jobrun" && r.key === "demo-job")
+    assert.ok(lockRec, "expected jobrun lock record")
+    assert.equal(lockRec.data.active, false)
+    assert.equal(lockRec.data.status, "done")
+    const problemRecs = snap.records.filter(
+      (r) => r.space === "problem" && r.data?.code === "active_lock_without_handoff",
+    )
+    assert.equal(problemRecs.length, 0)
+
+    await worker.stop()
+  } finally {
+    sb.cleanup()
+  }
+})
