@@ -5,7 +5,9 @@ export const LANDING_SPACE = "landing"
 const BRIEF_NO_MERGE_PATTERNS = [
   /\bno\s+merge(?!\s+conflicts?\b)\b/i,
   /\bno\s+merging(?!\s+conflicts?\b)\b/i,
-  /\b(?:do\s+not|don['’]t|never)\s+merge\b/i,
+  /\bno\s+auto[-\s]?merge\b/i,
+  /\b(?:do\s+not|don['’]t|never)\s+(?:auto[-\s]?)?(?:merge|land)\b/i,
+  /\bleave\s+(?:the\s+|this\s+)?(?:pr|pull[-\s]+request)\s+open\b/i,
   /\b(?:checked\s+)?pr[-\s]+only\b/i,
   /\bpull[-\s]+request[-\s]+only\b/i,
   /\bwithout\s+merging\b/i,

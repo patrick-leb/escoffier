@@ -321,23 +321,36 @@ export async function submitQueuedStationPrompt({
     if (!mapped.ok) return { ok: false, stage: "ticket", reason: "build_ticket_conflict" }
   }
 
-  // Bind landing policy once (no-op if pass_dispatch already bound it); read back to intersect with current rules and brief.
+  // Bind landing policy once for orders without a `pass_dispatch` origin.
+  // If `origin` exists without `landing`, `pass_dispatch` failed to bind (or predates binding) -> fail closed.
   const nodeLandingKey = landingKey(task.payload.orderId, task.payload.nodeId)
-  await recordNodeLanding({
-    pass,
-    now,
-    orderId: task.payload.orderId,
-    node: { id: task.payload.nodeId, station: stationReg.id, brief: task.payload.brief },
-    manifest,
-    reason: "prompt",
-  }).catch(() => {})
-  const landingSnap = await pass.read()
-  const landingRecord = findRecord(landingSnap, LANDING_SPACE, nodeLandingKey)
-  const { landing: effectiveLanding } = computeEffectiveLanding({
-    manifest,
-    brief: task.payload.brief,
-    boundRecord: landingRecord,
-  })
+  const existingOrigin = findRecord(preSnap, "origin", task.payload.orderId)
+  let landingRecord = findRecord(preSnap, LANDING_SPACE, nodeLandingKey)
+  let promptLandingFailed = false
+  if (!landingRecord && !existingOrigin) {
+    try {
+      const bindRes = await recordNodeLanding({
+        pass,
+        now,
+        orderId: task.payload.orderId,
+        node: { id: task.payload.nodeId, station: stationReg.id, brief: task.payload.brief },
+        manifest,
+        reason: "prompt",
+      })
+      if (!bindRes.ok) promptLandingFailed = true
+    } catch {
+      promptLandingFailed = true
+    }
+    const landingSnap = await pass.read()
+    landingRecord = findRecord(landingSnap, LANDING_SPACE, nodeLandingKey)
+  }
+  const effectiveLanding = promptLandingFailed && !landingRecord
+    ? "pull-request"
+    : computeEffectiveLanding({
+        manifest,
+        brief: task.payload.brief,
+        boundRecord: landingRecord,
+      }).landing
 
   const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord })
   let receipt

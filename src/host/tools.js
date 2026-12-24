@@ -648,17 +648,35 @@ export async function registerTools({
           proposalId,
         }).catch(() => {})
 
+        const landingBindingWarnings = []
         for (const node of order.nodes) {
           const nodeManifest = state.policy.manifestsById.get(node.station)
           if (!nodeManifest) continue
-          await recordNodeLanding({
-            pass,
-            now,
-            orderId: order.id,
-            node,
-            manifest: nodeManifest,
-            reason: "dispatch",
-          }).catch(() => {})
+          try {
+            const bindRes = await recordNodeLanding({
+              pass,
+              now,
+              orderId: order.id,
+              node,
+              manifest: nodeManifest,
+              reason: "dispatch",
+            })
+            if (!bindRes?.ok) {
+              landingBindingWarnings.push({
+                nodeId: node.id,
+                stationId: node.station,
+                code: bindRes?.code ?? "error",
+                reason: bindRes?.reason ?? "landing_store_failed",
+              })
+            }
+          } catch {
+            landingBindingWarnings.push({
+              nodeId: node.id,
+              stationId: node.station,
+              code: "error",
+              reason: "landing_store_failed",
+            })
+          }
         }
 
         // Attempt immediate admission without waiting for station execution
@@ -671,6 +689,7 @@ export async function registerTools({
           digest: consent.digest,
           admitted: admission.admitted,
           blocked: admission.blocked,
+          ...(landingBindingWarnings.length > 0 ? { landingBindingWarnings } : {}),
           nextAction: "Queued dispatches run asynchronously on registered station workers; check pass_status.",
         })
       },
@@ -1458,10 +1477,27 @@ export async function registerTools({
         let verifiedOutcome = outcome
         let evidence = null
 
-        if (!directReportOnly) {
-          if (ref !== null && !matchesRepo({ reg: stationReg, manifest }, ref)) {
-            return jsonContent({ ok: false, code: "denied", reason: "ref_outside_station_repo" })
+        if (!directReportOnly && ref !== null && !matchesRepo({ reg: stationReg, manifest }, ref)) {
+          return jsonContent({ ok: false, code: "denied", reason: "ref_outside_station_repo" })
+        }
+
+        // Short-circuit exact non-terminal checkpoint replays (e.g. `claimed`, `pr-open`) before
+        // calling external tracker verifiers; conflicting repeats fail with conflict.
+        if (existingData && !TERMINAL_OUTCOMES.has(existingData.outcome) && existingData.outcome === outcome) {
+          if (exactSameDelivery(outcome)) {
+            return jsonContent({
+              ok: true,
+              idempotent: true,
+              taskId,
+              outcome,
+              finished: false,
+              earlyTerminal: false,
+            })
           }
+          return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
+        }
+
+        if (!directReportOnly) {
 
           // A chat build has no external ticket: the admitted order is the claim.
           if (outcome === "claimed" && !build) {
@@ -1585,16 +1621,6 @@ export async function registerTools({
         }
 
         if (existingData && existingData.outcome === verifiedOutcome) {
-          if (exactSameDelivery(verifiedOutcome)) {
-            return jsonContent({
-              ok: true,
-              idempotent: true,
-              taskId,
-              outcome: verifiedOutcome,
-              finished: false,
-              earlyTerminal: false,
-            })
-          }
           return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
         }
 

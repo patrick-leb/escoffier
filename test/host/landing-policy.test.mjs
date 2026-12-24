@@ -37,7 +37,7 @@ function makeRepo(base, name) {
   return fs.realpathSync(dir)
 }
 
-async function setupKitchen(t, { landing = "pull-request", requireCi = true } = {}) {
+async function setupKitchen(t, { landing = "pull-request", requireCi = true, wrapPass = null, verifyClaim = null } = {}) {
   const sb = makeTempSandbox("escoffier-landing-")
   const base = fs.realpathSync(sb.base)
   const hq = path.join(base, "hq")
@@ -75,7 +75,8 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true } = 
     slack: { enabled: false, team: null, channels: [] },
   })
   const forge = { pr: null }
-  const pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+  const rawPass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+  const pass = wrapPass ? wrapPass(rawPass) : rawPass
   let ts = 1_700_000_000_000
   const now = () => (ts += 100)
   const deps = {
@@ -87,13 +88,14 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true } = 
     disableTimer: true,
     disableEventLoop: true,
     forgeRead: async () => forge.pr,
+    ...(verifyClaim ? { verifyClaim } : {}),
   }
   const headCtx = createFakeCtx({ directory: hq, options: { profile: "home" } })
   const shopCtx = createFakeCtx({ directory: shop, options: { profile: "home" } })
   const cleanups = [await start(headCtx, deps), await start(shopCtx, deps)]
   t.after(async () => {
     for (const c of cleanups) await c()
-    await pass.close()
+    await rawPass.close()
     sb.cleanup()
   })
 
@@ -173,9 +175,18 @@ test("briefForbidsLanding matches explicit no-merge/PR-only instructions without
   assert.equal(briefForbidsLanding("Never merge directly"), true)
   assert.equal(briefForbidsLanding("Stop without merging"), true)
   assert.equal(briefForbidsLanding("No merging allowed"), true)
+  assert.equal(briefForbidsLanding("Do not auto-merge this PR"), true)
+  assert.equal(briefForbidsLanding("Don't auto-merge"), true)
+  assert.equal(briefForbidsLanding("No auto-merge please"), true)
+  assert.equal(briefForbidsLanding("Do not land on main"), true)
+  assert.equal(briefForbidsLanding("Don't land this"), true)
+  assert.equal(briefForbidsLanding("Never land without approval"), true)
+  assert.equal(briefForbidsLanding("Leave the PR open for review"), true)
+  assert.equal(briefForbidsLanding("Leave this pull request open"), true)
 
   assert.equal(briefForbidsLanding("Ensure there are no merge conflicts before opening the PR."), false)
   assert.equal(briefForbidsLanding("Confirm no merging conflicts on rebase."), false)
+  assert.equal(briefForbidsLanding("Leave open issues untouched."), false)
   assert.equal(briefForbidsLanding("Add feature and land it"), false)
   assert.equal(briefForbidsLanding(""), false)
   assert.equal(briefForbidsLanding(null), false)
@@ -249,6 +260,9 @@ test("later restriction narrows dispatch-time merge to pull-request", async (t) 
   const done = await k.report("dispatch:o-narrow:n1", prompt.sessionID, "done", "PR ready")
   assert.equal(done.ok, true, JSON.stringify(done))
   assert.equal(done.finished, true)
+  const snap = await k.pass.read()
+  const delRec = snap.records.find((r) => r.space === "delivery" && r.key === "dispatch:o-narrow:n1")
+  assert.equal(delRec.data.evidence.effectiveLanding, "pull-request")
 })
 
 test("legacy pre-binding order without landing record fails closed to pull-request", async (t) => {
@@ -433,6 +447,157 @@ test("idempotent repeated pr-open and done succeed while conflicting repeats ret
   const dOutcomeConflict = await k.report("dispatch:idem1:n1", sessionID, "failed", "Done cleanly")
   assert.equal(dOutcomeConflict.ok, false)
   assert.equal(dOutcomeConflict.code, "conflict")
+  const dRefConflict = await k.report("dispatch:idem1:n1", sessionID, "done", "Done cleanly", { ...k.ref, head: "e".repeat(40) })
+  assert.equal(dRefConflict.ok, false)
+  assert.equal(dRefConflict.code, "conflict")
+
+  // Terminal replay still succeeds after slot release (`held: false`)
+  assert.ok((await k.pass.apply({ type: "release", id: "rel:idem1:n1", now: k.now(), orderId: "idem1", nodeId: "n1" })).ok)
+  const dAfterRelease = await k.report("dispatch:idem1:n1", sessionID, "done", "Done cleanly")
+  assert.equal(dAfterRelease.ok, true)
+  assert.equal(dAfterRelease.idempotent, true)
+  assert.equal(dAfterRelease.finished, true)
+  assert.equal(dAfterRelease.held, false)
+})
+
+test("terminal replay against superseded attempt #1 is refused and retry #2 keeps original bound landing", async (t) => {
+  const k = await setupKitchen(t, { landing: "pull-request" })
+  const plan = await k.headCall("pass_plan", {
+    product: "Shop",
+    areas: ["main"],
+    orderId: "ret1",
+    brief: "Implement retry test",
+    mode: "build",
+  })
+  assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+  await k.shopWorker.tick()
+  const sessionID = k.shopCtx.__test.prompts.at(-1).sessionID
+
+  // Complete attempt #1 as failed, release slot, and retry as attempt #2
+  const f1 = await k.report("dispatch:ret1:n1", sessionID, "failed", "First attempt failed", null)
+  assert.equal(f1.ok, true)
+  assert.ok((await k.pass.apply({ type: "release", id: "rel:ret1:n1", now: k.now(), orderId: "ret1", nodeId: "n1" })).ok)
+  const snapBefore = await k.pass.read()
+  assert.ok(
+    (await k.pass.apply({
+      type: "retry",
+      id: "retry:ret1:n1",
+      now: k.now(),
+      orderId: "ret1",
+      nodeId: "n1",
+      rev: snapBefore.rev,
+      rebind: false,
+      reason: "Retry after transient error",
+    })).ok,
+  )
+
+  // Replay against superseded attempt #1 must be refused
+  const replaySuperseded = await k.report("dispatch:ret1:n1", sessionID, "failed", "First attempt failed", null)
+  assert.equal(replaySuperseded.ok, false)
+  assert.equal(replaySuperseded.code, "conflict")
+  assert.equal(replaySuperseded.reason, "dispatch_already_terminal")
+
+  // Switch station to merge before attempt #2 runs -> attempt #2 must still stay pull-request
+  assert.equal((await k.setLanding("merge")).ok, true)
+  await k.shopWorker.admitWaitingNodes()
+  await k.shopWorker.tick()
+  const prompt2 = k.shopCtx.__test.prompts.at(-1)
+  assert.match(prompt2.text, /Never merge this PR/)
+  assert.doesNotMatch(prompt2.text, /ready_to_land/)
+
+  k.writeBoard("ret1", "n1")
+  k.setPr()
+  const done2 = await k.report("dispatch:ret1:n1#2", prompt2.sessionID, "done", "Attempt 2 PR ready")
+  assert.equal(done2.ok, true, JSON.stringify(done2))
+  const snapAfter = await k.pass.read()
+  const delRec = snapAfter.records.find((r) => r.space === "delivery" && r.key === "dispatch:ret1:n1#2")
+  assert.equal(delRec.data.evidence.effectiveLanding, "pull-request")
+  assert.equal(delRec.data.evidence.landingSource, "bound")
+})
+
+test("pass_dispatch landing write failure emits warning and prompt fails closed when origin exists without landing", async (t) => {
+  let failLandingPut = true
+  const k = await setupKitchen(t, {
+    landing: "merge",
+    wrapPass: (raw) => ({
+      read: () => raw.read(),
+      close: () => raw.close(),
+      apply: (cmd) => {
+        if (failLandingPut && cmd?.type === "put" && cmd.space === LANDING_SPACE) {
+          return Promise.resolve({ ok: false, code: "storage_error" })
+        }
+        return raw.apply(cmd)
+      },
+    }),
+  })
+  const plan = await k.headCall("pass_plan", {
+    product: "Shop",
+    areas: ["main"],
+    orderId: "failbind1",
+    brief: "Deliver change",
+    mode: "build",
+  })
+  const disp = await k.headCall("pass_dispatch", { proposalId: plan.proposalId })
+  assert.equal(disp.ok, true)
+  assert.ok(Array.isArray(disp.landingBindingWarnings) && disp.landingBindingWarnings.length === 1)
+  assert.equal(disp.landingBindingWarnings[0].nodeId, "n1")
+  assert.equal(disp.landingBindingWarnings[0].reason, "landing_store_failed")
+
+  // Even after landing writes start succeeding again, origin exists without landing -> prompt must NOT broaden to merge
+  failLandingPut = false
+  await k.shopWorker.tick()
+  const prompt = k.shopCtx.__test.prompts.at(-1)
+  assert.match(prompt.text, /Never merge this PR/)
+  assert.doesNotMatch(prompt.text, /ready_to_land/)
+
+  k.writeBoard("failbind1", "n1")
+  k.setPr()
+  const done = await k.report("dispatch:failbind1:n1", prompt.sessionID, "done", "Closed safely")
+  assert.equal(done.ok, true, JSON.stringify(done))
+  const snap = await k.pass.read()
+  assert.equal(snap.records.find((r) => r.space === LANDING_SPACE && r.key === landingKey("failbind1", "n1")), undefined)
+  const delRec = snap.records.find((r) => r.space === "delivery" && r.key === "dispatch:failbind1:n1")
+  assert.equal(delRec.data.evidence.effectiveLanding, "pull-request")
+  assert.equal(delRec.data.evidence.landingSource, "legacy")
+})
+
+test("exact non-terminal claimed replay succeeds even when tracker verification fails", async (t) => {
+  let claimCalls = 0
+  let claimOk = true
+  const k = await setupKitchen(t, {
+    landing: "pull-request",
+    verifyClaim: async () => {
+      claimCalls++
+      return claimOk
+    },
+  })
+  const order = {
+    id: "clm1",
+    nodes: [{ id: "n1", station: "shop", source: "github:example/shop#42", after: [], brief: "Fix issue 42" }],
+  }
+  const plan = await k.headCall("pass_plan", { order })
+  assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+  await k.shopWorker.tick()
+  const sessionID = k.shopCtx.__test.prompts.at(-1).sessionID
+
+  const first = await k.report("dispatch:clm1:n1", sessionID, "claimed", "Claimed issue 42", null)
+  assert.equal(first.ok, true)
+  assert.equal(claimCalls, 1)
+
+  // Tracker starts failing transiently; exact replay must still short-circuit as idempotent
+  claimOk = false
+  const replay = await k.report("dispatch:clm1:n1", sessionID, "claimed", "Claimed issue 42", null)
+  assert.equal(replay.ok, true)
+  assert.equal(replay.idempotent, true)
+  assert.equal(replay.finished, false)
+  assert.equal(claimCalls, 1)
+
+  // Mismatched claimed repeat still conflicts without calling verifyClaim
+  const conflict = await k.report("dispatch:clm1:n1", sessionID, "claimed", "Different claim summary", null)
+  assert.equal(conflict.ok, false)
+  assert.equal(conflict.code, "conflict")
+  assert.equal(conflict.reason, "delivery_checkpoint_already_recorded")
+  assert.equal(claimCalls, 1)
 })
 
 test("recordNodeLanding is write-once and cannot broaden pull-request to merge", async (t) => {
