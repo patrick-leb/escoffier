@@ -1,5 +1,5 @@
 import { runDriftJob } from "../product/drift-job.js"
-import { runBacklogJob } from "./backlog.js"
+import { createGitHubBacklogBinding, runBacklogJob } from "./backlog.js"
 import { HEAD_AGENT_ID, digestObject, sha256Hex } from "./constants.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
@@ -164,7 +164,7 @@ async function backlog(args, binding) {
   return runBacklogJob({ ...args, binding })
 }
 
-export function bindProviders({ ctx, state, providers }) {
+export function bindProviders({ ctx, state, providers, backlogGh }) {
   const handlers = Object.create(null)
   const builtins = new Map([
     ["github", github], ["github-backlog", backlog], ["forge", forge], ["drift", drift],
@@ -172,8 +172,18 @@ export function bindProviders({ ctx, state, providers }) {
   ])
   const { policy } = state
   for (const { job, stations } of policy.localJobs) {
-    if (job.kind !== "deterministic" || !Object.hasOwn(providers?.jobs ?? {}, job.id) ||
-        !stations.every(id => policy.activeLocalStationIds.has(id))) continue
+    if (job.kind !== "deterministic" || !stations.every(id => policy.activeLocalStationIds.has(id))) continue
+    if (!Object.hasOwn(providers?.jobs ?? {}, job.id)) {
+      if (policy.profile !== "home" || !backlogGh || !Object.hasOwn(state.settings?.backlog ?? {}, job.id)) continue
+      handlers[job.id] = async args => {
+        // Read again for every run, so a job set back to a dry run stops ordering work at once.
+        const setting = state.settings.backlog[job.id]
+        requireScope(setting)
+        const { dryRun, skipLabels, holdFolder } = setting
+        return backlog(args, createGitHubBacklogBinding({ gh: backlogGh, dryRun, excludedLabels: skipLabels, holdFolder }))
+      }
+      continue
+    }
     const binding = providers.jobs[job.id]
     const run = builtins.get(binding?.handler)
     if (!run || ((run === github || run === backlog) && policy.profile !== "home") ||

@@ -50,6 +50,7 @@ export function createEscoffierPlugin(providers) {
           forgeRead: product.createGitHubEvidenceReader({ run: runForge }),
           verifyGitHubClaim: product.createGitHubClaimVerifier({ run: runForge }),
           adminForge: runAdminForge,
+          backlogGh: (args) => runForge("gh", args),
           readPrStatus: railPr.read,
           readPrBatch: railPr.readBatch,
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,
@@ -149,7 +150,7 @@ export async function start(ctx, deps = {}) {
     }
   }
 
-  let persistedSettings = { models: {}, instructions: {}, rail: null, compaction: null, sousChef: null }
+  let persistedSettings = { models: {}, instructions: {}, rail: null, compaction: null, sousChef: null, backlog: {} }
   let settingsError = null
   if (policy.ok) {
     const settingsRes = readSettingsFile({ profile: policy.profile, kitchenHome })
@@ -209,7 +210,7 @@ export async function start(ctx, deps = {}) {
   registrations.push(...compactionRegs)
 
   if (pass && deps.providers) {
-    const jobHandlers = bindProviders({ ctx, state, providers })
+    const jobHandlers = bindProviders({ ctx, state, providers, backlogGh: deps.backlogGh })
     // An unconfigured location must not lease another installation's jobs.
     const filterLocalJobs = (pol) => {
       pol.localJobs = pol.localJobs.filter(({ job }) =>
