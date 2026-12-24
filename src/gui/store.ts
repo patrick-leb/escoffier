@@ -3,6 +3,7 @@ import {
   RAIL_RPC_ID,
   RAIL_RPC_METHOD,
   DEFAULT_RAIL_SETTINGS,
+  buildScheduleGuidance,
   buildSnapshotInput,
   clampPollIntervalSeconds,
   isSnapshotStale,
@@ -10,12 +11,20 @@ import {
   normalizeSnapshot,
   staleAfterMs,
 } from "./contract.ts"
-import type { RailColumn, RailSnapshot } from "./contract.ts"
+import type { RailAutomationAction, RailColumn, RailSnapshot } from "./contract.ts"
 
 export type RailViewMode = "live" | "history" | "search"
-export type RailPanelTab = "board" | "stations"
+export type RailPanelTab = "board" | "stations" | "automations"
 export type StationFilter = "all" | "active" | "idle"
 export type CompactColumnFilter = "all" | RailColumn
+
+export interface AutomationNotice {
+  jobId: string
+  action: RailAutomationAction
+  message: string
+  command: string | null
+  allowed: boolean
+}
 
 export interface LocationTarget {
   server: string | null
@@ -36,6 +45,8 @@ export interface LocationState {
   error: string | null
   lastErrorAt: number | null
   expandedCards: Set<string>
+  expandedAutomations: Set<string>
+  automationNotice: AutomationNotice | null
   compactColumn: CompactColumnFilter
   activeTab: RailPanelTab
   stationFilter: StationFilter
@@ -84,6 +95,8 @@ function createLocationState(server: string | null, directory: string | null): L
     error: null,
     lastErrorAt: null,
     expandedCards: new Set<string>(),
+    expandedAutomations: new Set<string>(),
+    automationNotice: null,
     compactColumn: "all",
     activeTab: "board",
     stationFilter: "all",
@@ -470,6 +483,60 @@ export function createRailStore(deps: RailStoreDeps) {
     setIsolatedOrder(next)
   }
 
+  function toggleAutomation(jobId: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    if (state.expandedAutomations.has(jobId)) {
+      state.expandedAutomations.delete(jobId)
+    } else {
+      state.expandedAutomations.add(jobId)
+    }
+    deps.onChanged()
+  }
+
+  function requestAutomationAction(jobId: string, action: RailAutomationAction) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state) return
+    const auto = state.snapshot?.automations?.find((a) => a.jobId === jobId) ?? null
+    if (!auto) return
+    const guidance = buildScheduleGuidance(jobId, action, auto.controls)
+    state.automationNotice = {
+      jobId,
+      action,
+      message: guidance.message,
+      command: guidance.command,
+      allowed: guidance.allowed,
+    }
+    deps.onChanged()
+  }
+
+  function clearAutomationNotice() {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || state.automationNotice === null) return
+    state.automationNotice = null
+    deps.onChanged()
+  }
+
+  function openOrderFromAutomation(orderId: string) {
+    if (disposed) return
+    const state = getActiveState()
+    if (!state || typeof orderId !== "string" || orderId.length === 0) return
+    state.activeTab = "board"
+    state.isolatedOrderId = orderId
+    if (state.query !== "") {
+      if (state.directory) {
+        setQuery("", { immediate: true })
+        return
+      }
+      state.query = ""
+      state.offset = 0
+    }
+    deps.onChanged()
+  }
+
   function setFocused(isFocused: boolean) {
     if (disposed) return
     focused = isFocused
@@ -531,6 +598,10 @@ export function createRailStore(deps: RailStoreDeps) {
     setStationFilter,
     setIsolatedOrder,
     toggleIsolatedOrder,
+    toggleAutomation,
+    requestAutomationAction,
+    clearAutomationNotice,
+    openOrderFromAutomation,
     setFocused,
     isStale,
     dispose,

@@ -185,6 +185,11 @@ export function setupRailWindow(
             store.setActiveTab("stations")
             Layout.OpenPanel("rail")
           },
+          onOpenAutomations: () => {
+            applyLocation(target)
+            store.setActiveTab("automations")
+            Layout.OpenPanel("rail")
+          },
           onRefresh: () => {
             applyLocation(target)
             void store.refreshActive()
@@ -259,6 +264,20 @@ export function setupRailWindow(
           onClearIsolatedOrder: () => {
             store.setIsolatedOrder(null)
           },
+          onToggleAutomation: (jobId) => {
+            store.toggleAutomation(jobId)
+          },
+          onRequestAutomationAction: (jobId, action) => {
+            store.requestAutomationAction(jobId, action)
+          },
+          onDismissAutomationNotice: () => {
+            store.clearAutomationNotice()
+          },
+          onOpenOrder: (orderId) => {
+            applyLocation(target)
+            syncEditorText("")
+            store.openOrderFromAutomation(orderId)
+          },
           onSelectCompactColumn: (col) => {
             store.setCompactColumn(col)
           },
@@ -293,6 +312,18 @@ export function setupRailWindow(
     run: () => {
       applyLocation(resolveTarget())
       store.setActiveTab("stations")
+      Layout.OpenPanel("rail")
+    },
+  })
+
+  ctx.AddCommand({
+    id: "automations",
+    title: "Escoffier: Open Automations",
+    description: "Open the read-only Automations view in Escoffier Rail",
+    group: "Escoffier",
+    run: () => {
+      applyLocation(resolveTarget())
+      store.setActiveTab("automations")
       Layout.OpenPanel("rail")
     },
   })

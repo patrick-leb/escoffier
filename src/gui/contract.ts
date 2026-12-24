@@ -131,6 +131,82 @@ export interface RailStationSummary {
   needsApproval: number
 }
 
+export interface RailAutomationSkips {
+  pull_request: number
+  assigned: number
+  label: number
+  too_new: number
+  already_tracked: number
+  suppressed: number
+  linked_pr: number
+}
+
+export interface RailAutomationCounts {
+  runs: number | null
+  agents: number | null
+  skips: number | null
+}
+
+export interface RailAutomationControls {
+  available: boolean
+  mode: "head_session" | "unavailable"
+  reason: string | null
+}
+
+export interface RailAutomationHistoryEntry {
+  runId: string
+  at: number
+  status: string
+  reason: string | null
+  orderId: string | null
+  source: string | null
+  issueNumber: number | null
+  issueUrl: string | null
+  skips: RailAutomationSkips
+}
+
+export interface RailAutomation {
+  jobId: string
+  kind: "agent" | "deterministic"
+  paused: boolean
+  nextDue: number | null
+  lastAttempt: number | null
+  lastSuccess: number | null
+  skipped: number
+  lastError: string | null
+  lockActive: boolean
+  lockState: string | null
+  activeOrderId: string | null
+  activeSource: string | null
+  activeIssueUrl: string | null
+  history: RailAutomationHistoryEntry[]
+  stations: string[] | null
+  cron: string | null
+  zone: string | null
+  catchupMs: number | null
+  repo: string | null
+  counts: RailAutomationCounts
+  controls: RailAutomationControls | null
+}
+
+export type RailAutomationStatus = "paused" | "locked" | "error" | "active" | "unknown"
+export type RailAutomationAction = "run" | "pause" | "resume"
+
+export interface RailAutomationSummary {
+  total: number
+  active: number
+  paused: number
+  locked: number
+  errors: number
+  unknown: number
+}
+
+export interface RailAutomationGuidance {
+  allowed: boolean
+  message: string
+  command: string | null
+}
+
 export interface RailSnapshot {
   asOf: number
   settings: RailSettings
@@ -138,6 +214,7 @@ export interface RailSnapshot {
   total: number
   cards: RailCard[]
   stations: RailStation[] | null
+  automations: RailAutomation[] | null
 }
 
 export interface RailSnapshotInput {
@@ -189,8 +266,141 @@ function asString(value: unknown, fallback = ""): string {
 
 const PR_URL_RE = /^https:\/\/(github|gitlab)\.com\/[\w./-]+\/\d+$/
 const ADMIN_URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|milestone)\/\d+$/
+const GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}\/issues\/[1-9][0-9]*$/i
+const GITHUB_SOURCE_RE = /^github:([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})#([1-9][0-9]*)$/i
+const SAFE_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
 const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
 const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
+
+export function isSafeGitHubIssueUrl(url: unknown): url is string {
+  return typeof url === "string" && url.length <= 300 && GITHUB_ISSUE_URL_RE.test(url)
+}
+
+function deriveIssueUrlFromSource(source: string | null): string | null {
+  if (!source) return null
+  const match = GITHUB_SOURCE_RE.exec(source)
+  if (!match) return null
+  const url = `https://github.com/${match[1].toLowerCase()}/issues/${match[2]}`
+  return isSafeGitHubIssueUrl(url) ? url : null
+}
+
+function asNullableNonNegativeInt(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < 0) return null
+  return value
+}
+
+function asSafeCode(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0) return null
+  return SAFE_CODE_RE.test(value) ? value : "redacted_error"
+}
+
+function normalizeAutomationSkips(raw: unknown): RailAutomationSkips {
+  const src = isRecord(raw) ? raw : {}
+  return {
+    pull_request: asNonNegativeInt(src.pull_request, 0),
+    assigned: asNonNegativeInt(src.assigned, 0),
+    label: asNonNegativeInt(src.label, 0),
+    too_new: asNonNegativeInt(src.too_new, 0),
+    already_tracked: asNonNegativeInt(src.already_tracked, 0),
+    suppressed: asNonNegativeInt(src.suppressed, 0),
+    linked_pr: asNonNegativeInt(src.linked_pr, 0),
+  }
+}
+
+function normalizeAutomationHistoryEntry(raw: unknown): RailAutomationHistoryEntry | null {
+  if (!isRecord(raw)) return null
+  const at = asNullableNumber(raw.at)
+  if (at === null) return null
+  const source = typeof raw.source === "string" && GITHUB_SOURCE_RE.test(raw.source) ? raw.source : null
+  const issueUrl = isSafeGitHubIssueUrl(raw.issueUrl) ? raw.issueUrl : deriveIssueUrlFromSource(source)
+  const issueNumber =
+    typeof raw.issueNumber === "number" && Number.isInteger(raw.issueNumber) && raw.issueNumber >= 1
+      ? raw.issueNumber
+      : null
+  const orderId = typeof raw.orderId === "string" && SAFE_ID_RE.test(raw.orderId) ? raw.orderId : null
+  return {
+    runId: asString(raw.runId),
+    at,
+    status: asSafeCode(raw.status) ?? "unknown",
+    reason: asSafeCode(raw.reason),
+    orderId,
+    source,
+    issueNumber,
+    issueUrl,
+    skips: normalizeAutomationSkips(raw.skips),
+  }
+}
+
+function normalizeAutomation(raw: unknown): RailAutomation | null {
+  if (!isRecord(raw)) return null
+  const jobId = asString(raw.jobId).trim()
+  if (!jobId || !SAFE_ID_RE.test(jobId)) return null
+  const kind = raw.kind === "agent" || raw.kind === "deterministic" ? raw.kind : null
+  if (!kind || typeof raw.paused !== "boolean") return null
+  const activeSource =
+    typeof raw.activeSource === "string" && GITHUB_SOURCE_RE.test(raw.activeSource)
+      ? raw.activeSource
+      : null
+  const activeIssueUrl = isSafeGitHubIssueUrl(raw.activeIssueUrl)
+    ? raw.activeIssueUrl
+    : deriveIssueUrlFromSource(activeSource)
+  const activeOrderId =
+    typeof raw.activeOrderId === "string" && SAFE_ID_RE.test(raw.activeOrderId)
+      ? raw.activeOrderId
+      : null
+  const stations = Array.isArray(raw.stations)
+    ? raw.stations.filter((s): s is string => typeof s === "string" && SAFE_ID_RE.test(s)).slice(0, 64)
+    : null
+  const rawCounts = isRecord(raw.counts) ? raw.counts : null
+  const counts: RailAutomationCounts = {
+    runs: rawCounts ? asNullableNonNegativeInt(rawCounts.runs) : null,
+    agents: rawCounts ? asNullableNonNegativeInt(rawCounts.agents) : null,
+    // Keep null when server omitted counts so UI distinguishes unknown from measured 0.
+    skips: rawCounts ? asNullableNonNegativeInt(rawCounts.skips) : null,
+  }
+  const rawControls = isRecord(raw.controls) ? raw.controls : null
+  const controls: RailAutomationControls | null =
+    rawControls &&
+    typeof rawControls.available === "boolean" &&
+    (rawControls.mode === "head_session" || rawControls.mode === "unavailable")
+      ? {
+          available: rawControls.available,
+          mode: rawControls.available && rawControls.mode === "head_session" ? "head_session" : "unavailable",
+          reason: asSafeCode(rawControls.reason),
+        }
+      : null
+  const history = Array.isArray(raw.history)
+    ? raw.history
+        .map(normalizeAutomationHistoryEntry)
+        .filter((e): e is RailAutomationHistoryEntry => e !== null)
+        .slice(0, 20)
+    : []
+
+  return {
+    jobId,
+    kind,
+    paused: raw.paused,
+    nextDue: asNullableNumber(raw.nextDue),
+    lastAttempt: asNullableNumber(raw.lastAttempt),
+    lastSuccess: asNullableNumber(raw.lastSuccess),
+    skipped: asNonNegativeInt(raw.skipped, 0),
+    lastError: asSafeCode(raw.lastError),
+    lockActive: asBoolean(raw.lockActive, false),
+    lockState: asSafeCode(raw.lockState),
+    activeOrderId,
+    activeSource,
+    activeIssueUrl,
+    history,
+    stations,
+    cron: typeof raw.cron === "string" && raw.cron.length > 0 && raw.cron.length <= 256 ? raw.cron : null,
+    zone: typeof raw.zone === "string" && raw.zone.length > 0 && raw.zone.length <= 100 ? raw.zone : null,
+    catchupMs: asNullableNonNegativeInt(raw.catchupMs),
+    repo: typeof raw.repo === "string" && raw.repo.length > 0 && raw.repo.length <= 200 ? raw.repo : null,
+    counts,
+    controls,
+  }
+}
 
 function normalizePrState(raw: unknown): RailPrState | undefined {
   if (!isRecord(raw)) return undefined
@@ -362,6 +572,9 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
   if (raw.stations !== undefined && !Array.isArray(raw.stations)) {
     return { ok: false, error: "Snapshot has invalid stations field" }
   }
+  if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
+    return { ok: false, error: "Snapshot has invalid automations field" }
+  }
 
   const rawSettings = isRecord(raw.settings) ? raw.settings : {}
   const settings: RailSettings = {
@@ -386,6 +599,10 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
     raw.stations === undefined
       ? null
       : raw.stations.map(normalizeStation).filter((s): s is RailStation => s !== null)
+  const automations =
+    raw.automations === undefined
+      ? null
+      : raw.automations.map(normalizeAutomation).filter((a): a is RailAutomation => a !== null)
 
   const rawCounts = isRecord(raw.counts) ? raw.counts : {}
   const counts: RailCounts = {
@@ -414,7 +631,112 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
       total,
       cards,
       stations,
+      automations,
     },
+  }
+}
+
+export function deriveAutomationStatus(auto: RailAutomation | null): RailAutomationStatus {
+  if (!auto) return "unknown"
+  if (auto.paused) return "paused"
+  if (auto.lockActive) return "locked"
+  if (auto.lastError) return "error"
+  return "active"
+}
+
+export function summarizeAutomations(automations: RailAutomation[] | null): RailAutomationSummary {
+  const summary: RailAutomationSummary = {
+    total: 0,
+    active: 0,
+    paused: 0,
+    locked: 0,
+    errors: 0,
+    unknown: 0,
+  }
+  if (!Array.isArray(automations)) return summary
+  summary.total = automations.length
+  for (const auto of automations) {
+    const status = deriveAutomationStatus(auto)
+    if (status === "paused") summary.paused += 1
+    else if (status === "locked") summary.locked += 1
+    else if (status === "error") summary.errors += 1
+    else if (status === "active") summary.active += 1
+    else summary.unknown += 1
+  }
+  return summary
+}
+
+export function formatCadence(auto: RailAutomation): string {
+  if (!auto.cron && !auto.zone && auto.catchupMs === null) return "Unknown cadence"
+  const parts: string[] = []
+  parts.push(auto.cron ?? "cron unknown")
+  parts.push(auto.zone ?? "zone unknown")
+  if (auto.catchupMs === null) {
+    parts.push("catchup unknown")
+  } else if (auto.catchupMs === 0) {
+    parts.push("no catchup")
+  } else if (auto.catchupMs % 60_000 === 0) {
+    parts.push(`catchup ${auto.catchupMs / 60_000}m`)
+  } else {
+    parts.push(`catchup ${Math.ceil(auto.catchupMs / 1000)}s`)
+  }
+  return parts.join(" · ")
+}
+
+export function formatTimestampLabel(ts: number | null, emptyLabel = "Unknown"): string {
+  if (ts === null || !Number.isFinite(ts)) return emptyLabel
+  try {
+    return new Date(ts).toISOString().replace("T", " ").slice(0, 19) + "Z"
+  } catch {
+    return emptyLabel
+  }
+}
+
+export function formatSkipBreakdown(skips: RailAutomationSkips | null | undefined): string {
+  if (!skips) return ""
+  const entries: Array<[string, number]> = [
+    ["PR", skips.pull_request],
+    ["assigned", skips.assigned],
+    ["label", skips.label],
+    ["too new", skips.too_new],
+    ["tracked", skips.already_tracked],
+    ["suppressed", skips.suppressed],
+    ["linked PR", skips.linked_pr],
+  ]
+  const nonZero = entries.filter(([, n]) => n > 0).map(([label, n]) => `${n} ${label}`)
+  return nonZero.length > 0 ? nonZero.join(" · ") : "0 skips"
+}
+
+export function buildScheduleGuidance(
+  jobId: string,
+  action: RailAutomationAction,
+  controls: RailAutomationControls | null | undefined,
+): RailAutomationGuidance {
+  if (!controls) {
+    return {
+      allowed: false,
+      command: null,
+      message: "Schedule controls unknown on this server snapshot — no change was made. Update the server or manage this job from a Head Chef session.",
+    }
+  }
+  if (!controls.available || controls.mode !== "head_session") {
+    const why =
+      controls.reason === "not_head_location"
+        ? "this workspace is not the Head Chef location"
+        : controls.reason === "head_agent_unavailable"
+          ? "head-chef agent is unavailable here"
+          : "host controls are unavailable"
+    return {
+      allowed: false,
+      command: null,
+      message: `Schedule controls unavailable (${why}) — no change was made. Open a Head Chef session to manage "${jobId}".`,
+    }
+  }
+  const command = `pass_schedule({ jobId: ${JSON.stringify(jobId)}, action: ${JSON.stringify(action)} })`
+  return {
+    allowed: true,
+    command,
+    message: `Requires verified Head Chef consent — no change was made. Run ${command} in a Head Chef session.`,
   }
 }
 

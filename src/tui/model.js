@@ -9,7 +9,7 @@ export const RAIL_QUIET_MS = 2 * 60 * 60 * 1000
 export const RAIL_STATIONS_CAP_NOTICE = "Showing first 256 stations; more may exist"
 
 export const RAIL_COLUMNS = Object.freeze(["orders", "cooking", "served"])
-export const RAIL_VIEWS = Object.freeze(["board", "stations"])
+export const RAIL_VIEWS = Object.freeze(["board", "stations", "automations"])
 export const RAIL_STATION_FILTERS = Object.freeze(["all", "active", "idle"])
 export const RAIL_STATION_STATUSES = Object.freeze(["idle", "queued", "cooking", "held", "blocked"])
 export const RAIL_ASSIGNMENT_STATUSES = Object.freeze([
@@ -366,6 +366,220 @@ export function normalizeStation(raw) {
   }
 }
 
+const GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/[a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99}\/issues\/[1-9][0-9]*$/i
+const GITHUB_SOURCE_RE = /^github:([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})#([1-9][0-9]*)$/i
+const SAFE_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+
+export function isSafeGitHubIssueUrl(url) {
+  return typeof url === "string" && url.length <= 300 && GITHUB_ISSUE_URL_RE.test(url)
+}
+
+function asNullableNonNegativeInt(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : null
+}
+
+function asSafeCode(value) {
+  if (typeof value !== "string" || value.length === 0) return null
+  return SAFE_CODE_RE.test(value) ? value : "redacted_error"
+}
+
+function deriveIssueUrlFromSource(source) {
+  if (!source) return null
+  const match = GITHUB_SOURCE_RE.exec(source)
+  if (!match) return null
+  const url = `https://github.com/${match[1].toLowerCase()}/issues/${match[2]}`
+  return isSafeGitHubIssueUrl(url) ? url : null
+}
+
+function normalizeAutomationSkips(raw) {
+  const src = isPlainObject(raw) ? raw : {}
+  return {
+    pull_request: asNonNegativeInt(src.pull_request, 0),
+    assigned: asNonNegativeInt(src.assigned, 0),
+    label: asNonNegativeInt(src.label, 0),
+    too_new: asNonNegativeInt(src.too_new, 0),
+    already_tracked: asNonNegativeInt(src.already_tracked, 0),
+    suppressed: asNonNegativeInt(src.suppressed, 0),
+    linked_pr: asNonNegativeInt(src.linked_pr, 0),
+  }
+}
+
+export function normalizeAutomation(raw) {
+  if (!isPlainObject(raw)) return null
+  const jobId = asString(raw.jobId).trim()
+  if (!jobId || !SAFE_ID_RE.test(jobId)) return null
+  if (raw.kind !== "agent" && raw.kind !== "deterministic") return null
+  if (typeof raw.paused !== "boolean") return null
+  const activeSource = typeof raw.activeSource === "string" && GITHUB_SOURCE_RE.test(raw.activeSource) ? raw.activeSource : null
+  const activeIssueUrl = isSafeGitHubIssueUrl(raw.activeIssueUrl) ? raw.activeIssueUrl : deriveIssueUrlFromSource(activeSource)
+  const activeOrderId = typeof raw.activeOrderId === "string" && SAFE_ID_RE.test(raw.activeOrderId) ? raw.activeOrderId : null
+  const stations = Array.isArray(raw.stations)
+    ? raw.stations.filter((s) => typeof s === "string" && SAFE_ID_RE.test(s)).slice(0, 64)
+    : null
+  const rawCounts = isPlainObject(raw.counts) ? raw.counts : null
+  const counts = {
+    runs: rawCounts ? asNullableNonNegativeInt(rawCounts.runs) : null,
+    agents: rawCounts ? asNullableNonNegativeInt(rawCounts.agents) : null,
+    skips: rawCounts ? asNullableNonNegativeInt(rawCounts.skips) : null,
+  }
+  const rawControls = isPlainObject(raw.controls) ? raw.controls : null
+  const controls =
+    rawControls &&
+    typeof rawControls.available === "boolean" &&
+    (rawControls.mode === "head_session" || rawControls.mode === "unavailable")
+      ? {
+          available: rawControls.available,
+          mode: rawControls.available && rawControls.mode === "head_session" ? "head_session" : "unavailable",
+          reason: asSafeCode(rawControls.reason),
+        }
+      : null
+  const history = Array.isArray(raw.history)
+    ? raw.history
+        .filter(isPlainObject)
+        .map((h) => {
+          const at = asFiniteNumberOrNull(h.at)
+          if (at === null) return null
+          const source = typeof h.source === "string" && GITHUB_SOURCE_RE.test(h.source) ? h.source : null
+          return {
+            runId: asString(h.runId),
+            at,
+            status: asSafeCode(h.status) ?? "unknown",
+            reason: asSafeCode(h.reason),
+            orderId: typeof h.orderId === "string" && SAFE_ID_RE.test(h.orderId) ? h.orderId : null,
+            source,
+            issueNumber: Number.isInteger(h.issueNumber) && h.issueNumber >= 1 ? h.issueNumber : null,
+            issueUrl: isSafeGitHubIssueUrl(h.issueUrl) ? h.issueUrl : deriveIssueUrlFromSource(source),
+            skips: normalizeAutomationSkips(h.skips),
+          }
+        })
+        .filter((e) => e !== null)
+        .slice(0, 20)
+    : []
+  return {
+    jobId,
+    kind: raw.kind,
+    paused: raw.paused,
+    nextDue: asFiniteNumberOrNull(raw.nextDue),
+    lastAttempt: asFiniteNumberOrNull(raw.lastAttempt),
+    lastSuccess: asFiniteNumberOrNull(raw.lastSuccess),
+    skipped: asNonNegativeInt(raw.skipped, 0),
+    lastError: asSafeCode(raw.lastError),
+    lockActive: raw.lockActive === true,
+    lockState: asSafeCode(raw.lockState),
+    activeOrderId,
+    activeSource,
+    activeIssueUrl,
+    history,
+    stations,
+    cron: typeof raw.cron === "string" && raw.cron.length > 0 && raw.cron.length <= 256 ? raw.cron : null,
+    zone: typeof raw.zone === "string" && raw.zone.length > 0 && raw.zone.length <= 100 ? raw.zone : null,
+    catchupMs: asNullableNonNegativeInt(raw.catchupMs),
+    repo: typeof raw.repo === "string" && raw.repo.length > 0 && raw.repo.length <= 200 ? raw.repo : null,
+    counts,
+    controls,
+  }
+}
+
+export function deriveAutomationStatus(auto) {
+  if (!auto) return "unknown"
+  if (auto.paused) return "paused"
+  if (auto.lockActive) return "locked"
+  if (auto.lastError) return "error"
+  return "active"
+}
+
+export function summarizeAutomations(automations) {
+  const summary = { total: 0, active: 0, paused: 0, locked: 0, errors: 0, unknown: 0 }
+  if (!Array.isArray(automations)) return summary
+  summary.total = automations.length
+  for (const auto of automations) {
+    const status = deriveAutomationStatus(auto)
+    if (status === "paused") summary.paused += 1
+    else if (status === "locked") summary.locked += 1
+    else if (status === "error") summary.errors += 1
+    else if (status === "active") summary.active += 1
+    else summary.unknown += 1
+  }
+  return summary
+}
+
+export function formatAutomationsTabLabel(automations) {
+  if (!Array.isArray(automations)) return "Automations"
+  return `Automations (${automations.length})`
+}
+
+export function formatAutomationCadence(auto) {
+  if (!auto || (!auto.cron && !auto.zone && auto.catchupMs === null)) return "Unknown cadence"
+  const parts = [auto.cron ?? "cron unknown", auto.zone ?? "zone unknown"]
+  if (auto.catchupMs === null) parts.push("catchup unknown")
+  else if (auto.catchupMs === 0) parts.push("no catchup")
+  else if (auto.catchupMs % 60_000 === 0) parts.push(`catchup ${auto.catchupMs / 60_000}m`)
+  else parts.push(`catchup ${Math.ceil(auto.catchupMs / 1000)}s`)
+  return parts.join(" · ")
+}
+
+export function formatSkipBreakdown(skips) {
+  if (!skips) return ""
+  const pairs = [
+    ["PR", skips.pull_request],
+    ["assigned", skips.assigned],
+    ["label", skips.label],
+    ["too new", skips.too_new],
+    ["tracked", skips.already_tracked],
+    ["suppressed", skips.suppressed],
+    ["linked PR", skips.linked_pr],
+  ]
+  const nonZero = pairs.filter(([, n]) => n > 0).map(([label, n]) => `${n} ${label}`)
+  return nonZero.length > 0 ? nonZero.join(" · ") : "0 skips"
+}
+
+export function buildScheduleGuidance(jobId, action, controls) {
+  if (!controls) {
+    return {
+      allowed: false,
+      command: null,
+      message: "Schedule controls unknown on this server snapshot — no change was made.",
+    }
+  }
+  if (!controls.available || controls.mode !== "head_session") {
+    const why =
+      controls.reason === "not_head_location"
+        ? "this workspace is not the Head Chef location"
+        : controls.reason === "head_agent_unavailable"
+          ? "head-chef agent is unavailable here"
+          : "host controls are unavailable"
+    return {
+      allowed: false,
+      command: null,
+      message: `Schedule controls unavailable (${why}) — no change was made. Use a Head Chef session for "${jobId}".`,
+    }
+  }
+  const command = `pass_schedule({ jobId: ${JSON.stringify(jobId)}, action: ${JSON.stringify(action)} })`
+  return {
+    allowed: true,
+    command,
+    message: `Requires verified Head Chef consent — no change was made. Run ${command} in Head Chef.`,
+  }
+}
+
+export function clampAutomationIndex(automations, index) {
+  const list = Array.isArray(automations) ? automations : []
+  if (list.length === 0) return 0
+  return Math.max(0, Math.min(list.length - 1, asNonNegativeInt(index, 0)))
+}
+
+export function moveAutomationIndex(automations, index, action) {
+  const list = Array.isArray(automations) ? automations : []
+  if (list.length === 0) return 0
+  const current = clampAutomationIndex(list, index)
+  if (action === "down") return Math.min(list.length - 1, current + 1)
+  if (action === "up") return Math.max(0, current - 1)
+  if (action === "first") return 0
+  if (action === "last") return list.length - 1
+  return current
+}
+
 export function normalizeSnapshot(raw) {
   if (!isPlainObject(raw)) {
     throw new Error("Invalid rail snapshot payload")
@@ -376,11 +590,18 @@ export function normalizeSnapshot(raw) {
   if (raw.stations !== undefined && !Array.isArray(raw.stations)) {
     throw new Error("Invalid rail snapshot: invalid stations field")
   }
+  if (raw.automations !== undefined && !Array.isArray(raw.automations)) {
+    throw new Error("Invalid rail snapshot: invalid automations field")
+  }
   const cards = raw.cards.map(normalizeCard).filter((c) => c !== null)
   const stations =
     raw.stations === undefined
       ? null
       : raw.stations.map(normalizeStation).filter((s) => s !== null)
+  const automations =
+    raw.automations === undefined
+      ? null
+      : raw.automations.map(normalizeAutomation).filter((a) => a !== null)
   const rawCounts = isPlainObject(raw.counts) ? raw.counts : {}
   const fallbackCounts = { orders: 0, cooking: 0, served: 0 }
   for (const card of cards) {
@@ -397,6 +618,7 @@ export function normalizeSnapshot(raw) {
     total: asNonNegativeInt(raw.total, cards.length),
     cards,
     stations,
+    automations,
   }
 }
 
@@ -413,8 +635,12 @@ export function parseRailCommandInput(input) {
 
 export function parseRailNavigationInput(input) {
   const trimmed = typeof input === "string" ? input.trim().slice(0, RAIL_MAX_QUERY_LENGTH) : ""
-  if (trimmed.toLowerCase() === "stations") {
+  const lower = trimmed.toLowerCase()
+  if (lower === "stations") {
     return { view: "stations", query: "", offset: 0 }
+  }
+  if (lower === "automations") {
+    return { view: "automations", query: "", offset: 0 }
   }
   return { view: "board", ...parseRailCommandInput(input) }
 }

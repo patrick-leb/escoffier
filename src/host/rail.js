@@ -1,7 +1,19 @@
 import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
 import { bindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
-import { GITHUB_SOURCE_RE, STATION_AGENT_ID, buildTicket, hasExactKeys, isAdminSource, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
+import {
+  FORGE_REPO_RE,
+  GITHUB_SOURCE_RE,
+  HEAD_AGENT_ID,
+  STATION_AGENT_ID,
+  buildTicket,
+  hasExactKeys,
+  isAdminSource,
+  isBuildSource,
+  isPlainObject,
+  isSafeId,
+  sanitizeSlug,
+} from "./constants.js"
 import { loadAndIntersectPolicy, safeRealpath, validateRailOptions } from "./policy.js"
 import {
   RAIL_ASSIGNMENT_STATUSES,
@@ -103,8 +115,12 @@ const SKIP_KEYS = [
   "linked_pr",
 ]
 const VALID_JOB_KINDS = new Set(["agent", "deterministic"])
+const VALID_CONTROL_MODES = new Set(["head_session", "unavailable"])
+const AUTOMATION_COUNT_KEYS = ["runs", "agents", "skips"]
+const AUTOMATION_CONTROL_KEYS = ["available", "mode", "reason"]
 const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
 const SAFE_RUN_ID_RE = /^[A-Za-z0-9:._-]{1,160}$/
+const SAFE_GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)$/i
 
 function redactCode(value) {
   if (value === null || value === undefined) return null
@@ -118,6 +134,42 @@ function sanitizeOrderId(value) {
 
 function sanitizeGithubSource(value) {
   return typeof value === "string" && value.length <= 200 && GITHUB_SOURCE_RE.test(value) ? value : null
+}
+
+function deriveGitHubIssueUrl(source) {
+  const safe = sanitizeGithubSource(source)
+  if (!safe) return null
+  const match = GITHUB_SOURCE_RE.exec(safe)
+  if (!match) return null
+  const repo = match[1].toLowerCase()
+  const num = match[2]
+  if (!FORGE_REPO_RE.test(repo)) return null
+  const url = `https://github.com/${repo}/issues/${num}`
+  return url.length <= 300 ? url : null
+}
+
+function sanitizeGitHubIssueUrl(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 300) return null
+  const match = SAFE_GITHUB_ISSUE_URL_RE.exec(value)
+  if (!match || !FORGE_REPO_RE.test(match[1])) return null
+  return `https://github.com/${match[1].toLowerCase()}/issues/${match[2]}`
+}
+
+function sanitizeRepo(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 200) return null
+  return FORGE_REPO_RE.test(value) ? value.toLowerCase() : null
+}
+
+function resolveJobRepo(stationIds, policy) {
+  if (!Array.isArray(stationIds) || stationIds.length === 0 || !policy?.stationsById) return null
+  let shared = null
+  for (const sid of stationIds) {
+    const repo = sanitizeRepo(policy.stationsById.get(sid)?.forgeRepo)
+    if (!repo) return null
+    if (shared === null) shared = repo
+    else if (shared !== repo) return null
+  }
+  return shared
 }
 
 function sanitizeRunId(value) {
@@ -135,11 +187,50 @@ function sanitizeSkips(raw) {
   return Object.keys(raw).every((k) => SKIP_KEYS.includes(k)) ? out : null
 }
 
+function isNullableNonNegativeInt(value) {
+  return value === null || isNonNegativeInt(value)
+}
+
+function sanitizeAutomationCounts(raw) {
+  if (!hasExactKeys(raw, AUTOMATION_COUNT_KEYS)) return null
+  if (
+    !isNullableNonNegativeInt(raw.runs) ||
+    !isNullableNonNegativeInt(raw.agents) ||
+    !isNullableNonNegativeInt(raw.skips)
+  ) return null
+  return { runs: raw.runs, agents: raw.agents, skips: raw.skips }
+}
+
+function sanitizeAutomationControls(raw) {
+  if (!hasExactKeys(raw, AUTOMATION_CONTROL_KEYS)) return null
+  if (typeof raw.available !== "boolean") return null
+  if (!VALID_CONTROL_MODES.has(raw.mode)) return null
+  if (raw.available ? raw.mode !== "head_session" : raw.mode !== "unavailable") return null
+  if (raw.reason !== null && typeof raw.reason !== "string") return null
+  return {
+    available: raw.available,
+    mode: raw.mode,
+    reason: redactCode(raw.reason),
+  }
+}
+
 function sanitizeAutomations(raw) {
   if (!Array.isArray(raw)) return null
   const out = []
   for (const item of raw) {
-    if (!hasExactKeys(item, AUTOMATION_KEYS)) return null
+    if (!isPlainObject(item)) return null
+    const {
+      stations: rawStations,
+      cron: rawCron,
+      zone: rawZone,
+      catchupMs: rawCatchupMs,
+      repo: rawRepo,
+      activeIssueUrl: rawActiveIssueUrl,
+      counts: rawCounts,
+      controls: rawControls,
+      ...itemRest
+    } = item
+    if (!hasExactKeys(itemRest, AUTOMATION_KEYS)) return null
     if (typeof item.jobId !== "string" || !isSafeId(item.jobId)) return null
     if (!VALID_JOB_KINDS.has(item.kind)) return null
     if (typeof item.paused !== "boolean") return null
@@ -157,13 +248,53 @@ function sanitizeAutomations(raw) {
       !isNullableString(item.activeSource)
     ) return null
     if (!Array.isArray(item.history) || item.history.length > 20) return null
+
+    const optional = {}
+    if (rawStations !== undefined) {
+      if (!Array.isArray(rawStations) || rawStations.length > 64 || !rawStations.every((s) => isSafeId(s))) return null
+      optional.stations = [...rawStations]
+    }
+    if (rawCron !== undefined) {
+      if (rawCron !== null && (typeof rawCron !== "string" || rawCron.length === 0 || rawCron.length > 256)) return null
+      optional.cron = rawCron
+    }
+    if (rawZone !== undefined) {
+      if (rawZone !== null && (typeof rawZone !== "string" || rawZone.length === 0 || rawZone.length > 100)) return null
+      optional.zone = rawZone
+    }
+    if (rawCatchupMs !== undefined) {
+      if (!isNullableNonNegativeInt(rawCatchupMs)) return null
+      optional.catchupMs = rawCatchupMs
+    }
+    if (rawRepo !== undefined) {
+      if (rawRepo !== null && typeof rawRepo !== "string") return null
+      optional.repo = rawRepo === null ? null : sanitizeRepo(rawRepo)
+    }
+    if (rawActiveIssueUrl !== undefined) {
+      if (rawActiveIssueUrl !== null && typeof rawActiveIssueUrl !== "string") return null
+      optional.activeIssueUrl = rawActiveIssueUrl === null ? null : sanitizeGitHubIssueUrl(rawActiveIssueUrl)
+    }
+    if (rawCounts !== undefined) {
+      const counts = sanitizeAutomationCounts(rawCounts)
+      if (!counts) return null
+      optional.counts = counts
+    }
+    if (rawControls !== undefined) {
+      const controls = sanitizeAutomationControls(rawControls)
+      if (!controls) return null
+      optional.controls = controls
+    }
+
     const history = []
     for (const h of item.history) {
-      if (!hasExactKeys(h, AUTOMATION_HISTORY_KEYS)) return null
+      if (!isPlainObject(h)) return null
+      const { issueUrl: rawIssueUrl, ...hRest } = h
+      if (!hasExactKeys(hRest, AUTOMATION_HISTORY_KEYS)) return null
       if (typeof h.runId !== "string" || typeof h.at !== "number" || !Number.isFinite(h.at)) return null
       if (typeof h.status !== "string" || (h.reason !== null && typeof h.reason !== "string")) return null
       if (!isNullableString(h.orderId) || !isNullableString(h.source)) return null
       if (h.issueNumber !== null && (!Number.isInteger(h.issueNumber) || h.issueNumber < 1)) return null
+      if (rawIssueUrl !== undefined && rawIssueUrl !== null && typeof rawIssueUrl !== "string") return null
       const skips = sanitizeSkips(h.skips)
       if (!skips) return null
       history.push({
@@ -174,6 +305,7 @@ function sanitizeAutomations(raw) {
         orderId: sanitizeOrderId(h.orderId),
         source: sanitizeGithubSource(h.source),
         issueNumber: h.issueNumber,
+        ...(rawIssueUrl === undefined ? {} : { issueUrl: rawIssueUrl === null ? null : sanitizeGitHubIssueUrl(rawIssueUrl) }),
         skips,
       })
     }
@@ -191,20 +323,42 @@ function sanitizeAutomations(raw) {
       activeOrderId: sanitizeOrderId(item.activeOrderId),
       activeSource: sanitizeGithubSource(item.activeSource),
       history,
+      ...optional,
     })
   }
   return out
 }
 
-export function collectRailAutomations({ snap, policy }) {
-  const jobs = policy?.jobs ?? []
-  if (!Array.isArray(jobs) || jobs.length === 0) return []
+export function collectRailAutomations({ snap, policy, state }) {
+  const rawJobs = policy?.jobs ?? []
+  if (!Array.isArray(rawJobs) || rawJobs.length === 0) return []
+  const scopedDir = typeof policy?.canonicalDir === "string" && policy.canonicalDir.length > 0 ? policy.canonicalDir : null
+  const jobs = scopedDir
+    ? rawJobs.filter((entry) => entry?.root === scopedDir)
+    : rawJobs
+  if (jobs.length === 0) return []
   const records = new Map((snap?.records ?? []).map((r) => [`${r.space} ${r.key}`, r.data]))
   const get = (space, key) => records.get(`${space} ${key}`)
+  const hasTasks = Array.isArray(snap?.tasks)
+  const controlsAvailable = Boolean(
+    policy?.isHeadLocation === true && state?.enabledAgents?.[HEAD_AGENT_ID] === true,
+  )
+  const controls = {
+    available: controlsAvailable,
+    mode: controlsAvailable ? "head_session" : "unavailable",
+    reason: controlsAvailable
+      ? null
+      : policy?.isHeadLocation !== true
+        ? "not_head_location"
+        : "head_agent_unavailable",
+  }
   const out = []
   for (const entry of [...jobs].sort((a, b) => (a.job.id < b.job.id ? -1 : a.job.id > b.job.id ? 1 : 0))) {
     const job = entry.job
     if (!job || !isSafeId(job.id) || !VALID_JOB_KINDS.has(job.kind)) continue
+    const stations = Array.isArray(entry.stations)
+      ? entry.stations.filter((s) => isSafeId(s)).slice(0, 64)
+      : []
     const sched = get("schedule", job.id)
     const lock = get("jobrun", job.id)
     const backlog = get("backlog", job.id)
@@ -216,14 +370,16 @@ export function collectRailAutomations({ snap, policy }) {
         const val = e?.skips?.[key]
         skips[key] = isNonNegativeInt(val) ? val : 0
       }
+      const source = sanitizeGithubSource(e?.source)
       return {
         runId: sanitizeRunId(e?.runId),
         at: typeof e?.at === "number" && Number.isFinite(e.at) ? e.at : 0,
         status: typeof e?.status === "string" && SAFE_REASON_CODE_RE.test(e.status) ? e.status : "unknown",
         reason: redactCode(e?.reason ?? null),
         orderId: sanitizeOrderId(e?.orderId),
-        source: sanitizeGithubSource(e?.source),
+        source,
         issueNumber: Number.isInteger(e?.issueNumber) && e.issueNumber >= 1 ? e.issueNumber : null,
+        issueUrl: deriveGitHubIssueUrl(source),
         skips,
       }
     })
@@ -239,6 +395,21 @@ export function collectRailAutomations({ snap, policy }) {
         : backlog?.state === "active"
           ? sanitizeGithubSource(backlog.source)
           : null
+    const runsCount = hasTasks
+      ? snap.tasks.filter((t) => t?.kind === "job" && t?.target === job.id).length
+      : null
+    // Count active station tasks for this automation's active order to avoid double-counting unrelated station work.
+    const agentsCount = hasTasks
+      ? activeOrderId
+        ? snap.tasks.filter(
+            (t) =>
+              t?.kind === "station" &&
+              (t?.state === "leased" || t?.state === "sent") &&
+              t?.payload?.orderId === activeOrderId,
+          ).length
+        : 0
+      : null
+    const skipsCount = isNonNegativeInt(sched?.skipped) ? sched.skipped : null
     out.push({
       jobId: job.id,
       kind: job.kind,
@@ -257,6 +428,18 @@ export function collectRailAutomations({ snap, policy }) {
       activeOrderId,
       activeSource,
       history,
+      stations,
+      cron: typeof job.cron === "string" && job.cron.length > 0 && job.cron.length <= 256 ? job.cron : null,
+      zone: typeof job.zone === "string" && job.zone.length > 0 && job.zone.length <= 100 ? job.zone : null,
+      catchupMs: job.catchupMs === undefined ? 0 : isNonNegativeInt(job.catchupMs) ? job.catchupMs : null,
+      repo: resolveJobRepo(stations, policy),
+      activeIssueUrl: deriveGitHubIssueUrl(activeSource),
+      counts: {
+        runs: runsCount,
+        agents: agentsCount,
+        skips: skipsCount,
+      },
+      controls,
     })
   }
   return out
@@ -955,8 +1138,8 @@ export async function registerRailRpc({
           offset: inputCheck.offset,
           stations: Object.freeze(registeredStations),
         })
-        const automations = collectRailAutomations({ snap, policy: recheck })
-        if (automations.length > 0 && isPlainObject(raw)) {
+        const automations = collectRailAutomations({ snap, policy: recheck, state })
+        if (isPlainObject(raw)) {
           raw = { ...raw, automations }
         }
       } catch {

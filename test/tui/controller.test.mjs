@@ -510,7 +510,8 @@ test("controller: manages Stations view/filter/navigation, preserves board searc
     assert.equal(homeCtrl.cycleStationFilter(), "idle")
     assert.equal(homeCtrl.cycleStationFilter(), "all")
 
-    // Toggle back to board preserves query
+    // Cycle stations -> automations -> board preserves query
+    assert.equal(homeCtrl.toggleView(), "automations")
     assert.equal(homeCtrl.toggleView(), "board")
     assert.equal(homeCtrl.getState().query, "ORD-H1")
 
