@@ -1,0 +1,39 @@
+{
+  "stationId": "escoffier",
+  "profile": "home",
+  "projectPath": ".",
+  "sharedPaths": [],
+  "maxConcurrentWorktrees": 2,
+  "intake": {
+    "provider": "github-issues",
+    "query": "is:issue is:open label:chef-ready -label:in-progress -label:needs-human",
+    "claimLabel": "in-progress",
+    "blockedLabel": "needs-human"
+  },
+  "forge": {
+    "type": "github",
+    "baseBranch": "main",
+    "mergeMethod": "squash",
+    "deleteBranchOnMerge": true
+  },
+  "approvalGate": {
+    "requireInternalReviewer": true,
+    "requireExternalApproval": false,
+    "minExternalApprovals": 0,
+    "requireAllThreadsResolved": false,
+    "requireCiGreen": true
+  },
+  "sensitivePaths": [
+    ".github/workflows/**",
+    "src/host/consent.js",
+    "src/host/agents.js",
+    "src/host/policy.js",
+    "**/.env*"
+  ],
+  "circuitBreakers": {
+    "maxInternalReviewRounds": 3,
+    "maxCiFixRounds": 5,
+    "maxExternalReviewCycles": 3,
+    "repeatFailureThreshold": 2
+  }
+}
