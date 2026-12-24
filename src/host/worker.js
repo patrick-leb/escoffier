@@ -16,7 +16,7 @@ import {
   reconcileUncertainDispatch,
   submitQueuedStationPrompt,
 } from "./sessions.js"
-import { drainHeadNotifications } from "./notifications.js"
+import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, drainHeadNotifications } from "./notifications.js"
 import { reportProblem } from "./problems.js"
 import { STALL_MS, UNCERTAIN_MS, orderKitchenFixes } from "./sous-chef.js"
 import {
@@ -650,9 +650,8 @@ export function createWorker({
     return executed
   }
 
-  async function clearActiveJobLock(activeLockRecord, finalStatus, errorText = null) {
-    const ts = now()
-    await pass.apply({
+  function buildUnlockJobCommand(activeLockRecord, finalStatus, errorText = null, ts = now()) {
+    return {
       type: "put",
       id: `jobrun:unlock:${activeLockRecord.key}:${activeLockRecord.version}:${finalStatus}`,
       now: ts,
@@ -666,6 +665,23 @@ export function createWorker({
         status: finalStatus,
         error: errorText,
       },
+    }
+  }
+
+  async function clearActiveJobLock(activeLockRecord, finalStatus, errorText = null) {
+    await pass.apply(buildUnlockJobCommand(activeLockRecord, finalStatus, errorText, now()))
+  }
+
+  async function settleAndUnlockJob(activeLockRecord, settleCmd, finalStatus, errorText = null) {
+    const ts = settleCmd.now ?? now()
+    await pass.apply({
+      type: "batch",
+      id: `jobrun:settle-unlock:${settleCmd.id}`,
+      now: ts,
+      commands: [
+        settleCmd,
+        buildUnlockJobCommand(activeLockRecord, finalStatus, errorText, ts),
+      ],
     })
   }
 
@@ -1013,7 +1029,7 @@ export function createWorker({
           ? outcome
           : { ok: true, value: outcome ?? null }
 
-      await pass.apply({
+      const settleDoneCmd = {
         type: "settle",
         id: `settle:job:done:${task.id}:${task.fence}`,
         now: now(),
@@ -1022,9 +1038,10 @@ export function createWorker({
         state: "done",
         due: null,
         result: safeResult,
-      })
-      await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
+      }
       if (safeResult.keepLock === true && typeof safeResult.orderId === "string" && safeResult.orderId.length > 0) {
+        await pass.apply(settleDoneCmd)
+        await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
         const ts = now()
         const lockHandoffRes = await pass.apply({
           type: "put",
@@ -1048,7 +1065,8 @@ export function createWorker({
         }
         return { ok: true, state: "done", lockHeld: true, outcome }
       }
-      await clearActiveJobLock(activeLockRecord, "done")
+      await settleAndUnlockJob(activeLockRecord, settleDoneCmd, "done")
+      await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
       return { ok: true, state: "done", outcome }
     } catch (err) {
       const status = normalizeStatusNumber(err) ?? err?.status ?? err?.code
@@ -1067,17 +1085,21 @@ export function createWorker({
       if (isAuthError) {
         await updateScheduleStats(job.id, { paused: true, lastError: `auth_failed:${sanitizedError}` })
         await recordHealth(`job:${job.id}`, "paused_auth_failure", sanitizedError)
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:authfail:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "failed",
-          due: null,
-          result: { reason: "auth_failure" },
-        })
-        await clearActiveJobLock(activeLockRecord, "failed", sanitizedError)
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:authfail:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "failed",
+            due: null,
+            result: { reason: "auth_failure" },
+          },
+          "failed",
+          sanitizedError,
+        )
         return { ok: false, reason: "auth_failure" }
       }
 
@@ -1086,35 +1108,43 @@ export function createWorker({
         const hinted = extractRetryAfterMs(err, now())
         const providerBackoff = hinted !== null && hinted > baseDelay ? hinted : Math.min(MAX_RETRY_AFTER_MS, baseDelay)
         const retryAt = now() + providerBackoff
-        await pass.apply({
-          type: "settle",
-          id: `settle:job:retry:${task.id}:${task.fence}`,
-          now: now(),
-          taskId: task.id,
-          fence: task.fence,
-          state: "pending",
-          due: retryAt,
-          result: { reason: "transient_retry", retryAt },
-        })
+        await settleAndUnlockJob(
+          activeLockRecord,
+          {
+            type: "settle",
+            id: `settle:job:retry:${task.id}:${task.fence}`,
+            now: now(),
+            taskId: task.id,
+            fence: task.fence,
+            state: "pending",
+            due: retryAt,
+            result: { reason: "transient_retry", retryAt },
+          },
+          "retrying",
+          sanitizedError,
+        )
         await updateScheduleStats(job.id, { lastError: sanitizedError })
-        await clearActiveJobLock(activeLockRecord, "retrying", sanitizedError)
         return { ok: false, reason: "transient_retry", retryAt }
       }
 
-      await pass.apply({
-        type: "settle",
-        id: `settle:job:fail:${task.id}:${task.fence}`,
-        now: now(),
-        taskId: task.id,
-        fence: task.fence,
-        state: "failed",
-        due: null,
-        result: { reason: "job_failed", error: sanitizedError },
-      })
+      await settleAndUnlockJob(
+        activeLockRecord,
+        {
+          type: "settle",
+          id: `settle:job:fail:${task.id}:${task.fence}`,
+          now: now(),
+          taskId: task.id,
+          fence: task.fence,
+          state: "failed",
+          due: null,
+          result: { reason: "job_failed", error: sanitizedError },
+        },
+        "failed",
+        sanitizedError,
+      )
       // An outage or a rate limit is not a bug in the kitchen.
       if (!isTransient) await report(`job:${job.id}`, err)
       await updateScheduleStats(job.id, { lastError: sanitizedError })
-      await clearActiveJobLock(activeLockRecord, "failed", sanitizedError)
       return { ok: false, reason: "job_failed" }
     }
   }
@@ -1581,6 +1611,18 @@ export function createWorker({
       const schedRec = findRecord(snap, "schedule", entry.job.id)
       const paused = typeof schedRec?.data?.paused === "boolean" ? schedRec.data.paused : entry.job.paused
       if (!paused && entry.root) roots.add(entry.root)
+    }
+    for (const rec of snap.records ?? []) {
+      if (rec.space !== "notify") continue
+      const d = rec.data
+      if (
+        (d?.recipient === SUPERVISOR_RECIPIENT || d?.recipient === ORDER_RECIPIENT) &&
+        (d?.status === "pending" || d?.status === "retrying") &&
+        typeof d?.stationId === "string"
+      ) {
+        const root = policy.stationsById.get(d.stationId)?.root
+        if (root) roots.add(root)
+      }
     }
     for (const root of roots) {
       if (!root || root === policy.canonicalDir) continue

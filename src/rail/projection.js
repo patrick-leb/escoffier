@@ -167,15 +167,23 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
     }
 
     const createdAt = isReliableTimestamp(data.createdAt) ? data.createdAt : null
+    const rawReason = typeof data.reason === "string" ? data.reason : null
+    const reason = rawReason
+      ? isSecretLike(rawReason)
+        ? "redacted_reason"
+        : SAFE_CODE_RE.test(rawReason)
+          ? rawReason
+          : null
+      : null
 
     out.push({
       id,
       stationId,
       orderId,
-      question: sanitizePlainText(data.question, MAX_DECISION_QUESTION_LEN, "Decision needed"),
+      question: sanitizePlainText(data.question ?? data.summary ?? data.reason, MAX_DECISION_QUESTION_LEN, "Decision needed"),
       options,
       createdAt,
-      reason: sanitizeCode(data.reason, 64, "redacted_reason"),
+      reason,
     })
   }
   out.sort((a, b) => {

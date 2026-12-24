@@ -917,3 +917,74 @@ test("GUI and TUI contract normalizers handle optional supervisor, decisions, an
   assert.equal(tui.stations[0].supervisor.knowledgePending, 2)
   assert.equal(tui.decisions.length, 1)
 })
+
+test("projection: prose escalation reason+summary projects to question with null reason, while secret reason is redacted", async () => {
+  const projected = await projectRail({
+    pass: {
+      read: async () => ({
+        rev: 1,
+        orders: [],
+        tasks: [],
+        records: [
+          {
+            space: "decision",
+            key: "esc-prose-1",
+            version: 1,
+            createdAt: 1000,
+            updatedAt: 1000,
+            data: {
+              kind: "human_decision",
+              status: "pending",
+              stationId: "lazysail",
+              orderId: "lazysail-cove-crosswind",
+              question: "Should we widen the cove channel?",
+              summary: "Should we widen the cove channel?",
+              reason: "Cook needs confirmation before editing harbor geometry",
+            },
+          },
+          {
+            space: "decision",
+            key: "esc-prose-2",
+            version: 1,
+            createdAt: 1100,
+            updatedAt: 1100,
+            data: {
+              kind: "human_decision",
+              status: "pending",
+              stationId: "lazysail",
+              orderId: "lazysail-cove-crosswind",
+              summary: "Which target branch?",
+              reason: "Need target branch",
+            },
+          },
+          {
+            space: "decision",
+            key: "esc-secret-3",
+            version: 1,
+            createdAt: 1200,
+            updatedAt: 1200,
+            data: {
+              kind: "human_decision",
+              status: "pending",
+              stationId: "lazysail",
+              orderId: "lazysail-cove-crosswind",
+              summary: "Token issue",
+              reason: "sk-live-secret-token-1234567890",
+            },
+          },
+        ],
+      }),
+    },
+    now: 2000,
+    profile: "home",
+    stations: [{ id: "lazysail", capacity: 1 }],
+  })
+
+  assert.equal(projected.decisions.length, 3)
+  assert.equal(projected.decisions[0].question, "Should we widen the cove channel?")
+  assert.equal(projected.decisions[0].reason, null)
+  assert.equal(projected.decisions[1].question, "Which target branch?")
+  assert.equal(projected.decisions[1].reason, null)
+  assert.equal(projected.decisions[2].question, "Token issue")
+  assert.equal(projected.decisions[2].reason, "redacted_reason")
+})

@@ -885,3 +885,62 @@ test("stale-attempt guard blocks auto-recover if task changed, and non-local wor
   assert.equal(missingTaskId.reason, "missing_approved_task_id")
   assert.equal((await k.pass.read()).orders[0].nodes[0].state, "reserved")
 })
+
+test("pass_recover action 'answer' delivers answer to bound order session and pass_status returns escalation question/summary", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o1", nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Need branch choice" }] },
+    head,
+  )
+  await k.tick()
+
+  const { escalateDecision } = await import("../../src/host/supervisor.js")
+  const esc = await escalateDecision({
+    pass: k.pass,
+    state: k.state,
+    now: k.now,
+    stationId: "demo",
+    orderId: "o1",
+    nodeId: "n1",
+    kind: "human_decision",
+    reason: "merge_policy",
+    summary: "Should I target main or staging?",
+    dedupeKey: "hdec:o1:n1",
+  })
+  assert.equal(esc.ok, true)
+
+  const statusRes = await k.invoke("pass_status", {}, { agent: HEAD_AGENT_ID, sessionID: head })
+  const dec = statusRes.pendingDecisions.find((d) => d.id === esc.decisionId)
+  assert.ok(dec, "expected pending decision in pass_status")
+  assert.equal(dec.question, "Should I target main or staging?")
+  assert.equal(dec.summary, "Should I target main or staging?")
+  assert.equal(dec.orderId, "o1")
+  assert.equal(dec.nodeId, "n1")
+  assert.equal(dec.stationId, "demo")
+
+  const answerText = "Target main and keep PR small"
+  const answerRes = await k.invoke(
+    "pass_recover",
+    { action: "answer", decisionId: esc.decisionId, answer: answerText },
+    { agent: HEAD_AGENT_ID, sessionID: head },
+  )
+  assert.equal(answerRes.ok, true)
+
+  await drainHeadNotifications({ ctx: k.ctx, pass: k.pass, state: k.state, now: k.now })
+
+  const snap = await k.pass.read()
+  const orderNotif = snap.records.find(
+    (r) => r.space === NOTIFY_SPACE && r.data.recipient === "order" && r.data.orderId === "o1",
+  )
+  assert.ok(orderNotif, "expected order notification record")
+  assert.equal(orderNotif.data.status, "delivered")
+  assert.equal(orderNotif.data.answer, answerText)
+
+  const supNotif = snap.records.find(
+    (r) => r.space === NOTIFY_SPACE && r.key === `supervisor:decision:${esc.decisionId}:answered`,
+  )
+  assert.ok(supNotif, "expected supervisor notification record")
+  assert.equal("answer" in supNotif.data, false)
+  assert.equal(JSON.stringify(supNotif.data).includes(answerText), false)
+})

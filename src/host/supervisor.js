@@ -358,6 +358,7 @@ export async function escalateDecision({
     nodeId: nodeId ?? null,
     taskId: taskId ?? null,
     stationId: stationId ?? null,
+    question: safeSummary || safeReason,
     reason: safeReason,
     summary: safeSummary,
     origin: resolvedOrigin

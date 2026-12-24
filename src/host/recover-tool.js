@@ -2,7 +2,7 @@ import { attemptKey, bindingKey } from "../pass/validate.js"
 import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
-import { SUPERVISOR_RECIPIENT, enqueueNotifyEvent } from "./notifications.js"
+import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, enqueueNotifyEvent } from "./notifications.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
 const IDLE_WAIT_MS = 1_500
@@ -210,6 +210,22 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         reason: "answered",
         recipient: SUPERVISOR_RECIPIENT,
       }).catch(() => {})
+      if (orderId) {
+        const answerText = typeof answer === "string" ? answer : JSON.stringify(answer)
+        await enqueueNotifyEvent({
+          pass,
+          now,
+          eventKey: `order:decision:${decisionId}:answered`,
+          orderId,
+          nodeId,
+          taskId,
+          stationId,
+          kind: "human_decision_answered",
+          reason: "answered",
+          recipient: ORDER_RECIPIENT,
+          answer: answerText,
+        }).catch(() => {})
+      }
     }
     return {
       ok: true,
