@@ -55,12 +55,24 @@ const REDACTED_ERROR_CODES = new Set([
 
 const TRANSIENT_NET_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"])
 const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
-const RATE_LIMIT_TEXT_RE = /\b(?:secondary[\s-]+)?rate[\s-]*limit(?:ed|\s+exceeded)?\b|\bapi rate limit exceeded\b|\bexceeded a secondary rate limit\b|\babuse detection mechanism\b/i
+const RATE_LIMIT_TEXT_RE = /\b(?:api\s+rate\s+limit\s+exceeded|secondary\s+rate\s+limit|exceeded\s+(?:a\s+|the\s+)?(?:primary\s+|secondary\s+)?rate\s+limit|rate\s+limit\s+exceeded|abuse\s+detection\s+mechanism)\b/i
 const HTTP_403_TEXT_RE = /\bhttp\s*403\b|\bstatus[:\s]+403\b|\b403\s+forbidden\b/i
+const SIGNED_NUMBER_RE = /^[+-]?\d+(?:\.\d+)?$/
 
 export function clampRetryAfterMs(value) {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return null
   return Math.min(MAX_RETRY_AFTER_MS, Math.ceil(value))
+}
+
+function isValidRetryAfterHeader(value) {
+  if (value === undefined || value === null) return false
+  const raw = String(value).trim()
+  if (!raw) return false
+  if (SIGNED_NUMBER_RE.test(raw)) {
+    const secs = Number(raw)
+    return Number.isFinite(secs) && secs > 0
+  }
+  return Number.isFinite(Date.parse(raw))
 }
 
 function readHeaderFrom(headers, targetLower) {
@@ -86,8 +98,9 @@ function getHeader(error, name) {
 }
 
 function errorText(error) {
+  // Never inspect stdout: partial gh stdout can contain untrusted issue/PR prose.
   const parts = []
-  for (const field of ["message", "stderr", "stdout"]) {
+  for (const field of ["message", "stderr"]) {
     const val = error?.[field]
     if (typeof val === "string" && val.length > 0) {
       parts.push(val)
@@ -98,7 +111,7 @@ function errorText(error) {
   return parts.join("\n")
 }
 
-function normalizeStatusNumber(error) {
+export function normalizeStatusNumber(error) {
   const raw = error?.status ?? error?.statusCode ?? error?.response?.status
   return Number.isInteger(raw) ? raw : null
 }
@@ -111,9 +124,12 @@ export function extractRetryAfterMs(error, nowMs = Date.now()) {
   const retryAfter = getHeader(error, "retry-after")
   if (retryAfter !== undefined) {
     const raw = String(retryAfter).trim()
-    if (/^\d+(?:\.\d+)?$/.test(raw)) {
-      const clamped = clampRetryAfterMs(Number(raw) * 1000)
-      if (clamped !== null) return clamped
+    if (SIGNED_NUMBER_RE.test(raw)) {
+      const secs = Number(raw)
+      if (Number.isFinite(secs) && secs > 0) {
+        const clamped = clampRetryAfterMs(secs * 1000)
+        if (clamped !== null) return clamped
+      }
     } else if (raw.length > 0) {
       const parsed = Date.parse(raw)
       if (Number.isFinite(parsed)) {
@@ -137,8 +153,8 @@ export function extractRetryAfterMs(error, nowMs = Date.now()) {
 
 export function isGitHubRateLimitError(error) {
   const status = normalizeStatusNumber(error)
-  // HTTP 401 is always an authentication failure, never a rate limit.
-  if (status === 401) return false
+  // HTTP 401 and explicit auth failures are never rate limits.
+  if (status === 401 || error?.authFailure === true) return false
   if (status === 429 || error?.rateLimited === true || error?.code === "rate_limited" || error?.status === "rate_limited") {
     return true
   }
@@ -146,8 +162,7 @@ export function isGitHubRateLimitError(error) {
   const text = errorText(error)
   const remaining = getHeader(error, "x-ratelimit-remaining")
   const remainingZero = remaining !== undefined && String(remaining).trim() === "0"
-  const retryAfter = getHeader(error, "retry-after")
-  const hasRetryAfter = retryAfter !== undefined && String(retryAfter).trim().length > 0
+  const hasRetryAfter = isValidRetryAfterHeader(getHeader(error, "retry-after"))
   const hasRateLimitPhrase = RATE_LIMIT_TEXT_RE.test(text)
 
   if (status === 403 || (status === null && HTTP_403_TEXT_RE.test(text))) {
@@ -183,12 +198,13 @@ export function classifyBacklogError(error, opts = {}) {
   const nowMs = opts?.now ?? Date.now()
   if (error?.code && REDACTED_ERROR_CODES.has(error.code) && error.message === error.code) {
     const clamped = clampRetryAfterMs(error.retryAfterMs)
-    if (clamped !== null && error.retryAfterMs !== clamped) {
+    const hasRetryProp = error.retryAfterMs !== undefined
+    if ((clamped !== null && error.retryAfterMs !== clamped) || (hasRetryProp && clamped === null)) {
       return createBacklogError(error.code, {
         status: error.status,
         authFailure: error.authFailure,
         transient: error.transient,
-        retryAfterMs: clamped,
+        retryAfterMs: clamped ?? undefined,
       })
     }
     return error
@@ -198,9 +214,9 @@ export function classifyBacklogError(error, opts = {}) {
   const msg = errorText(error)
   const retryAfterMs = extractRetryAfterMs(error, nowMs) ?? undefined
 
-  if (status === 401) {
+  if (status === 401 || error?.authFailure === true) {
     return createBacklogError("auth_failure", {
-      status: 401,
+      status: status === 403 ? 403 : 401,
       authFailure: true,
       transient: false,
     })
@@ -213,9 +229,9 @@ export function classifyBacklogError(error, opts = {}) {
       retryAfterMs,
     })
   }
-  if (status === 403 || error?.authFailure === true) {
+  if (status === 403) {
     return createBacklogError("auth_failure", {
-      status: status === 403 ? 403 : 401,
+      status: 403,
       authFailure: true,
       transient: false,
     })
@@ -920,13 +936,10 @@ function findOtherOrderWithSource(snap, source, excludeOrderId) {
   return null
 }
 
-function isTaskLiveOrUncertain(task, nowMs) {
+function isTaskLiveOrUncertain(task) {
   if (!task) return false
-  if (task.state === "sent" || task.state === "uncertain") return true
-  if (task.state === "leased") {
-    return typeof task.until === "number" && task.until > nowMs
-  }
-  return false
+  // Treat leased (even if expired), sent, and uncertain as live/uncertain because Pass submit is un-fenced.
+  return task.state === "leased" || task.state === "sent" || task.state === "uncertain"
 }
 
 async function promotePendingHandoff({ pass, key, version, data, ts }) {
@@ -986,6 +999,16 @@ export async function reconcilePendingBacklogHandoff({
     }
   }
 
+  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
+    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+  }
+  if (lockTaskId) {
+    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
+    if (isTaskLiveOrUncertain(task)) {
+      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+    }
+  }
+
   const other = source ? findOtherOrderWithSource(snap, source, orderId) : null
   if (other) {
     const res = await pass.apply({
@@ -1030,16 +1053,6 @@ export async function reconcilePendingBacklogHandoff({
       orderId,
       source,
       lockTaskId,
-    }
-  }
-
-  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
-    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
-  }
-  if (lockTaskId) {
-    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
-    if (isTaskLiveOrUncertain(task, ts)) {
-      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
     }
   }
 
@@ -1443,7 +1456,7 @@ export async function runBacklogJob({
           at: ts,
           status: "error",
           reason: "rollback_failed",
-          orderId: submitRes?.code === "conflict" ? null : orderId,
+          orderId: null,
           source: candidate.source,
           issueNumber: candidate.issueNumber,
           skips: scan.skips,

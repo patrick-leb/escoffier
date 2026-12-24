@@ -1196,6 +1196,12 @@ test("true HTTP 403 auth failures and HTTP 401 (even with rate-limit text) remai
     { name: "Plain 403", err: Object.assign(new Error("Forbidden"), { status: 403 }) },
     { name: "403 with non-zero remaining", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "x-ratelimit-remaining": "4999" } }) },
     { name: "403 explicit authFailure without rate-limit signal", err: Object.assign(new Error("Forbidden"), { status: 403, authFailure: true }) },
+    { name: "403 explicit authFailure WITH rate-limit text", err: Object.assign(new Error("API rate limit exceeded"), { status: 403, authFailure: true }) },
+    { name: "403 untrusted stdout with rate-limit text", err: Object.assign(new Error("Forbidden"), { status: 403, stdout: "API rate limit exceeded" }) },
+    { name: "403 generic SAML rate limit phrase", err: Object.assign(new Error("SAML SSO required for rate limit endpoint"), { status: 403 }) },
+    { name: "403 retry-after 0", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": "0" } }) },
+    { name: "403 retry-after negative", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": "-5" } }) },
+    { name: "403 retry-after garbage", err: Object.assign(new Error("Forbidden"), { status: 403, headers: { "retry-after": "not-a-date" } }) },
     { name: "401 even with rate limit text and rateLimited flag", err: Object.assign(new Error("API rate limit exceeded"), { status: 401, rateLimited: true, headers: { "x-ratelimit-remaining": "0", "retry-after": "60" } }) },
   ]
 
@@ -1207,8 +1213,19 @@ test("true HTTP 403 auth failures and HTTP 401 (even with rate-limit text) remai
     assert.equal(classified.transient, false, tc.name)
   }
 
-  // Worker pauses on true 403 auth failure and on 401 with rate-limit text
-  for (const [idx, err] of [authCases[0].err, authCases[6].err].entries()) {
+  // Worker pauses on true 403 auth failure, 403 with transient:true / authFailure:false (no rate-limit signal),
+  // 403 with stdout-only rate limit text, 403 with authFailure:true + rate limit text, and 401 with rate-limit text
+  const workerPauseErrors = [
+    authCases[0].err,
+    authCases[6].err,
+    authCases[7].err,
+    authCases[8].err,
+    authCases[10].err,
+    authCases[12].err,
+    Object.assign(new Error("Forbidden"), { status: 403, transient: true }),
+    Object.assign(new Error("Forbidden"), { status: 403, authFailure: false }),
+  ]
+  for (const [idx, err] of workerPauseErrors.entries()) {
     const { pass, policy, sb } = await createPassFixture(t)
     const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
     await pass.apply({
@@ -1230,6 +1247,16 @@ test("true HTTP 403 auth failures and HTTP 401 (even with rate-limit text) remai
     const snap = await pass.read()
     assert.equal(snap.records.find((r) => r.space === "schedule" && r.key === JOB_ID).data.paused, true)
     assert.equal(snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`).data.status, "paused_auth_failure")
+  }
+
+  // Pre-classified redacted error with invalid retryAfterMs drops retryAfterMs cleanly
+  for (const badRetry of [-1, 0, Number.NaN, Number.POSITIVE_INFINITY]) {
+    const pre = Object.assign(new Error("rate_limited"), {
+      code: "rate_limited", status: 429, transient: true, authFailure: false, retryAfterMs: badRetry,
+    })
+    const sanitized = classifyBacklogError(pre, { now: NOW })
+    assert.equal(sanitized.code, "rate_limited")
+    assert.equal(sanitized.retryAfterMs, undefined)
   }
 })
 
@@ -1375,17 +1402,28 @@ test("fault injection: rollback_failed leaves pending_submit, defers while live/
   assert.deepEqual(failRes, { ok: false, reason: "rollback_failed" })
   let snap = await pass.read()
   assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  // Non-conflict rollback_failed must NOT retain unsubmitted orderId in backlog_history.
+  const histAfterRbFail = snap.records.find((r) => r.space === BACKLOG_HISTORY_SPACE && r.key === JOB_ID)
+  assert.equal(histAfterRbFail.data.entries.at(-1).reason, "rollback_failed")
+  assert.equal(histAfterRbFail.data.entries.at(-1).orderId, null)
 
-  // While owning task is still leased with until > now(), reconciliation FAILS CLOSED and keeps pending_submit!
+  // While owning task is leased (even after expiry!), reconciliation FAILS CLOSED and keeps pending_submit!
   await pass.apply({ type: "enqueue", id: "enq-live", now: NOW, taskId: "job:live-owner", kind: "job", target: JOB_ID, payload: { runId: "r-rb2" }, due: NOW })
   const leased = await pass.apply({ type: "lease", id: "lease-live", now: NOW, kind: "job", target: JOB_ID, worker: "w-live", ttl: 60_000 })
   assert.equal(leased.ok, true)
   const deferred = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 1000 })
   assert.equal(deferred.action, "deferred_live_task")
+  const deferredExpired = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 120_000 })
+  assert.equal(deferredExpired.action, "deferred_live_task")
   snap = await pass.read()
   assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
 
-  // Once lease expires (or task finishes/pending), reconciliation transitions pending_submit -> submit_failed
+  // Once task settles failed before lease expiry (or pending retry), reconciliation transitions pending_submit -> submit_failed
+  const settled = await pass.apply({
+    type: "settle", id: "settle-live-owner", now: NOW + 30_000,
+    taskId: "job:live-owner", fence: leased.value.fence, state: "failed", due: null, result: { reason: "rollback_failed" },
+  })
+  assert.equal(settled.ok, true)
   const recovered = await reconcilePendingBacklogRecords({ pass, now: () => NOW + 120_000 })
   assert.equal(recovered.length, 1)
   assert.equal(recovered[0].action, "submit_failed")
@@ -1403,6 +1441,95 @@ test("fault injection: rollback_failed leaves pending_submit, defers while live/
   assert.equal(retryRes.ok, true)
   assert.equal(retryRes.status, "dispatched")
   assert.equal(retryRes.orderId, orderId)
+})
+
+test("full worker.tick() fails closed on expired-lease pending_submit and keeps lock active", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const orderId = makeBacklogOrderId(JOB_ID, 126)
+
+  await pass.apply({ type: "enqueue", id: "enq-exp", now: NOW, taskId: "job:exp", kind: "job", target: JOB_ID, payload: { runId: "r-exp" }, due: NOW })
+  const leased = await pass.apply({ type: "lease", id: "lease-exp", now: NOW, kind: "job", target: JOB_ID, worker: "w-dead", ttl: 60_000 })
+  assert.equal(leased.ok, true)
+  await pass.apply({
+    type: "put", id: "lock-exp", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+    data: { active: true, jobId: JOB_ID, taskId: "job:exp", runId: "r-exp", state: "running" },
+  })
+  await pass.apply({
+    type: "put", id: "bl-exp", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+    data: {
+      jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-exp",
+      orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+      source: `github:${REPO}#126`, issueNumber: 126,
+      state: "pending_submit", lockTaskId: "job:exp",
+    },
+  })
+
+  // At NOW + 120_000, recoverAndReconcile marks the expired lease uncertain, and releaseBacklogLocks MUST keep pending_submit + lock active.
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW + 120_000, kitchenHome: sb.kitchenHome, workerId: "w-rec",
+    deps: { disableTimer: true },
+  })
+  await worker.tick()
+  const snap = await pass.read()
+  assert.equal(snap.tasks.find((task) => task.id === "job:exp").state, "uncertain")
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+})
+
+test("reconcilePendingBacklogHandoff defers otherOrder while lockTaskId is live, and releaseBacklogLocks skips null lockTaskId", async (t) => {
+  // 1. otherOrder exists while lockTaskId is live/leased -> deferred_live_task (must NOT release lock)
+  {
+    const { pass } = await createPassFixture(t)
+    const orderId = makeBacklogOrderId(JOB_ID, 127)
+    await pass.apply({ type: "enqueue", id: "enq-other-live", now: NOW, taskId: "job:other-live", kind: "job", target: JOB_ID, payload: { runId: "r-ol" }, due: NOW })
+    await pass.apply({ type: "lease", id: "lease-other-live", now: NOW, kind: "job", target: JOB_ID, worker: "w-ol", ttl: 60_000 })
+    await pass.apply({
+      type: "submit", id: "submit:other-127", now: NOW,
+      order: { id: "other-127", nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#127`, after: [], brief: "other" }] },
+    })
+    await pass.apply({
+      type: "put", id: "bl-ol", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+      data: {
+        jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-ol",
+        orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+        source: `github:${REPO}#127`, issueNumber: 127,
+        state: "pending_submit", lockTaskId: "job:other-live",
+      },
+    })
+    const res = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 1000 })
+    assert.equal(res.action, "deferred_live_task")
+    const snap = await pass.read()
+    assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "pending_submit")
+  }
+
+  // 2. releaseBacklogLocks does NOT unlock an active jobrun when pending_submit had lockTaskId: null
+  {
+    const { pass, policy, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+    const orderId = makeBacklogOrderId(JOB_ID, 128)
+    await pass.apply({
+      type: "put", id: "lock-unrelated", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+      data: { active: true, jobId: JOB_ID, taskId: "job:unrelated", runId: "r-unrel", state: "running" },
+    })
+    await pass.apply({
+      type: "put", id: "bl-nolock", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+      data: {
+        jobId: JOB_ID, stationId: STATION_ID, repo: REPO, runId: "r-nolock",
+        orderId, nodeId: "n1", submitId: `submit:${orderId}`,
+        source: `github:${REPO}#128`, issueNumber: 128,
+        state: "pending_submit", lockTaskId: null,
+      },
+    })
+    const worker = createWorker({
+      ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-nolock",
+      deps: { disableTimer: true },
+    })
+    await worker.tick()
+    const snap = await pass.read()
+    assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "submit_failed")
+    assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  }
 })
 
 test("fault injection: submit conflict reconciles matching landed order and clears colliding foreign orderId", async (t) => {

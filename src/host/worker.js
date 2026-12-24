@@ -21,6 +21,7 @@ import {
   MAX_RETRY_AFTER_MS,
   extractRetryAfterMs,
   isGitHubRateLimitError,
+  normalizeStatusNumber,
   reconcilePendingBacklogRecords,
 } from "./backlog.js"
 
@@ -915,13 +916,9 @@ export function createWorker({
       await clearActiveJobLock(activeLockRecord, "done")
       return { ok: true, state: "done", outcome }
     } catch (err) {
-      const status = err?.status ?? err?.code
+      const status = normalizeStatusNumber(err) ?? err?.status ?? err?.code
       const rateLimited = isGitHubRateLimitError(err)
-      const isAuthError =
-        !rateLimited &&
-        (status === 401 ||
-          (status === 403 && err?.authFailure !== false && err?.transient !== true) ||
-          err?.authFailure === true)
+      const isAuthError = !rateLimited && (status === 401 || status === 403 || err?.authFailure === true)
       const isTransient =
         !isAuthError &&
         (rateLimited ||
@@ -1265,9 +1262,10 @@ export function createWorker({
       let adoptedFromBacklog = false
 
       if (recOutcome && (recOutcome.action === "submit_failed" || recOutcome.action === "already_tracked")) {
-        const matchesIntentTask = !recOutcome.lockTaskId || rec.data.taskId === recOutcome.lockTaskId
+        const matchesIntentTask = Boolean(recOutcome.lockTaskId && rec.data.taskId === recOutcome.lockTaskId)
+        const checkOrderId = orderId ?? recOutcome.orderId ?? null
         const matchesIntentOrder = !orderId || (recOutcome.orderId && orderId === recOutcome.orderId)
-        const orderStillPresent = orderId ? Boolean(getOrderNode(snap, orderId, nodeId)) : false
+        const orderStillPresent = checkOrderId ? Boolean(getOrderNode(snap, checkOrderId, nodeId)) : false
         if (matchesIntentTask && matchesIntentOrder && !orderStillPresent) {
           const ts = now()
           const unlockRes = await pass.apply({
