@@ -1,4 +1,5 @@
 import { runDriftJob } from "../product/drift-job.js"
+import { runBacklogJob } from "./backlog.js"
 import { HEAD_AGENT_ID, digestObject, sha256Hex } from "./constants.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
@@ -158,10 +159,15 @@ async function drift({ pass, product, policy, stations, now, job }, binding) {
   return { status: result.status, proposals: result.proposals.length }
 }
 
+async function backlog(args, binding) {
+  requireScope(args.policy.profile === "home" && typeof binding?.gh === "function")
+  return runBacklogJob({ ...args, binding })
+}
+
 export function bindProviders({ ctx, state, providers }) {
   const handlers = Object.create(null)
   const builtins = new Map([
-    ["github", github], ["forge", forge], ["drift", drift],
+    ["github", github], ["github-backlog", backlog], ["forge", forge], ["drift", drift],
     ["briefing", args => briefing(args, text => notifyHead(ctx, state, providers.headSessionID, text))],
   ])
   const { policy } = state
@@ -170,7 +176,8 @@ export function bindProviders({ ctx, state, providers }) {
         !stations.every(id => policy.activeLocalStationIds.has(id))) continue
     const binding = providers.jobs[job.id]
     const run = builtins.get(binding?.handler)
-    if (!run || (run === github && policy.profile !== "home")) continue
+    if (!run || ((run === github || run === backlog) && policy.profile !== "home") ||
+        (run === backlog && typeof binding?.gh !== "function")) continue
     handlers[job.id] = async args => {
       try {
         return await run(args, binding)

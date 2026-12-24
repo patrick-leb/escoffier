@@ -21,6 +21,7 @@ Escoffier is designed to answer three questions across projects: **Who owns this
 | See how finished, failed or blocked orders wake Head Chef | [Automatic notifications](docs/notifications.md) |
 | Approve one proposal from a separate signing device | [Offline approval cookbook](docs/approvals.md) |
 | Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
+| Run opt-in deterministic GitHub backlog intake with atomic Pass handoff | [Backlog scheduler](docs/backlog-scheduler.md) |
 | Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
 | Register a local repo from Home Head Chef | [Conversational onboarding](docs/tools.md#register-a-project) |
 | Review provider access and merge gates | [Safety boundaries](docs/safety.md) |

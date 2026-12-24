@@ -840,6 +840,13 @@ export function createWorker({
         product,
         policy,
         now,
+        kitchenHome,
+        readBoard: deps.readBoard,
+        activeLock: {
+          key: activeLockRecord.key,
+          version: activeLockRecord.version,
+          taskId: activeLockRecord.data.taskId,
+        },
       })
 
       // Reject handler returning explicit ok:false (never record lastSuccess or settle done!)
@@ -876,6 +883,29 @@ export function createWorker({
         result: safeResult,
       })
       await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
+      if (safeResult.keepLock === true && typeof safeResult.orderId === "string" && safeResult.orderId.length > 0) {
+        const ts = now()
+        const lockHandoffRes = await pass.apply({
+          type: "put",
+          id: `jobrun:handoff:${activeLockRecord.key}:${activeLockRecord.version}:${safeResult.orderId}`,
+          now: ts,
+          space: "jobrun",
+          key: activeLockRecord.key,
+          version: activeLockRecord.version,
+          data: {
+            ...activeLockRecord.data,
+            active: true,
+            state: "awaiting_terminal_release",
+            handedOffOrderId: safeResult.orderId,
+            handedOffNodeId: typeof safeResult.nodeId === "string" ? safeResult.nodeId : "n1",
+            handedOffSource: typeof safeResult.source === "string" ? safeResult.source : null,
+          },
+        })
+        if (!lockHandoffRes?.ok) {
+          await recordHealth(`job:${job.id}`, "lock_handoff_unrecorded", "jobrun_handoff_update_failed")
+        }
+        return { ok: true, state: "done", lockHeld: true, outcome }
+      }
       await clearActiveJobLock(activeLockRecord, "done")
       return { ok: true, state: "done", outcome }
     } catch (err) {
@@ -1188,15 +1218,128 @@ export function createWorker({
     return { released, preserved }
   }
 
+  async function releaseBacklogLocks() {
+    const policy = getPolicy()
+    if (!pass || !policy?.ok) return []
+    const snap = await pass.read()
+    const released = []
+    const reportOnce = async (component, status, detail) => {
+      const existing = findRecord(snap, "health", component)
+      if (existing?.data?.status === status && existing?.data?.detail === detail) return
+      await recordHealth(component, status, detail)
+    }
+    for (const rec of snap.records) {
+      if (rec.space !== "jobrun" || rec.data?.active !== true) continue
+      const backlogRec = findRecord(snap, "backlog", rec.key)
+      let orderId = typeof rec.data.handedOffOrderId === "string" && rec.data.handedOffOrderId.length > 0
+        ? rec.data.handedOffOrderId
+        : null
+      let nodeId = typeof rec.data.handedOffNodeId === "string" ? rec.data.handedOffNodeId : "n1"
+      let source = typeof rec.data.handedOffSource === "string" ? rec.data.handedOffSource : null
+      let adoptedFromBacklog = false
+
+      if (!orderId) {
+        if (
+          backlogRec?.data?.lockTaskId &&
+          backlogRec.data.lockTaskId === rec.data.taskId &&
+          typeof backlogRec.data.orderId === "string" &&
+          backlogRec.data.orderId.length > 0
+        ) {
+          orderId = backlogRec.data.orderId
+          nodeId = typeof backlogRec.data.nodeId === "string" ? backlogRec.data.nodeId : "n1"
+          source = typeof backlogRec.data.source === "string" ? backlogRec.data.source : null
+          adoptedFromBacklog = true
+        } else {
+          const task = snap.tasks.find((t) => t.id === rec.data.taskId)
+          if (task && (task.state === "done" || task.state === "failed")) {
+            await reportOnce(`job:${rec.key}`, "lock_orphaned", "active_lock_without_handoff")
+          }
+          continue
+        }
+      }
+
+      const found = getOrderNode(snap, orderId, nodeId)
+      if (!found) {
+        // Fail closed: never auto-unlock when the handed-off order/node is missing.
+        await reportOnce(`job:${rec.key}`, "lock_missing_order", "handed_off_order_missing")
+        continue
+      }
+      const isTerminalReleased = (found.node.state === "done" || found.node.state === "failed") && !found.node.held
+      if (!isTerminalReleased) {
+        if (adoptedFromBacklog) {
+          await pass.apply({
+            type: "put",
+            id: `jobrun:adopt:${rec.key}:${rec.version}:${orderId}`,
+            now: now(),
+            space: "jobrun",
+            key: rec.key,
+            version: rec.version,
+            data: {
+              ...rec.data,
+              active: true,
+              state: "awaiting_terminal_release",
+              handedOffOrderId: orderId,
+              handedOffNodeId: nodeId,
+              handedOffSource: source,
+            },
+          })
+        }
+        continue
+      }
+      const finalStatus = found.node.state
+      const ts = now()
+      const res = await pass.apply({
+        type: "put",
+        id: `jobrun:unlock:${rec.key}:${rec.version}:${finalStatus}`,
+        now: ts,
+        space: "jobrun",
+        key: rec.key,
+        version: rec.version,
+        data: {
+          ...rec.data,
+          active: false,
+          state: finalStatus,
+          handedOffOrderId: orderId,
+          handedOffNodeId: nodeId,
+          handedOffSource: source,
+          finishedAt: ts,
+          status: finalStatus,
+          error: null,
+        },
+      })
+      if (res.ok) {
+        if (backlogRec?.data?.orderId === orderId && backlogRec.data.state === "active") {
+          await pass.apply({
+            type: "put",
+            id: `backlog:done:${rec.key}:${backlogRec.version}:${finalStatus}`,
+            now: ts,
+            space: "backlog",
+            key: rec.key,
+            version: backlogRec.version,
+            data: { ...backlogRec.data, state: finalStatus, finishedAt: ts },
+          }).catch(() => {})
+        }
+        released.push({ jobId: rec.key, orderId, nodeId, status: finalStatus })
+      }
+    }
+    return released
+  }
+
   /**
    * Stations only work while OpenCode has their project loaded, and a server restart unloads them.
-   * From HQ, load every station that holds a slot, then tell its worker to look now.
+   * From HQ, load every station that holds a slot or has an active unpaused scheduled job, then tell its worker to look now.
    */
   async function wakeStations() {
     const policy = getPolicy()
     if (stopped || !pass || !policy?.ok || !policy.isHeadLocation) return
-    const held = (await pass.read()).orders.flatMap((o) => o.nodes).filter((n) => n.held)
+    const snap = await pass.read()
+    const held = snap.orders.flatMap((o) => o.nodes).filter((n) => n.held)
     const roots = new Set(held.map((n) => policy.stationsById.get(n.station)?.root))
+    for (const entry of policy.jobs ?? []) {
+      const schedRec = findRecord(snap, "schedule", entry.job.id)
+      const paused = typeof schedRec?.data?.paused === "boolean" ? schedRec.data.paused : entry.job.paused
+      if (!paused && entry.root) roots.add(entry.root)
+    }
     for (const root of roots) {
       if (!root || root === policy.canonicalDir) continue
       try {
@@ -1224,6 +1367,7 @@ export function createWorker({
     inFlight = (async () => {
       const recovery = await recoverAndReconcile()
       const releases = await releaseVerifiedTerminalHolds()
+      await releaseBacklogLocks()
       const admission = await admitWaitingNodes()
       const dispatches = await pumpStationDispatches()
       const notifications = await drainHeadNotifications({ ctx, pass, state, now })

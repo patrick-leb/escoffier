@@ -61,6 +61,49 @@ const PROGRESS_SCHEMA = closed({
   },
 })
 
+// Optional on the wire: older servers do not send it, and older clients ignore it.
+const AUTOMATION_SKIPS_SCHEMA = closed({
+  pull_request: { type: "integer", minimum: 0 },
+  assigned: { type: "integer", minimum: 0 },
+  label: { type: "integer", minimum: 0 },
+  too_new: { type: "integer", minimum: 0 },
+  already_tracked: { type: "integer", minimum: 0 },
+  suppressed: { type: "integer", minimum: 0 },
+  linked_pr: { type: "integer", minimum: 0 },
+})
+
+const AUTOMATIONS_SCHEMA = {
+  type: "array",
+  items: closed({
+    jobId: { type: "string", maxLength: 64 },
+    kind: { type: "string", enum: ["agent", "deterministic"] },
+    paused: { type: "boolean" },
+    nextDue: NULLABLE_NUMBER,
+    lastAttempt: NULLABLE_NUMBER,
+    lastSuccess: NULLABLE_NUMBER,
+    skipped: { type: "integer", minimum: 0 },
+    lastError: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    lockActive: { type: "boolean" },
+    lockState: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    activeOrderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    activeSource: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
+    history: {
+      type: "array",
+      maxItems: 20,
+      items: closed({
+        runId: { type: "string", maxLength: 160 },
+        at: { type: "number" },
+        status: { type: "string", maxLength: 64 },
+        reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+        orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+        source: { anyOf: [{ type: "string", maxLength: 200 }, { type: "null" }] },
+        issueNumber: { anyOf: [{ type: "integer", minimum: 1 }, { type: "null" }] },
+        skips: AUTOMATION_SKIPS_SCHEMA,
+      }),
+    },
+  }),
+}
+
 const ERROR_SCHEMA = {
   type: "object",
   properties: {
@@ -242,6 +285,7 @@ export const RailRpc = Rpc.define({
               additionalProperties: false,
             },
           },
+          automations: AUTOMATIONS_SCHEMA,
         },
         required: ["asOf", "settings", "counts", "total", "cards", "stations"],
         additionalProperties: false,
