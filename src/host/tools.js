@@ -106,6 +106,10 @@ export function validateOrderAgainstPolicy(order, policy) {
     if (typeof node.brief !== "string" || node.brief.trim().length === 0) {
       return { ok: false, reason: "invalid_node_brief", nodeId: node.id }
     }
+    const brief = clampString(node.brief, Infinity)
+    if (brief.length > MAX_BRIEF_LEN) {
+      return { ok: false, reason: "brief_too_long", nodeId: node.id, limit: MAX_BRIEF_LEN, length: brief.length }
+    }
 
     nodeIds.add(node.id)
     sources.add(node.source)
@@ -114,7 +118,7 @@ export function validateOrderAgainstPolicy(order, policy) {
       station: node.station,
       source: node.source,
       after: [...node.after],
-      brief: clampString(node.brief, MAX_BRIEF_LEN),
+      brief,
     })
   }
 
@@ -403,7 +407,7 @@ export async function registerTools({
                     station: { type: "string" },
                     source: { type: "string" },
                     after: { type: "array", items: { type: "string" } },
-                    brief: { type: "string" },
+                    brief: { type: "string", description: `The complete instructions, at most ${MAX_BRIEF_LEN} characters. Longer briefs are refused, never cut.` },
                   },
                   required: ["id", "station", "source", "after", "brief"],
                   additionalProperties: false,
@@ -416,7 +420,7 @@ export async function registerTools({
           product: { type: "string" },
           areas: { type: "array", items: { type: "string" } },
           orderId: { type: "string" },
-          brief: { type: "string" },
+          brief: { type: "string", description: `The complete instructions, at most ${MAX_BRIEF_LEN} characters. Longer briefs are refused, never cut.` },
           mode: {
             type: "string",
             enum: ["build", "report"],
@@ -478,7 +482,7 @@ export async function registerTools({
           if (input.mode !== "build" && input.mode !== "report") {
             return jsonContent({ ok: false, code: "invalid", reason: "mode_required", nextAction: "Set mode to build or report." })
           }
-          const brief = clampString(input.brief ?? `${input.product} (${input.areas.join(", ")})`, MAX_BRIEF_LEN)
+          const brief = input.brief ?? `${input.product} (${input.areas.join(", ")})`
           const stationToNodeId = new Map(routed.stations.map((st, idx) => [st, `n${idx + 1}`]))
           const depsByStation = new Map(routed.stations.map((st) => [st, []]))
           for (const [before, after] of routed.edges || []) {

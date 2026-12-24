@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
+import { MAX_BRIEF_LEN } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
 import { validateOrderAgainstPolicy } from "../../src/host/tools.js"
 import { openPass } from "../../src/pass/index.js"
@@ -38,10 +39,14 @@ test("a chat build is dispatched as build, finishes only on a verified PR, and h
       forgeRead: async () => observed,
     })
     const head = { agent: "head-chef", sessionID: "head-1" }
-    const route = { product: "Shop", areas: ["cart"], orderId: "Fix-Cart", brief: "Fix the empty cart" }
+    const route = { product: "Shop", areas: ["cart"], orderId: "Fix-Cart", brief: "漢".repeat(MAX_BRIEF_LEN - 3) + "END" }
 
     // The mode is never guessed.
     assert.equal((await ctx.__test.invokeTool("pass_plan", route, head)).reason, "mode_required")
+
+    // A brief is refused when too long, never cut.
+    const refused = await ctx.__test.invokeTool("pass_plan", { ...route, mode: "build", brief: `${route.brief}!` }, head)
+    assert.deepEqual([refused.ok, refused.reason, refused.limit], [false, "brief_too_long", MAX_BRIEF_LEN])
 
     const plan = await ctx.__test.invokeTool("pass_plan", { ...route, mode: "build" }, head)
     assert.deepEqual(plan.modes, [{ nodeId: "n1", station: "demo", mode: "build" }])
@@ -50,6 +55,7 @@ test("a chat build is dispatched as build, finishes only on a verified PR, and h
 
     const [prompt] = ctx.__test.prompts
     assert.match(prompt.text, /mode: direct-build/)
+    assert.ok(prompt.text.includes(`brief: ${route.brief}\n`))
     assert.match(prompt.text, /Never merge this PR/)
     assert.ok(prompt.text.includes(`"${TICKET}"`))
     assert.doesNotMatch(prompt.text, /Do not modify source files/)

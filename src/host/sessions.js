@@ -1,4 +1,4 @@
-import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
+import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
 import { safeRealpath } from "./policy.js"
 
 function findRecord(snapshot, space, key) {
@@ -231,7 +231,7 @@ export function buildStationDispatchPrompt({ task, stationReg }) {
     `station: ${stationReg.id}`,
     `source: ${source}`,
     `mode: ${reportOnly ? "direct-report-only" : build ? "direct-build" : "station-delivery"}`,
-    `brief: ${clampString(brief, 2000)}`,
+    `brief: ${clampString(brief, MAX_BRIEF_LEN)}`,
     ``,
     `Instructions:`,
     ...(task.id.includes("#")
