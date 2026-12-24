@@ -18,6 +18,7 @@ Escoffier is designed to answer three questions across projects: **Who owns this
 | Understand who can approve or change work | [Roles, decisions and handoffs](docs/flow.md) |
 | Compare Home and Work, review defaults or enable optional compaction | [Configuration reference](docs/configuration.md) |
 | Check tool inputs and interpret an order's status | [Conversation tools](docs/tools.md) |
+| See how finished, failed or blocked orders wake Head Chef | [Automatic notifications](docs/notifications.md) |
 | Approve one proposal from a separate signing device | [Offline approval cookbook](docs/approvals.md) |
 | Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
 | Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
