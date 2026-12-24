@@ -36,7 +36,7 @@ for (const [name, svc] of [["service.tick", service], ["service.due", { due: ser
       })
       const { worker, state } = cleanup.controller
       const at = async (iso) => { t = Date.parse(iso); await worker.tick() }
-      const events = async () => (await pass.read()).events.length
+      const events = async () => (await pass.read()).rev
 
       await worker.tick()
       await at("2026-01-05T09:01:00Z")

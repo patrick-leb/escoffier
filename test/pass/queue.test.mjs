@@ -5,10 +5,10 @@ import { fixture, settle, worker } from "./helpers.mjs"
 const job = {taskId: "job:1", kind: "job", target: "daily", due: 10, payload: {at: 10}}
 const lease = {...worker, kind: "job", target: "daily"}
 
-test("CAS, canonical replay before body and state checks, redacted events and JSON isolation", async t => {
+test("CAS, canonical replay before body and state checks, reads without events and JSON isolation", async t => {
   const {pass, run, reject} = await fixture(t)
   const put = {space: "custom-2", key: "x:y", version: 0, data: {x: 1, y: [2]}, id: "create"}
-  assert.deepEqual(await pass.read(), {rev: 0, orders: [], tasks: [], records: [], events: []})
+  assert.deepEqual(await pass.read(), {rev: 0, orders: [], tasks: [], records: []})
   const first = await run("put", put)
   put.data.x = first.data.x = 9
   const next = {...put, id: "next", now: 20}
@@ -20,10 +20,8 @@ test("CAS, canonical replay before body and state checks, redacted events and JS
   await reject("conflict", "put", {id: "create"})
   await reject("invalid", "put", {...put, now: 1.5})
   const snap = await pass.read()
-  assert.deepEqual(snap.events, [
-    {rev: 1, id: "create", type: "put", now: 10},
-    {rev: 2, id: "next", type: "put", now: 20},
-  ])
+  assert.equal(snap.rev, 2)
+  assert.equal("events" in snap, false)
   snap.records[0].data.x = 100
   assert.equal((await pass.read()).records[0].data.x, 9)
   for (const [space, key] of [["ticket", "demo:ABC-1"], ["decision", "proposal:1"]]) {

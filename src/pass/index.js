@@ -9,11 +9,12 @@ const decode = row => JSON.parse(row.body)
 const orders = db => db.prepare("SELECT body FROM orders ORDER BY rowid").all().map(decode)
 
 function snapshot(db) {
-  const events = db.prepare("SELECT rev,id,type,now FROM events ORDER BY rev").all().map(row => ({...row}))
+  // The event list is never trimmed, so read only its last revision.
+  const {rev} = db.prepare("SELECT max(rev) AS rev FROM events").get()
   const records = db.prepare("SELECT * FROM records ORDER BY rowid").all()
     .map(row => ({...row, data: JSON.parse(row.data)}))
   const tasks = db.prepare("SELECT body FROM tasks ORDER BY rowid").all().map(decode)
-  return {rev: events.at(-1)?.rev ?? 0, orders: orders(db), tasks, records, events}
+  return {rev: rev ?? 0, orders: orders(db), tasks, records}
 }
 
 // A pending proposal may bind a form and reach a final decision. Only the

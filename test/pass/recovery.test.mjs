@@ -69,6 +69,25 @@ test("processes racing to update a record or acquire a lease see a single winner
   assert.equal(snap.tasks[0].attempt, 1)
 })
 
+test("two connections see each other's writes at once; rev never goes back and replays survive", async t => {
+  const {pass: a, config} = await fixture(t)
+  const {pass: b} = await fixture(t, config)
+  const put = (id, version) => ({type: "put", id, now: 10, space: "cursor", key: "daily", version, data: {id}})
+  const first = await a.apply(put("w0", 0))
+  for (let i = 1; i < 6; i++) {
+    const [writer, reader] = i % 2 ? [b, a] : [a, b]
+    assert.equal((await writer.apply(put(`w${i}`, i))).ok, true)
+    const snap = await reader.read()
+    assert.deepEqual([snap.rev, snap.records[0].data.id], [i + 1, `w${i}`])
+    assert.deepEqual(await writer.read(), snap)
+  }
+  assert.deepEqual(await b.apply({...put("w0", 0), now: 99}), first)
+  assert.equal((await b.apply(put("late", 0))).code, "stale")
+  const {pass: reopened} = await fixture(t, config)
+  assert.equal((await reopened.read()).rev, 6)
+  assert.deepEqual(await reopened.read(), await a.read())
+})
+
 test("a failed audit insert rolls back both the task and its node", async t => {
   const {config, run, pass} = await fixture(t)
   await run("submit", order("o", node("n")))
