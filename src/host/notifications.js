@@ -1,4 +1,5 @@
 import {
+  FORGE_REPO_RE,
   HEAD_AGENT_ID,
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
@@ -38,9 +39,9 @@ function safeKeyPart(value, maxLen = 64) {
 function safeRef(ref) {
   if (!isPlainObject(ref)) return null
   if (ref.forge !== "github" && ref.forge !== "gitlab") return null
-  if (typeof ref.repo !== "string" || ref.repo.length === 0 || ref.repo.length > 200) return null
+  if (typeof ref.repo !== "string" || ref.repo.length === 0 || ref.repo.length > 200 || !FORGE_REPO_RE.test(ref.repo)) return null
   if (!Number.isInteger(ref.number) || ref.number < 1) return null
-  if (typeof ref.base !== "string" || ref.base.length === 0 || ref.base.length > 128) return null
+  if (typeof ref.base !== "string" || ref.base.length === 0 || ref.base.length > 128 || /[\s\p{Cc}\p{Cs}]/u.test(ref.base)) return null
   if (typeof ref.head !== "string" || !/^[0-9a-f]{7,64}$/i.test(ref.head)) return null
   return {
     forge: ref.forge,
@@ -51,7 +52,7 @@ function safeRef(ref) {
   }
 }
 
-function sourceMode(source) {
+export function sourceMode(source) {
   if (isDirectSource(source)) return "report"
   if (isBuildSource(source)) return "build"
   return "issue"
@@ -150,7 +151,8 @@ export function resolveOrderOrigin(snapshot, orderId, expectedProfile) {
     if (d.proposal?.profile !== expectedProfile) continue
     if (typeof d.sessionID !== "string" || d.sessionID.length === 0) continue
     const consumedAt = Number.isFinite(d.consumedAt) ? d.consumedAt : 0
-    if (!best || consumedAt > best.consumedAt || (consumedAt === best.consumedAt && rec.key > best.key)) {
+    // Pick the earliest consumed decision so a later duplicate-order submit failure cannot hijack origin.
+    if (!best || consumedAt < best.consumedAt || (consumedAt === best.consumedAt && rec.key < best.key)) {
       best = {
         key: rec.key,
         consumedAt,
@@ -559,8 +561,13 @@ export async function drainHeadNotifications({
       continue
     }
 
-    // Interrupted fallback prompt attempt: never double-prompt if delivery cannot be confirmed.
-    if (existingStatus === "sending" && existing.data.transport === "prompt") {
+    const useSynthetic = typeof ctx?.session?.synthetic === "function"
+
+    // Interrupted prompt attempt (or synthetic downgraded to prompt): never double-prompt if delivery cannot be confirmed.
+    if (
+      existingStatus === "sending" &&
+      (existing.data.transport === "prompt" || (existing.data.transport === "synthetic" && !useSynthetic))
+    ) {
       let messages = null
       try {
         const res = await ctx.session?.context?.({ sessionID: existing.data.sessionID ?? origin.sessionID })
@@ -572,14 +579,14 @@ export async function drainHeadNotifications({
         Array.isArray(messages) &&
         messages.some((m) => m?.metadata?.escoffierNotificationId === event.eventKey)
       if (confirmed) {
-        await persistNotify(existing, event, {
+        const delivered = await persistNotify(existing, event, {
           status: "delivered",
           deliveredAt: now(),
           recoveredFrom: "session_context_metadata",
           lastError: null,
           nextAttemptAt: null,
         })
-        stats.sent++
+        if (delivered.ok) stats.sent++
       } else {
         await persistNotify(existing, event, {
           status: "uncertain",
@@ -623,7 +630,6 @@ export async function drainHeadNotifications({
       continue
     }
 
-    const useSynthetic = typeof ctx?.session?.synthetic === "function"
     const hasPrompt = typeof ctx?.session?.prompt === "function"
     if (!useSynthetic && !hasPrompt) {
       await persistNotify(existing, event, {
@@ -688,13 +694,13 @@ export async function drainHeadNotifications({
           metadata,
         })
       }
-      await persistNotify(sending.record, event, {
+      const delivered = await persistNotify(sending.record, event, {
         status: "delivered",
         deliveredAt: now(),
         lastError: null,
         nextAttemptAt: null,
       })
-      stats.sent++
+      if (delivered.ok) stats.sent++
     } catch (err) {
       const errKind = classifyDeliveryError(err)
       const lastError = safeErrorText(err)

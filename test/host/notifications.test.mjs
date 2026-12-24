@@ -15,6 +15,7 @@ import {
   notificationMessageID,
   recordOrderOrigin,
   resolveOrderOrigin,
+  sourceMode,
 } from "../../src/host/notifications.js"
 import { openPass } from "../../src/pass/index.js"
 import * as product from "../../src/product/index.js"
@@ -912,4 +913,160 @@ test("drainHeadNotifications caps deliveries per tick to NOTIFY_MAX_PER_TICK and
   assert.equal(tick2.notifications.sent, 2)
   assert.equal(k.synthetics.length, total)
   assert.ok(!k.synthetics.some((s) => s.metadata.escoffierNotificationId.includes("sync-x")))
+})
+
+test("resolveOrderOrigin fallback picks earliest consumed decision (tie-break lowest key)", () => {
+  const mkRec = (key, consumedAt, sessionID) => ({
+    space: "decision",
+    key,
+    data: {
+      status: "consumed",
+      consumedAt,
+      sessionID,
+      proposal: {
+        proposalId: key,
+        profile: "home",
+        actor: HEAD_AGENT_ID,
+        action: "dispatch_order",
+        payload: { order: { id: "dup-1", nodes: [] } },
+      },
+    },
+  })
+  const snap = {
+    records: [
+      mkRec("prop-z", 2000, "ses_late"),
+      mkRec("prop-b", 1000, "ses_tie_b"),
+      mkRec("prop-a", 1000, "ses_earliest"),
+    ],
+  }
+  const resolved = resolveOrderOrigin(snap, "dup-1", "home")
+  assert.equal(resolved.sessionID, "ses_earliest")
+  assert.equal(resolved.proposalId, "prop-a")
+})
+
+test("interrupted synthetic downgraded to prompt-only host checks context and never double-prompts", async (t) => {
+  const k = await setupKitchen(t, { withSynthetic: false })
+  const head = await k.createHeadSession()
+
+  await finishDirectOrder(k, "downgrade-conf", { sessionID: head })
+  const confKey = "order:downgrade-conf:node:n1:task:dispatch:downgrade-conf:n1:outcome:done"
+  k.ctx.__test.sessionHistory.get(head).push({
+    id: "msg_syn_prior",
+    sessionID: head,
+    metadata: { escoffierNotificationId: confKey },
+  })
+  await k.pass.apply({
+    type: "put",
+    id: "seed:dg-conf",
+    now: k.now(),
+    space: NOTIFY_SPACE,
+    key: confKey,
+    version: 0,
+    data: {
+      eventKey: confKey,
+      status: "sending",
+      transport: "synthetic",
+      messageID: notificationMessageID({ profile: "home", sessionID: head, eventKey: confKey }),
+      sessionID: head,
+      attempts: 1,
+    },
+  })
+
+  await finishDirectOrder(k, "downgrade-unconf", { sessionID: head })
+  const unconfKey = "order:downgrade-unconf:node:n1:task:dispatch:downgrade-unconf:n1:outcome:done"
+  await k.pass.apply({
+    type: "put",
+    id: "seed:dg-unconf",
+    now: k.now(),
+    space: NOTIFY_SPACE,
+    key: unconfKey,
+    version: 0,
+    data: {
+      eventKey: unconfKey,
+      status: "sending",
+      transport: "synthetic",
+      messageID: notificationMessageID({ profile: "home", sessionID: head, eventKey: unconfKey }),
+      sessionID: head,
+      attempts: 1,
+    },
+  })
+
+  const promptsBefore = k.prompts.length
+  const res = await k.worker.tick()
+  assert.equal(k.prompts.length, promptsBefore, "must never call prompt fallback on downgraded synthetic sending")
+  assert.equal(res.notifications.sent, 1)
+  assert.equal(res.notifications.failed, 1)
+  const recs = await k.notifyRecords()
+  assert.equal(recs.get(confKey).status, "delivered")
+  assert.equal(recs.get(unconfKey).status, "uncertain")
+})
+
+test("stats.sent is not incremented when persisting delivered status fails CAS", async (t) => {
+  const k = await setupKitchen(t)
+  const head = await k.createHeadSession()
+  await finishDirectOrder(k, "cas-fail", { sessionID: head })
+
+  const key = "order:cas-fail:node:n1:task:dispatch:cas-fail:n1:outcome:done"
+  const wrappedPass = {
+    read: () => k.pass.read(),
+    apply: async (cmd) => {
+      if (cmd.space === NOTIFY_SPACE && cmd.key === key && cmd.data?.status === "delivered") {
+        return { ok: false, code: "conflict" }
+      }
+      return k.pass.apply(cmd)
+    },
+  }
+
+  const res = await drainHeadNotifications({
+    ctx: k.ctx,
+    pass: wrappedPass,
+    state: k.state,
+    now: k.now,
+  })
+  assert.equal(res.sent, 0)
+  assert.equal(k.synthetics.length, 1)
+})
+
+test("sourceMode classifies sources consistently and safeRef rejects invalid repo or control/whitespace base", async (t) => {
+  assert.equal(sourceMode("direct:o1:n1"), "report")
+  assert.equal(sourceMode("build:o1:n1"), "build")
+  assert.equal(sourceMode("github:org/repo#1"), "issue")
+  assert.equal(sourceMode("jira:site.example:PROJ-1"), "issue")
+
+  const k = await setupKitchen(t)
+  const badRepo = await enqueueNotifyEvent({
+    pass: k.pass,
+    now: k.now,
+    eventKey: "test:bad-repo",
+    kind: "node_blocked",
+    ref: { forge: "github", repo: "bad repo\ninjection", number: 1, base: "main", head: HEAD_SHA },
+  })
+  const badBase = await enqueueNotifyEvent({
+    pass: k.pass,
+    now: k.now,
+    eventKey: "test:bad-base",
+    kind: "node_blocked",
+    ref: { forge: "github", repo: "org/repo", number: 1, base: "main\nINJECT", head: HEAD_SHA },
+  })
+  const goodRef = await enqueueNotifyEvent({
+    pass: k.pass,
+    now: k.now,
+    eventKey: "test:good-ref",
+    kind: "node_blocked",
+    ref: { forge: "github", repo: "org/repo", number: 1, base: "release/v1", head: HEAD_SHA },
+  })
+  assert.equal(badRepo.ok, true)
+  assert.equal(badBase.ok, true)
+  assert.equal(goodRef.ok, true)
+
+  const recs = await k.notifyRecords()
+  assert.equal(recs.get("test:bad-repo").ref, null)
+  assert.equal(recs.get("test:bad-base").ref, null)
+  assert.deepEqual(recs.get("test:good-ref").ref, {
+    forge: "github",
+    repo: "org/repo",
+    number: 1,
+    base: "release/v1",
+    head: HEAD_SHA,
+  })
 })

@@ -37,7 +37,7 @@ import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
 import { bindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
-import { enqueueNotifyEvent, recordOrderOrigin } from "./notifications.js"
+import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
 import { wakeHead } from "./worker.js"
 import {
   INSTRUCTION_TARGETS,
@@ -1518,7 +1518,7 @@ export async function registerTools({
                 kind: "node_blocked",
                 reason: blockReason,
                 ref,
-                mode: nodeMode(orderNode),
+                mode: sourceMode(orderNode.source),
                 orderComplete: false,
               }).catch(() => {})
               wakeHead(state.policy.headRoot)
