@@ -25,18 +25,22 @@ import {
   writeStationManifest,
 } from "./helpers.mjs"
 
-function setupSettingsSandbox(sb, { policyOverrides = {}, manifestOverrides = {} } = {}) {
+function setupSettingsSandbox(sb, { profile = "home", policyOverrides = {}, manifestOverrides = {} } = {}) {
   const repo = path.join(sb.base, "demo")
   fs.mkdirSync(repo, { recursive: true })
   const realRepo = fs.realpathSync(repo)
+  const isWork = profile === "work"
   const manifestPath = writeStationManifest(
     realRepo,
     ".opencode/stations/demo.json",
-    createDemoManifest("demo", realRepo, manifestOverrides),
+    createDemoManifest("demo", realRepo, {
+      ...(isWork ? { profile: "work", intake: { provider: "jira-mcp", mcpServer: "jira", jql: "project = DEMO" } } : {}),
+      ...manifestOverrides,
+    }),
   )
   const policy = {
     version: 1,
-    profile: "home",
+    profile,
     headRoot: realRepo,
     mode: "observe",
     memory: false,
@@ -48,7 +52,7 @@ function setupSettingsSandbox(sb, { policyOverrides = {}, manifestOverrides = {}
             id: "demo",
             manifest: ".opencode/stations/demo.json",
             forgeRepo: "example/demo",
-            jiraSite: null,
+            jiraSite: isWork ? "jira.example.com" : null,
             legacy: {},
           },
         ],
@@ -60,9 +64,9 @@ function setupSettingsSandbox(sb, { policyOverrides = {}, manifestOverrides = {}
     slack: { enabled: false, team: null, channels: [] },
     ...policyOverrides,
   }
-  const { dir: profileDir, file: policyPath } = writePrivatePolicy(sb.kitchenHome, "home", policy)
+  const { dir: profileDir, file: policyPath } = writePrivatePolicy(sb.kitchenHome, profile, policy)
   const dbPath = path.join(profileDir, "pass.sqlite")
-  const settingsPath = getPrivateSettingsPath("home", sb.kitchenHome)
+  const settingsPath = getPrivateSettingsPath(profile, sb.kitchenHome)
   return { repo: realRepo, profileDir, policyPath, settingsPath, manifestPath, dbPath }
 }
 
@@ -205,7 +209,9 @@ test("pass_settings({ action: 'get' }) returns effective settings and availableM
 
 test("pass_settings fails closed when consent or native interactive permission is missing/rejected and modifies zero files", async () => {
   const cases = [
-    { name: "missing verifier", noVerifier: true, disablePermission: false, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "trusted_consent_unavailable" },
+    { name: "work missing verifier", profile: "work", noVerifier: true, disablePermission: false, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "trusted_consent_unavailable" },
+    { name: "home without verifier fails closed when native permission unavailable", noVerifier: true, disablePermission: true, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "interactive_permission_unavailable" },
+    { name: "home without verifier fails closed when native permission rejected", noVerifier: true, disablePermission: false, permissionBehavior: "reject", formBehavior: "auto-approve", expectReason: "consent_permission_rejected" },
     { name: "native permission unavailable fails closed even with verifier + form", noVerifier: false, disablePermission: true, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "interactive_permission_unavailable" },
     { name: "permission rejected", noVerifier: false, disablePermission: false, permissionBehavior: "reject", formBehavior: "auto-approve", expectReason: "consent_permission_rejected" },
     { name: "form rejected", noVerifier: false, disablePermission: false, permissionBehavior: "once", formBehavior: "reject", expectReason: "consent_rejected" },
@@ -217,15 +223,16 @@ test("pass_settings fails closed when consent or native interactive permission i
     let pass = null
     let cleanup = null
     try {
-      const { repo, policyPath, settingsPath, manifestPath, dbPath } = setupSettingsSandbox(sb)
+      const profile = tc.profile ?? "home"
+      const { repo, policyPath, settingsPath, manifestPath, dbPath } = setupSettingsSandbox(sb, { profile })
       const origPolicy = fs.readFileSync(policyPath, "utf8")
       const origManifest = fs.readFileSync(manifestPath, "utf8")
 
-      pass = await openPass({ file: dbPath, profile: "home" })
+      pass = await openPass({ file: dbPath, profile })
       let t = 1_700_000_000_000
       const ctx = createFakeCtx({
         directory: repo,
-        options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+        options: { profile, stations: [".opencode/stations/demo.json"] },
         disablePermission: tc.disablePermission,
         permissionBehavior: tc.permissionBehavior,
         formBehavior: tc.formBehavior,
@@ -1372,4 +1379,47 @@ test("Native model record missing variants is rejected by listAvailableModels", 
   })
   assert.equal(res.ok, false)
   assert.equal(res.reason, "model_availability_unavailable")
+})
+
+test("Home pass_settings without verifyConsent succeeds via native interactive Allow once + digest-bound form", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb, { profile: "home" })
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      permissionBehavior: "once",
+      formBehavior: "auto-approve",
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => (t += 10),
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const res = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { policy: { mode: "triage" }, rail: { autoRefreshSeconds: 20 } } },
+      { agent: "head-chef", sessionID: "h-home-native" },
+    )
+    assert.equal(res.ok, true)
+    assert.equal(res.settings.mode, "triage")
+    assert.equal(res.settings.rail.autoRefreshSeconds, 20)
+    assert.equal(ctx.__test.permissionAsserts.length, 1)
+    assert.equal(ctx.__test.forms.size, 1)
+    assert.equal(fs.existsSync(settingsPath), true)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
 })

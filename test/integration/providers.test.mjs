@@ -78,10 +78,10 @@ async function fixture(t, profile, ids, { formBehavior = "reject", jira = false 
   return { ctx, pass, setup, run, headSessionID, root }
 }
 
-test("scripted once and digest cannot schedule; only a pinned signature on this form and proposal works", async t => {
+test("scripted once and digest cannot schedule on Work; only a pinned signature on this form and proposal works", async t => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")
   let mode = "missing"
-  const { ctx, pass, setup, headSessionID, root } = await fixture(t, "home", ["daily"], {
+  const { ctx, pass, setup, headSessionID, root } = await fixture(t, "work", ["daily"], {
     async formBehavior(form) {
       const { proposalId, digest } = form.metadata
       const { proposal } = (await pass.read()).records.find(r => r.key === proposalId).data

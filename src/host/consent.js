@@ -3,6 +3,14 @@ import { DEFAULT_CONSENT_TTL_MS, digestObject, isPlainObject } from "./constants
 
 export const SHORT_DIGEST_LEN = 12
 
+const HOME_INTERACTIVE_ACTIONS = new Set([
+  "update_settings",
+  "update_schedule",
+  "schedule_pause",
+  "schedule_resume",
+  "schedule_run",
+])
+
 function findRecord(snapshot, space, key) {
   return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
 }
@@ -262,25 +270,37 @@ export async function requestAndVerifyConsent({
   requireInteractivePermission = false,
   signal,
 }) {
-  if (!ctx?.session?.form?.create || !ctx?.session?.form?.get) {
-    return { ok: false, code: "denied", reason: "trusted_form_unavailable" }
-  }
-
+  const hasVerifier = typeof verifyConsent === "function"
   const hasNativeInteractive =
     typeof ctx?.permission?.assert === "function" &&
     typeof ctx?.event?.subscribe === "function" &&
     state?.consentEvaluateHookInstalled === true
 
-  if (requireInteractivePermission && !hasNativeInteractive) {
-    return { ok: false, code: "denied", reason: "interactive_permission_unavailable" }
+  const snap = await pass.read()
+  const existing = findRecord(snap, "decision", proposalId)
+  const proposalProfile = existing?.data?.proposal?.profile ?? state?.policy?.profile ?? null
+  const proposalAction = existing?.data?.proposal?.action ?? null
+  const isHomeNoVerifier =
+    !hasVerifier &&
+    proposalProfile === "home" &&
+    (state?.policy?.profile == null || state.policy.profile === "home")
+  const allowHomeAutoDispatch = isHomeNoVerifier && proposalAction === "dispatch_order"
+  const allowHomeInteractiveOnly = isHomeNoVerifier && HOME_INTERACTIVE_ACTIONS.has(proposalAction)
+
+  if (!allowHomeAutoDispatch) {
+    if (!ctx?.session?.form?.create || !ctx?.session?.form?.get) {
+      return { ok: false, code: "denied", reason: "trusted_form_unavailable" }
+    }
+
+    if ((requireInteractivePermission || allowHomeInteractiveOnly) && !hasNativeInteractive) {
+      return { ok: false, code: "denied", reason: "interactive_permission_unavailable" }
+    }
   }
 
-  if (typeof verifyConsent !== "function" || signal?.aborted) {
+  if (signal?.aborted || (!hasVerifier && !allowHomeAutoDispatch && !allowHomeInteractiveOnly)) {
     return { ok: false, code: "denied", reason: "trusted_consent_unavailable" }
   }
 
-  const snap = await pass.read()
-  const existing = findRecord(snap, "decision", proposalId)
   if (!existing || !isPlainObject(existing.data)) {
     return { ok: false, code: "missing", reason: "proposal_not_found" }
   }
@@ -307,6 +327,40 @@ export async function requestAndVerifyConsent({
   if (now() >= data.proposal.expiresAt) {
     await markDecisionTerminal(pass, existing, "expired", now())
     return { ok: false, code: "stale", reason: "proposal_expired" }
+  }
+
+  // Permissive Home default: routine dispatch_order without an external verifyConsent
+  // wrapper proceeds directly and atomically consumes the frozen decision record.
+  if (allowHomeAutoDispatch) {
+    const consumedAt = now()
+    if (consumedAt >= data.proposal.expiresAt) {
+      await markDecisionTerminal(pass, existing, "expired", consumedAt)
+      return { ok: false, code: "stale", reason: "proposal_expired" }
+    }
+    const consumeRes = await pass.apply({
+      type: "put",
+      id: `decision:consume:${proposalId}:auto`,
+      now: consumedAt,
+      space: "decision",
+      key: proposalId,
+      version: existing.version,
+      data: {
+        ...data,
+        status: "consumed",
+        consumedAt,
+      },
+    })
+    if (!consumeRes.ok) {
+      return { ok: false, code: consumeRes.code, reason: "decision_consume_conflict" }
+    }
+    return {
+      ok: true,
+      proposalId,
+      digest: expectedDigest,
+      formId: null,
+      proposal: data.proposal,
+      consumedAt,
+    }
   }
 
   // Preserve the forced-ask guard where available, but never use it as provenance.
@@ -444,20 +498,25 @@ export async function requestAndVerifyConsent({
     return { ok: false, code: "denied", reason: "consent_digest_mismatch" }
   }
 
-  let attested = false
-  try {
-    const request = freezeTree({
-      proposal: structuredClone(data.proposal),
-      proposalId,
-      digest: expectedDigest,
-      formID: formInfo.id,
-      sessionID,
-    })
-    attested = !signal?.aborted && await verifyConsent(request) === true
-  } catch {
-    // Never persist external verifier errors or approval material.
-  }
-  if (!attested || signal?.aborted) {
+  if (hasVerifier) {
+    let attested = false
+    try {
+      const request = freezeTree({
+        proposal: structuredClone(data.proposal),
+        proposalId,
+        digest: expectedDigest,
+        formID: formInfo.id,
+        sessionID,
+      })
+      attested = !signal?.aborted && await verifyConsent(request) === true
+    } catch {
+      // Never persist external verifier errors or approval material.
+    }
+    if (!attested || signal?.aborted) {
+      await markDecisionTerminal(pass, boundRecord, "denied", now())
+      return { ok: false, code: "denied", reason: "unverified_consent_provenance" }
+    }
+  } else if (signal?.aborted) {
     await markDecisionTerminal(pass, boundRecord, "denied", now())
     return { ok: false, code: "denied", reason: "unverified_consent_provenance" }
   }

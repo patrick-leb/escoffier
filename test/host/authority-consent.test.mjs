@@ -14,13 +14,22 @@ import {
   writeStationManifest,
 } from "./helpers.mjs"
 
-function setupHomeRepo(sb, { memory = false } = {}) {
+function setupRepo(sb, { profile = "home", memory = false, jobs = [] } = {}) {
   const repo = path.join(sb.base, "demo")
   fs.mkdirSync(repo, { recursive: true })
-  writeStationManifest(repo, ".opencode/stations/demo.json", createDemoManifest("demo", repo))
+  const isWork = profile === "work"
+  writeStationManifest(
+    repo,
+    ".opencode/stations/demo.json",
+    createDemoManifest(
+      "demo",
+      repo,
+      isWork ? { profile: "work", intake: { provider: "jira-mcp", mcpServer: "jira", jql: "project = DEMO" } } : {},
+    ),
+  )
   const policy = {
     version: 1,
-    profile: "home",
+    profile,
     headRoot: repo,
     mode: "observe",
     memory,
@@ -28,17 +37,27 @@ function setupHomeRepo(sb, { memory = false } = {}) {
       {
         root: repo,
         stations: [
-          { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+          {
+            id: "demo",
+            manifest: ".opencode/stations/demo.json",
+            forgeRepo: "example/demo",
+            jiraSite: isWork ? "jira.example.com" : null,
+            legacy: {},
+          },
         ],
       },
     ],
-    jobs: [],
+    jobs,
     catalog: [],
     jiraReadTools: [],
     slack: { enabled: false, team: null, channels: [] },
   }
-  writePrivatePolicy(sb.kitchenHome, "home", policy)
-  return { repo, dbPath: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite") }
+  writePrivatePolicy(sb.kitchenHome, profile, policy)
+  return { repo, dbPath: path.join(sb.kitchenHome, "escoffier", profile, "pass.sqlite") }
+}
+
+function setupHomeRepo(sb, { memory = false } = {}) {
+  return setupRepo(sb, { profile: "home", memory })
 }
 
 test("B permissions: global allow-all overridden by deny-all + exact exceptions; unauthorized calls rejected", async () => {
@@ -211,8 +230,8 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
 test("B consent: missing form, forged responder, wrong digest, rejection, cancel, timeout, replay -> zero dispatches; verified -> exactly one", async () => {
   const scenarios = [
     { name: "unavailable form", disableForm: true, expectReason: "trusted_form_unavailable" },
-    { name: "missing permission without verifier", disablePermission: true, noVerifier: true, expectReason: "trusted_consent_unavailable" },
-    { name: "scripted once plus digest without verifier", noVerifier: true, expectReason: "trusted_consent_unavailable" },
+    { name: "work missing permission without verifier", profile: "work", disablePermission: true, noVerifier: true, expectReason: "trusted_consent_unavailable" },
+    { name: "work scripted once plus digest without verifier", profile: "work", noVerifier: true, expectReason: "trusted_consent_unavailable" },
     { name: "accidental auto-allow (--auto)", permissionBehavior: "auto-allow", expectReason: "consent_auto_allowed_forbidden" },
     { name: "always permission reply forbidden", permissionBehavior: "always", expectReason: "consent_auto_allowed_forbidden" },
     { name: "bypassed evaluate hook", permissionBehavior: "bypass-hook", expectReason: "consent_evaluate_hook_bypassed" },
@@ -228,13 +247,14 @@ test("B consent: missing form, forged responder, wrong digest, rejection, cancel
     let pass = null
     let cleanup = null
     try {
-      const { repo, dbPath } = setupHomeRepo(sb)
-      pass = await openPass({ file: dbPath, profile: "home" })
+      const profile = sc.profile ?? "home"
+      const { repo, dbPath } = setupRepo(sb, { profile })
+      pass = await openPass({ file: dbPath, profile })
       let t = 1_700_000_000_000
       const now = () => (t += 10)
       const ctx = createFakeCtx({
         directory: repo,
-        options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+        options: { profile, stations: [".opencode/stations/demo.json"] },
         formBehavior: sc.formBehavior,
         permissionBehavior: sc.permissionBehavior,
         disableForm: sc.disableForm,
@@ -473,5 +493,310 @@ test("B authority: switched root rejected, absent memory degrades cleanly withou
     if (c2) await c2()
     if (pass) await pass.close()
     sb.cleanup()
+  }
+})
+
+test("Home permissive default: dispatch_order succeeds without verifyConsent, consumes decision record, and blocks replay", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupHomeRepo(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const now = () => (t += 10)
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      disableForm: true,
+      disablePermission: true,
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const plan = await ctx.__test.invokeTool(
+      "pass_plan",
+      {
+        order: {
+          id: "home-auto-1",
+          nodes: [{ id: "n1", station: "demo", source: "direct:home-auto-1:n1", after: [], brief: "Home routine work" }],
+        },
+      },
+      { agent: "head-chef", sessionID: "head-home-1" },
+    )
+    assert.equal(plan.ok, true)
+
+    const disp = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: plan.proposalId },
+      { agent: "head-chef", sessionID: "head-home-1" },
+    )
+    assert.equal(disp.ok, true)
+    assert.equal(disp.orderId, "home-auto-1")
+    assert.equal(disp.admitted.length, 1)
+
+    // Decision record is atomically consumed (leaves awaiting-approval)
+    const snap = await pass.read()
+    const decision = snap.records.find((r) => r.space === "decision" && r.key === plan.proposalId)
+    assert.ok(decision)
+    assert.equal(decision.data.status, "consumed")
+    assert.equal(typeof decision.data.consumedAt, "number")
+
+    // Replay of the same proposalId is rejected
+    const replay = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: plan.proposalId },
+      { agent: "head-chef", sessionID: "head-home-1" },
+    )
+    assert.equal(replay.ok, false)
+    assert.equal(replay.reason, "proposal_already_settled")
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Home opt-in strictness: explicit verifyConsent is still called and enforced on Home dispatch_order", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupHomeRepo(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    let t = 1_700_000_000_000
+    const now = () => (t += 10)
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+      permissionBehavior: "once",
+    })
+
+    const seenOrderIds = []
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      verifyConsent: async ({ proposal }) => {
+        seenOrderIds.push(proposal.payload.order.id)
+        return proposal.payload.order.id === "opt-in-allow"
+      },
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const deniedPlan = await ctx.__test.invokeTool(
+      "pass_plan",
+      {
+        order: {
+          id: "opt-in-deny",
+          nodes: [{ id: "n1", station: "demo", source: "direct:opt-in-deny:n1", after: [], brief: "Denied" }],
+        },
+      },
+      { agent: "head-chef", sessionID: "head-home-2" },
+    )
+    const deniedDisp = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: deniedPlan.proposalId },
+      { agent: "head-chef", sessionID: "head-home-2" },
+    )
+    assert.equal(deniedDisp.ok, false)
+    assert.equal(deniedDisp.reason, "unverified_consent_provenance")
+    assert.equal((await pass.read()).orders.length, 0)
+
+    const allowedPlan = await ctx.__test.invokeTool(
+      "pass_plan",
+      {
+        order: {
+          id: "opt-in-allow",
+          nodes: [{ id: "n1", station: "demo", source: "direct:opt-in-allow:n1", after: [], brief: "Allowed" }],
+        },
+      },
+      { agent: "head-chef", sessionID: "head-home-2" },
+    )
+    const allowedDisp = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: allowedPlan.proposalId },
+      { agent: "head-chef", sessionID: "head-home-2" },
+    )
+    assert.equal(allowedDisp.ok, true)
+    assert.deepEqual(seenOrderIds, ["opt-in-deny", "opt-in-allow"])
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Work strict fail-closed: dispatch_order, update_settings, and pass_schedule fail closed with trusted_consent_unavailable without verifyConsent", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const repoPath = path.join(sb.base, "demo")
+    const { repo, dbPath } = setupRepo(sb, {
+      profile: "work",
+      jobs: [
+        {
+          root: repoPath,
+          stations: ["demo"],
+          job: {
+            id: "work-daily",
+            kind: "deterministic",
+            cron: "0 9 * * *",
+            zone: "UTC",
+            paused: false,
+            catchupMs: 600_000,
+          },
+        },
+      ],
+    })
+    pass = await openPass({ file: dbPath, profile: "work" })
+    let t = 1_700_000_000_000
+    const now = () => (t += 10)
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "work", stations: [".opencode/stations/demo.json"] },
+      formBehavior: "auto-approve",
+      permissionBehavior: "once",
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    // 1. dispatch_order
+    const plan = await ctx.__test.invokeTool(
+      "pass_plan",
+      {
+        order: {
+          id: "work-ord-1",
+          nodes: [{ id: "n1", station: "demo", source: "direct:work-ord-1:n1", after: [], brief: "Work order" }],
+        },
+      },
+      { agent: "head-chef", sessionID: "head-work-1" },
+    )
+    assert.equal(plan.ok, true)
+    const disp = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: plan.proposalId },
+      { agent: "head-chef", sessionID: "head-work-1" },
+    )
+    assert.equal(disp.ok, false)
+    assert.equal(disp.reason, "trusted_consent_unavailable")
+
+    // 2. update_settings
+    const settingsRes = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { rail: { autoRefreshSeconds: 25 } } },
+      { agent: "head-chef", sessionID: "head-work-1" },
+    )
+    assert.equal(settingsRes.ok, false)
+    assert.equal(settingsRes.reason, "trusted_consent_unavailable")
+
+    // 3. pass_schedule
+    const schedRes = await ctx.__test.invokeTool(
+      "pass_schedule",
+      { jobId: "work-daily", action: "pause" },
+      { agent: "head-chef", sessionID: "head-work-1" },
+    )
+    assert.equal(schedRes.ok, false)
+    assert.equal(schedRes.reason, "trusted_consent_unavailable")
+
+    const snap = await pass.read()
+    assert.equal(snap.orders.length, 0)
+    assert.equal(snap.records.some((r) => r.space === "schedule"), false)
+  } finally {
+    if (cleanup) await cleanup()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("Home pass_schedule without verifyConsent succeeds via native interactive Allow once + form and fails closed if rejected or unavailable", async () => {
+  const cases = [
+    { name: "unavailable native permission", disablePermission: true, permissionBehavior: "once", expectOk: false, expectReason: "interactive_permission_unavailable" },
+    { name: "rejected native permission", disablePermission: false, permissionBehavior: "reject", expectOk: false, expectReason: "consent_permission_rejected" },
+    { name: "approved native permission + form", disablePermission: false, permissionBehavior: "once", expectOk: true },
+  ]
+
+  for (const tc of cases) {
+    const sb = makeTempSandbox()
+    let pass = null
+    let cleanup = null
+    try {
+      const repoPath = path.join(sb.base, "demo")
+      const { repo, dbPath } = setupRepo(sb, {
+        profile: "home",
+        jobs: [
+          {
+            root: repoPath,
+            stations: ["demo"],
+            job: {
+              id: "home-daily",
+              kind: "deterministic",
+              cron: "0 9 * * *",
+              zone: "UTC",
+              paused: false,
+              catchupMs: 600_000,
+            },
+          },
+        ],
+      })
+      pass = await openPass({ file: dbPath, profile: "home" })
+      let t = 1_700_000_000_000
+      const now = () => (t += 10)
+      const ctx = createFakeCtx({
+        directory: repo,
+        options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+        disablePermission: tc.disablePermission,
+        permissionBehavior: tc.permissionBehavior,
+        formBehavior: "auto-approve",
+      })
+
+      cleanup = await start(ctx, {
+        pass,
+        service,
+        product,
+        now,
+        kitchenHome: sb.kitchenHome,
+        disableTimer: true,
+        disableEventLoop: true,
+      })
+
+      const res = await ctx.__test.invokeTool(
+        "pass_schedule",
+        { jobId: "home-daily", action: "pause" },
+        { agent: "head-chef", sessionID: "head-home-sched" },
+      )
+      assert.equal(res.ok, tc.expectOk, tc.name)
+      if (!tc.expectOk) {
+        assert.equal(res.reason, tc.expectReason, tc.name)
+        assert.equal((await pass.read()).records.some((r) => r.space === "schedule"), false, tc.name)
+      } else {
+        assert.equal((await pass.read()).records.find((r) => r.space === "schedule")?.data?.paused, true)
+      }
+    } finally {
+      if (cleanup) await cleanup()
+      if (pass) await pass.close()
+      sb.cleanup()
+    }
   }
 })

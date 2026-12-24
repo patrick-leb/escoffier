@@ -214,7 +214,7 @@ test("pass_register_project registers Home HQ observe-mode project without exter
     assert.equal(repeatRes.registered, false)
     assert.equal(ctx.__test.permissionAsserts.length, 1)
 
-    // Dispatch consent is NOT weakened: pass_dispatch without verifyConsent still fails closed
+    // Policy-registered Home stations can dispatch routine orders directly without an external verifier
     const realPlan = await ctx.__test.invokeTool(
       "pass_plan",
       {
@@ -231,8 +231,10 @@ test("pass_register_project registers Home HQ observe-mode project without exter
       { proposalId: realPlan.proposalId },
       { agent: "head-chef", sessionID: "ses-hq-1" },
     )
-    assert.equal(disp.ok, false)
-    assert.equal(disp.reason, "trusted_consent_unavailable")
+    assert.equal(disp.ok, true)
+    assert.equal(disp.orderId, "ord-real")
+    const decisionRec = (await pass.read()).records.find((r) => r.space === "decision" && r.key === realPlan.proposalId)
+    assert.equal(decisionRec?.data?.status, "consumed")
   } finally {
     if (cleanup) await cleanup()
     if (pass) await pass.close()

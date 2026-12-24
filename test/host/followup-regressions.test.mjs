@@ -15,13 +15,22 @@ import {
   writeStationManifest,
 } from "./helpers.mjs"
 
-function setupDeterministicJobEnv(sb) {
+function setupDeterministicJobEnv(sb, { profile = "home" } = {}) {
   const repo = path.join(sb.base, "demo")
   fs.mkdirSync(repo, { recursive: true })
-  writeStationManifest(repo, ".opencode/stations/demo.json", createDemoManifest("demo", repo))
-  writePrivatePolicy(sb.kitchenHome, "home", {
+  const isWork = profile === "work"
+  writeStationManifest(
+    repo,
+    ".opencode/stations/demo.json",
+    createDemoManifest(
+      "demo",
+      repo,
+      isWork ? { profile: "work", intake: { provider: "jira-mcp", mcpServer: "jira", jql: "project = DEMO" } } : {},
+    ),
+  )
+  writePrivatePolicy(sb.kitchenHome, profile, {
     version: 1,
-    profile: "home",
+    profile,
     headRoot: repo,
     mode: "observe",
     memory: false,
@@ -29,7 +38,13 @@ function setupDeterministicJobEnv(sb) {
       {
         root: repo,
         stations: [
-          { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+          {
+            id: "demo",
+            manifest: ".opencode/stations/demo.json",
+            forgeRepo: "example/demo",
+            jiraSite: isWork ? "jira.example.com" : null,
+            legacy: {},
+          },
         ],
       },
     ],
@@ -51,7 +66,7 @@ function setupDeterministicJobEnv(sb) {
     jiraReadTools: [],
     slack: { enabled: false, team: null, channels: [] },
   })
-  return { repo, dbPath: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite") }
+  return { repo, dbPath: path.join(sb.kitchenHome, "escoffier", profile, "pass.sqlite") }
 }
 
 test("Regression: missing deterministic handler fails closed as unsupported_job_handler and NEVER records lastSuccess", async () => {
@@ -159,18 +174,18 @@ test("Regression: deterministic handler returning { ok: false } settles failed a
 })
 
 test("Regression: scripted once and digest are insufficient; require independent attestation", async () => {
-  // 1. Even a fully scriptable permission and form cannot replace the verifier.
+  // 1. On Work, even a fully scriptable permission and form cannot replace the verifier.
   const sb1 = makeTempSandbox("escoffier-reg-shortdigest-")
   let pass1 = null
   let cleanup1 = null
   try {
-    const { repo, dbPath } = setupDeterministicJobEnv(sb1)
-    pass1 = await openPass({ file: dbPath, profile: "home" })
+    const { repo, dbPath } = setupDeterministicJobEnv(sb1, { profile: "work" })
+    pass1 = await openPass({ file: dbPath, profile: "work" })
     let t = 1_700_000_000_000
     const now = () => (t += 10)
     const ctx = createFakeCtx({
       directory: repo,
-      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      options: { profile: "work", stations: [".opencode/stations/demo.json"] },
       formBehavior: "short-digest",
       permissionBehavior: "once",
     })
