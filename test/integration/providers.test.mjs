@@ -295,3 +295,51 @@ test("Work subscribes only to narrowed public metadata, queues opaque asks once,
   await receive({ ...event, ts: "125.45" })
   assert.equal(reads, 3)
 })
+
+const trackerOrder = (id, source) => ({ order: { id, nodes: [{ id: "n1", station: "core", source, after: [], brief: "Fix it" }] } })
+
+test("the default Home install verifies a GitHub claim through gh and refuses orders no verifier can claim", async t => {
+  const { ctx, pass, setup, headSessionID, root } = await fixture(t, "home", [])
+  const bin = path.join(root, "bin")
+  fs.mkdirSync(bin)
+  const answer = path.join(root, "issue.json")
+  const calls = path.join(root, "calls")
+  fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\necho "$*" >> "${calls}"\ncat "${answer}"\n`, { mode: 0o755 })
+  const previous = process.env.PATH
+  process.env.PATH = `${bin}:${previous}`
+  t.after(() => { process.env.PATH = previous })
+  await setup()
+  const head = { agent: "head-chef", sessionID: headSessionID }
+  const plan = (id, source) => ctx.__test.invokeTool("pass_plan", trackerOrder(id, source), head)
+
+  const jira = await plan("j1", "jira:jira.example.com:CART-1")
+  assert.deepEqual([jira.ok, jira.reason, jira.nodeId], [false, "claim_verifier_unavailable", "n1"])
+  assert.match(jira.nextAction, /build: source/)
+  assert.equal((await plan("g0", "github:org/other#7")).reason, "source_outside_station_repo")
+
+  const { proposalId } = await plan("g1", "github:org/core#7")
+  assert.equal((await ctx.__test.invokeTool("pass_dispatch", { proposalId }, head)).ok, true)
+  while (!ctx.__test.prompts.length) await setImmediate()
+  // The prompt is delivered before the task settles as sent; a claim is accepted in either state.
+  const claim = () => ctx.__test.invokeTool("pass_report",
+    { taskId: "dispatch:g1:n1", outcome: "claimed", summary: "claimed", ref: null },
+    { agent: "chef-de-partie", sessionID: ctx.__test.prompts[0].sessionID })
+  const issue = { number: 7, state: "open", labels: [], assignees: [], repository_url: "https://api.github.com/repos/org/core" }
+  fs.writeFileSync(answer, JSON.stringify(issue))
+  assert.equal((await claim()).reason, "claim_ownership_unverified")
+  fs.writeFileSync(answer, JSON.stringify({ ...issue, labels: [{ name: "in-progress" }] }))
+  assert.equal((await claim()).ok, true)
+  assert.deepEqual([...new Set(fs.readFileSync(calls, "utf8").trim().split("\n"))], ["api repos/org/core/issues/7 -X GET"])
+  assert.equal((await pass.read()).orders.length, 1)
+})
+
+test("a default Work install refuses tracker orders before dispatch", async t => {
+  const { ctx, pass, setup, headSessionID } = await fixture(t, "work", [])
+  await setup()
+  for (const source of ["jira:jira.example.com:CART-1", "github:org/core#7"]) {
+    const res = await ctx.__test.invokeTool("pass_plan", trackerOrder("w1", source), { agent: "head-chef", sessionID: headSessionID })
+    assert.equal(res.reason, "claim_verifier_unavailable")
+    assert.doesNotMatch(res.nextAction, /build:/)
+  }
+  assert.equal((await pass.read()).records.some(r => r.space === "decision"), false)
+})

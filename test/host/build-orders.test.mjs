@@ -167,3 +167,47 @@ test("HQ loads the project of a station that holds a slot, and no others", async
     sb.cleanup()
   }
 })
+
+test("an installed verifyClaim opens Jira planning and takes precedence over the bundled GitHub check", async () => {
+  const sb = makeTempSandbox("escoffier-claim-")
+  let pass, cleanup
+  try {
+    const repo = path.join(sb.base, "demo")
+    fs.mkdirSync(repo, { recursive: true })
+    writeStationManifest(repo, ".opencode/stations/demo.json", createDemoManifest("demo", repo, { maxConcurrentWorktrees: 2 }))
+    writePrivatePolicy(sb.kitchenHome, "home", {
+      version: 1, profile: "home", headRoot: repo, mode: "auto", memory: false,
+      locations: [{ root: repo, stations: [
+        { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "example/demo", jiraSite: null, legacy: {} },
+      ] }],
+      jobs: [], catalog: [], jiraReadTools: [], slack: { enabled: false, team: null, channels: [] },
+    })
+    pass = await openPass({ file: path.join(sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+    let t = 1_700_000_000_000
+    const seen = []
+    const ctx = createFakeCtx({ directory: repo, options: { profile: "home", stations: [".opencode/stations/demo.json"] } })
+    cleanup = await start(ctx, {
+      pass, service, product, now: () => (t += 100), kitchenHome: sb.kitchenHome, disableTimer: true, disableEventLoop: true,
+      verifyClaim: async ({ source }) => { seen.push(source); return true },
+      verifyGitHubClaim: async () => { throw new Error("must not run") },
+    })
+    const nodes = ["jira:jira.example.com:CART-1", "github:example/demo#7"].map((source, i) => (
+      { id: `n${i + 1}`, station: "demo", source, after: [], brief: "Fix" }))
+    const head = { agent: "head-chef", sessionID: "head-1" }
+    const plan = await ctx.__test.invokeTool("pass_plan", { order: { id: "o1", nodes } }, head)
+    assert.equal(plan.ok, true, JSON.stringify(plan))
+    assert.equal((await ctx.__test.invokeTool("pass_dispatch", { proposalId: plan.proposalId }, head)).ok, true)
+    await cleanup.controller.worker.tick()
+    await cleanup.controller.worker.tick()
+    for (const { sessionID, metadata } of ctx.__test.prompts) {
+      const res = await ctx.__test.invokeTool("pass_report",
+        { taskId: metadata.escoffierDispatchId, outcome: "claimed", summary: "claimed", ref: null }, { agent: "chef-de-partie", sessionID })
+      assert.equal(res.ok, true, JSON.stringify(res))
+    }
+    assert.deepEqual(seen.sort(), nodes.map((n) => n.source).sort())
+  } finally {
+    await cleanup?.()
+    await pass?.close()
+    sb.cleanup()
+  }
+})

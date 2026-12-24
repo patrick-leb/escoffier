@@ -24,7 +24,8 @@ Activation alone does not mean policy loading succeeded. Compare the actual serv
 | `trusted_consent_unavailable` | The call was aborted, or the installed [consent verifier](approvals.md) was unavailable. A default installation does not need a verifier. Check the order state, then make a new plan if needed. |
 | `unverified_consent_provenance` | Check the signer, full digest filename, form/session binding and deposit timing. A denied decision cannot be reused. |
 | `jira_scope_unverified` | Recheck [the actual Work MCP restrictions](providers.md#verify-one-work-jira-scope). A tool name or successful login does not prove isolation. |
-| `claim_verifier_unavailable`, `delivery_evidence_unavailable` | The trusted host adapter is missing. Do not substitute a model assertion or grant more permissions. |
+| `claim_ownership_unverified` | The issue does not show the station's claim, or `gh` could not read it. Compare it with [the GitHub claim rules](providers.md#check-a-github-claim), then report again. |
+| `claim_verifier_unavailable`, `delivery_evidence_unavailable` | The trusted host adapter is missing. Jira orders always need one; use a `direct:` or, on Home, a `build:` source instead. Do not substitute a model assertion or grant more permissions. |
 
 ## Read a dispatch record
 

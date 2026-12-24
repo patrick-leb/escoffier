@@ -4,6 +4,7 @@ import {
   assertReadOnlyCommand,
   createForgeEvidenceReader,
   createForgeDriftReader,
+  createGitHubClaimVerifier,
   createGitHubEvidenceReader,
   createGitLabEvidenceReader,
   createGitLabDriftReader,
@@ -433,4 +434,59 @@ test("initial drift scans retain both sides of GitHub and GitLab renames", async
     assert.equal(batch.complete, true);
     assert.deepEqual(batch.changes[0].files, ["new", "old"]);
   }
+});
+
+test("assertReadOnlyCommand: issue and signed-in user reads allow only a plain GET", () => {
+  for (const endpoint of ["repos/a/b/issues/7", "user"]) {
+    assert.doesNotThrow(() => assertReadOnlyCommand("gh", ["api", endpoint, "-X", "GET"]));
+    for (const extra of [[], ["-X", "PATCH"], ["-X", "GET", "-f", "state=closed"], ["-f", "state=closed"], ["--method", "POST"]]) {
+      assert.throws(() => assertReadOnlyCommand("gh", ["api", endpoint, ...extra]));
+    }
+  }
+  for (const endpoint of ["repos/a/b/issues", "repos/a/b/issues/7/labels", "repos/a/b/issues/0", "user/repos", "users/x"]) {
+    assert.throws(() => assertReadOnlyCommand("gh", ["api", endpoint, "-X", "GET"]));
+  }
+  assert.throws(() => assertReadOnlyCommand("glab", ["api", "user", "-X", "GET"]));
+});
+
+test("GitHub claim verifier: passes only on complete evidence of this station's claim", async () => {
+  const good = {
+    number: 7, state: "open", labels: [{ name: "In-Progress" }], assignees: [],
+    repository_url: "https://api.github.com/repos/Example/Demo",
+  };
+  const verify = (issue, { user = { login: "Me" }, source = "github:example/demo#7", intake = {} } = {}) =>
+    createGitHubClaimVerifier({
+      run: async (_cmd, args) => {
+        const answer = args[1] === "user" ? user : issue;
+        if (answer instanceof Error) throw answer;
+        return typeof answer === "string" ? answer : JSON.stringify(answer);
+      },
+    })({
+      source,
+      stationReg: { forgeRepo: "example/demo" },
+      manifest: { intake: { claimLabel: "in-progress", blockedLabel: "needs-human", ...intake } },
+    });
+
+  assert.equal(await verify(good), true);
+  assert.equal(await verify({ ...good, assignees: [{ login: "me" }] }), true);
+
+  const { labels, assignees, repository_url, ...bare } = good;
+  for (const issue of [
+    { ...good, state: "closed" },
+    { ...good, pull_request: {} },
+    { ...good, number: 8 },
+    { ...good, repository_url: "https://api.github.com/repos/example/moved" },
+    { ...good, labels: [] },
+    { ...good, labels: [{ name: "in-progress" }, { name: "needs-human" }] },
+    { ...good, labels: [{ name: "in-progress" }, null] },
+    { ...good, assignees: [{ login: "someone" }] },
+    { ...good, assignees: [{}] },
+    { ...bare, assignees, repository_url }, { ...bare, labels, repository_url }, { ...bare, labels, assignees },
+    [], "", "not json", new Error("HTTP 502"),
+  ]) assert.equal(await verify(issue), false, JSON.stringify(issue));
+
+  const mine = { ...good, assignees: [{ login: "me" }] };
+  for (const user of [new Error("offline"), {}, ""]) assert.equal(await verify(mine, { user }), false);
+  for (const source of ["github:other/demo#7", "jira:jira.example.com:CART-7"]) assert.equal(await verify(good, { source }), false);
+  for (const intake of [{ claimLabel: undefined }, { blockedLabel: undefined }]) assert.equal(await verify(good, { intake }), false);
 });

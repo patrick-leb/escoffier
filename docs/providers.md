@@ -96,7 +96,19 @@ Functions may return values or promises. A forge `ref` is `{forge,repo,number,ba
 
 Throw on transport failure, with numeric `status` or `code` where available. For read handlers, `401`, `403` or `authFailure:true` pauses the job. Confirmed transient reads (`429`, `502`, `503` or `transient:true`) can retry after 30, 120 and 480 seconds, respecting longer `retryAfterMs`. Other failures stop the run. The wrapper suppresses raw error messages. A lower-level custom handler returning `{ok:false}` fails rather than advancing `lastSuccess`. Do not treat a missing handler, failed read or queued briefing as evidence that the source is current.
 
-`providers` is **not** a valid project option. Claim, memory and delivery verifiers are not factory ports. When installed, independent consent authorizes new dispatches and tool-driven schedule changes, not the execution of each already enabled job. Start jobs paused; withdrawing a verifier alone does not pause existing jobs.
+`providers` is **not** a valid project option. Claim, memory and delivery verifiers are not factory ports; the factory includes a read-only [GitHub claim check](#check-a-github-claim) for Home. When installed, independent consent authorizes new dispatches and tool-driven schedule changes, not the execution of each already enabled job. Start jobs paused; withdrawing a verifier alone does not pause existing jobs.
+
+## Check a GitHub claim
+
+A Home station claims an issue by adding its manifest's `intake.claimLabel`. When it reports `claimed`, the host reads that issue through the signed-in `gh` and accepts only if the issue:
+
+- is open, is not a pull request and still belongs to the station's `forgeRepo`;
+- carries `claimLabel` and does not carry `blockedLabel` (letter case is ignored);
+- is unassigned, or is assigned to the signed-in `gh` user. Claiming does not assign anyone.
+
+A failed or incomplete read is a refusal. The check only runs `gh api` GET requests from a fixed allowlist; it never edits the issue. It proves the label is present, **not who added it**, so keep other tools from using the same label.
+
+A lower-level host that calls `start` with its own `verifyClaim({source, stationReg, manifest})` replaces this check for every tracker source. No Jira claim check is bundled, so Jira orders are refused at planning without one.
 
 ## Verify one Work Jira scope
 

@@ -52,7 +52,7 @@ function getApi(endpoint) {
 }
 
 const REST_READS = {
-  gh: /^repos\/[\w.-]+\/[\w.-]+\/(?:branches\/[^\s/]+|compare\/[\w.-]+|pulls(?:\/\d+(?:\/(?:files|reviews))?)?|commits\/[\w.-]+(?:\/(?:check-runs|status|pulls))?)(?:\?[^\s]+)?$/,
+  gh: /^repos\/[\w.-]+\/[\w.-]+\/(?:branches\/[^\s/]+|compare\/[\w.-]+|pulls(?:\/\d+(?:\/(?:files|reviews))?)?|commits\/[\w.-]+(?:\/(?:check-runs|status|pulls))?)(?:\?[^\s]+)?$|^repos\/[\w.-]+\/[\w.-]+\/issues\/[1-9]\d*$|^user$/,
   glab: /^projects\/[\w.%~-]+\/(?:merge_requests(?:\/\d+(?:\/(?:diffs|approvals|discussions))?)?|repository\/(?:branches\/[^\s/]+|compare|commits\/[\w.-]+\/(?:merge_requests|diff)))(?:\?[^\s]+)?$/,
 };
 
@@ -449,6 +449,46 @@ export function createGitHubEvidenceReader({
       mergeable,
       complete,
     });
+  };
+}
+
+/**
+ * Create a read-only check that a station's GitHub issue claim is visible on the forge.
+ * A claim adds the claim label and assigns nobody, so an unassigned issue is fine;
+ * an issue assigned only to other people is not ours.
+ */
+export function createGitHubClaimVerifier({ run } = {}) {
+  if (typeof run !== "function") {
+    throw new Error("createGitHubClaimVerifier requires an injected async `run(cmd, args)` port");
+  }
+
+  return async function verifyGitHubClaim({ source, stationReg, manifest }) {
+    const { claimLabel, blockedLabel } = manifest?.intake ?? {};
+    if (!isNonEmptyString(claimLabel) || !isNonEmptyString(blockedLabel)) return false;
+    const repo = stationReg?.forgeRepo;
+    const [, name, number] = /^github:([^#]+)#([1-9]\d*)$/.exec(source) ?? [];
+    if (!name || name !== repo) return false;
+
+    const read = async (endpoint) => {
+      const { ok, data } = decodePortResponse(await runReadOnly(run, "gh", getApi(endpoint)));
+      return ok && isPlainObject(data) ? data : null;
+    };
+    try {
+      const issue = await read(`repos/${repo}/issues/${number}`);
+      // A transferred issue redirects to its new repository.
+      if (issue?.repository_url?.toLowerCase() !== `https://api.github.com/repos/${repo}` ||
+        issue.number !== Number(number) || issue.state !== "open" || Object.hasOwn(issue, "pull_request") ||
+        !Array.isArray(issue.labels) || !issue.labels.every((l) => typeof l?.name === "string") ||
+        !Array.isArray(issue.assignees) || !issue.assignees.every((a) => isNonEmptyString(a?.login))) return false;
+
+      const labels = issue.labels.map((l) => l.name.toLowerCase());
+      if (!labels.includes(claimLabel.toLowerCase()) || labels.includes(blockedLabel.toLowerCase())) return false;
+      if (issue.assignees.length === 0) return true;
+      const me = (await read("user"))?.login;
+      return isNonEmptyString(me) && issue.assignees.some((a) => a.login.toLowerCase() === me.toLowerCase());
+    } catch {
+      return false;
+    }
   };
 }
 

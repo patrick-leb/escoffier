@@ -38,6 +38,7 @@ export function createEscoffierPlugin(providers) {
           product,
           providers: providers ?? {},
           forgeRead: product.createGitHubEvidenceReader({ run: runForge }),
+          verifyGitHubClaim: product.createGitHubClaimVerifier({ run: runForge }),
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,
           async openPass(options) {
             const mod = await import("../pass/index.js")

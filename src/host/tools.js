@@ -1,6 +1,7 @@
 import {
   ABOYEUR_AGENT_ID,
   HEAD_AGENT_ID,
+  GITHUB_SOURCE_RE,
   JIRA_SOURCE_RE,
   MAX_BRIEF_LEN,
   MAX_INTAKE_ITEMS,
@@ -150,6 +151,37 @@ export function validateOrderAgainstPolicy(order, policy) {
   }
 
   return { ok: true, order: { id: order.id, nodes: sanitizedNodes } }
+}
+
+// An installed verifyClaim always wins. The bundled one covers GitHub issues on Home only.
+function claimVerifier(deps, policy, source) {
+  if (typeof deps.verifyClaim === "function") return deps.verifyClaim
+  if (policy.profile === "home" && GITHUB_SOURCE_RE.test(source) && typeof deps.verifyGitHubClaim === "function") {
+    return deps.verifyGitHubClaim
+  }
+  return null
+}
+
+// Refuse a tracker node whose claim could never be verified, before a cook starts on it.
+function unclaimableNode(order, policy, deps) {
+  for (const { id: nodeId, station, source } of order.nodes) {
+    if (isDirectSource(source) || isBuildSource(source)) continue
+    const verifier = claimVerifier(deps, policy, source)
+    const refuse = (reason, nextAction) => ({ ok: false, code: "blocked", reason, nodeId, source, nextAction })
+    if (!verifier) {
+      return refuse("claim_verifier_unavailable",
+        `This installation cannot check who holds ${source}, so the order would stall. Use a direct: source for a report${policy.profile === "home" ? " or a build: source for a pull request" : ""}, or have the operator install verifyClaim.`)
+    }
+    if (verifier !== deps.verifyGitHubClaim) continue
+    if (!source.startsWith(`github:${policy.stationsById.get(station).forgeRepo}#`)) {
+      return refuse("source_outside_station_repo", "Send the issue to the station that owns its repository.")
+    }
+    const { claimLabel, blockedLabel } = policy.manifestsById.get(station)?.intake ?? {}
+    if ([claimLabel, blockedLabel].some((label) => typeof label !== "string" || !label)) {
+      return refuse("claim_labels_missing", "Set intake.claimLabel and intake.blockedLabel in the station manifest.")
+    }
+  }
+  return null
 }
 
 function nodeMode(node) {
@@ -477,6 +509,9 @@ export async function registerTools({
         }
 
         const order = validated.order
+        const unclaimable = unclaimableNode(order, policy, deps)
+        if (unclaimable) return jsonContent(unclaimable)
+
         const proposalId = `prop-order-${order.id}-${now()}-${++proposalSeq}`
         const stations = [...new Set(order.nodes.map((n) => n.station))]
         const modes = order.nodes.map((n) => ({ nodeId: n.id, station: n.station, mode: nodeMode(n) }))
@@ -1329,12 +1364,19 @@ export async function registerTools({
 
           // A chat build has no external ticket: the admitted order is the claim.
           if (outcome === "claimed" && !build) {
-            if (typeof deps.verifyClaim !== "function") {
+            const verifyClaim = claimVerifier(deps, state.policy, source)
+            if (!verifyClaim) {
               return jsonContent({ ok: false, code: "blocked", reason: "claim_verifier_unavailable" })
             }
-            const okClaim = await deps.verifyClaim({ source, stationReg, manifest })
+            const okClaim = await verifyClaim({ source, stationReg, manifest })
             if (!okClaim) {
-              return jsonContent({ ok: false, code: "denied", reason: "claim_ownership_unverified" })
+              return jsonContent({
+                ok: false,
+                code: "denied",
+                reason: "claim_ownership_unverified",
+                nextAction:
+                  "The tracker does not show this claim, or could not be read. Do not start work. A GitHub issue must be open, in this station's repository, carry the claim label, lack the blocked label and not be assigned to someone else. Correct the claim and report again, or report claim-conflict.",
+              })
             }
           }
 

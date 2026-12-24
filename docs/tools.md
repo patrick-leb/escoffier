@@ -81,6 +81,15 @@ For a registered [Orchard catalog](orchard.md), the equivalent routing form is:
 
 `product`, nonempty `areas`, `orderId` and `mode` (`build` or `report`) are needed for routing. `brief` is optional; the default uses the product and area names. The host assigns `n1`, `n2`, …, derives `after` from direct edges and creates `build:` or `direct:` sources to match `mode`. **Direct sources are report-only.** Do not use them to authorize code delivery. Tracker sources have the form `github:owner/repo#42` or `jira:site.example:CART-42` and need separate ownership and delivery evidence.
 
+A tracker order starts with a claim that the host must verify, so `pass_plan` refuses one that could never pass:
+
+| Source | Default installation |
+|---|---|
+| `github:` on Home | Accepted for the station's own repository when its manifest sets `intake.claimLabel` and `intake.blockedLabel`. See [how a claim is checked](providers.md#check-a-github-claim). |
+| `jira:`, or any tracker source on Work | Refused with `claim_verifier_unavailable`. The plugin has no Jira client. An operator must supply `verifyClaim` through a lower-level host. |
+
+Orders already dispatched are not affected.
+
 A build is `done` only when the host reads its pull request through `gh` and finds the station's repository and base branch, the reported head commit, passing CI and an internal review of that commit. The station is told never to merge; that is an instruction, not a technical block, so use branch protection if you need one. Merging stays with you, including any sensitive files. A later node starts when an earlier build's pull request is ready, **not when it is merged**. The slot is held until the station removes its worktree. The OpenCode server's environment needs a signed-in `gh`; without it, completion returns `forge_observation_unavailable`.
 
 Planning stores a pending proposal, not a dispatch. The result includes `proposalId`, `digest`, `orderId`, `stations`, `modes`, `expiresAt` and `nextAction`. A blocked route needs clarification, not a larger order guessed by the model.
@@ -117,7 +126,7 @@ These are restricted agent tools, not buttons for the operator. The examples sho
 
 The station must be active locally. The host rechecks the ready binding, live root, profile, agent, session and held `reserved` node. Only `leased`, `sent` and `uncertain` tasks can report. A `pending` task, a terminal delivery or a repeated latest checkpoint is rejected. A terminal report before `sent` is recorded for reconciliation, not permission to send the prompt again.
 
-All fields are required. `summary` is the complete report, up to 20,000 characters after control characters are removed. A longer one is refused with `summary_too_long` and the limit; nothing is recorded or cut, so the station can shorten it and report again. `outcome` is `claimed`, `claim-conflict`, `worktree-ready`, `pr-open`, `done` or `failed`. For tracker delivery, `pr-open` and `done` require `ref` with `forge` (`github` or `gitlab`), `repo` (1–200 characters), positive integer `number`, `base` (1–128 characters) and `head` (7–64 hexadecimal characters). Use `null` when no ref applies. Ownership and merge verification require injected evidence; a reported checkpoint alone does not prove either. `finished: false` can mean a checkpoint or an early terminal report awaiting reconciliation.
+All fields are required. `summary` is the complete report, up to 20,000 characters after control characters are removed. A longer one is refused with `summary_too_long` and the limit; nothing is recorded or cut, so the station can shorten it and report again. `outcome` is `claimed`, `claim-conflict`, `worktree-ready`, `pr-open`, `done` or `failed`. For tracker delivery, `pr-open` and `done` require `ref` with `forge` (`github` or `gitlab`), `repo` (1–200 characters), positive integer `number`, `base` (1–128 characters) and `head` (7–64 hexadecimal characters). Use `null` when no ref applies. The host checks a `claimed` report on the tracker and answers `claim_ownership_unverified` when the evidence is absent, incomplete or unreadable. A reported checkpoint alone proves neither ownership nor a merge. `finished: false` can mean a checkpoint or an early terminal report awaiting reconciliation.
 
 **`pass_intake_report`** requires the bound Work `aboyeur-jira` session and an active local agent run:
 
