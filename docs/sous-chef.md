@@ -1,6 +1,6 @@
 # Sous Chef: a kitchen that repairs itself
 
-The Sous Chef watches the kitchen. When Escoffier itself hits a problem, it orders a fix with a regression test at the station that holds Escoffier's own code. If that station lands its own changes, the fix is pushed, checked, reviewed and merged without you. It is off by default and works on Home only.
+The Sous Chef watches the kitchen. When Escoffier itself hits a problem, it orders a fix with a regression test at the station that holds Escoffier's own code. The fix is pushed, checked, reviewed and merged without you. It is off by default and works on Home only.
 
 The Sous Chef is a check in the host, not an AI agent: it uses no tokens and has no tools. The station's Chef de Partie and cooks do the work, under the same rules as any other order.
 
@@ -8,7 +8,8 @@ The Sous Chef is a check in the host, not an AI agent: it uses no tokens and has
 
 Ask Head Chef, for example: "Let the kitchen fix itself, its code is in station escoffier." Head Chef applies `pass_settings` with `{"sousChef":"escoffier"}`; `null` turns it off.
 
-- For fixes that merge by themselves, that station also needs [`landing: "merge"`](tools.md#give-a-station-its-own-rules). Otherwise each fix stops at a checked pull request.
+- The station must [land its own changes](tools.md#give-a-station-its-own-rules) (`landing: "merge"`).
+- Your GitHub login must be able to merge in the station's repository. The host asks GitHub before it orders a fix, and orders nothing without a clear yes. So with your own fork, fixes stay in your fork, and nobody sends automatic pull requests to a project they do not maintain.
 - To install merged fixes by themselves, the machine needs an updater that follows the base branch. Escoffier does not contain one.
 
 ## What it reacts to
