@@ -30,6 +30,7 @@ import {
   createRegisterProjectTool,
   loadDynamicRegistrations,
 } from "./registration-tool.js"
+import { createRecoverTool } from "./recover-tool.js"
 import { matchesRepo } from "./providers.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
@@ -308,6 +309,7 @@ export async function registerTools({
             state: t.state,
             due: t.due,
             attempt: t.attempt,
+            reason: t.result?.reason ?? null,
             ...reportOf(t),
           }))
 
@@ -987,6 +989,9 @@ export async function registerTools({
 
     // 7. pass_register_project (Home HQ observe-mode metadata-only registration)
     editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
+
+    // pass_recover (Head Chef ONLY; ends or restarts one stuck node)
+    editor.add(createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }))
 
     // 8. pass_intake_report (Work aboyeur-jira ONLY)
     editor.add({

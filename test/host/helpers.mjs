@@ -114,6 +114,8 @@ export function createFakeCtx({
   const permissionEvaluateHooks = []
   const sessions = new Map()
   const sessionHistory = new Map()
+  const running = new Set()
+  const interrupts = []
   const prompts = []
   const forms = new Map()
   const permissionAsserts = []
@@ -348,7 +350,7 @@ export function createFakeCtx({
       },
       async get({ sessionID }) {
         const s = sessions.get(sessionID)
-        if (!s) throw new Error(`Session not found: ${sessionID}`)
+        if (!s) throw Object.assign(new Error(`Session not found: ${sessionID}`), { _tag: "SessionNotFoundError" })
         return {
           ...s,
           location: s.location ? { ...s.location } : undefined,
@@ -374,6 +376,20 @@ export function createFakeCtx({
         }
         sessionHistory.get(sessionID).push(entry)
         return { id: entry.id, delivery }
+      },
+      async list({ parentID }) {
+        return { data: [...sessions.values()].filter((s) => s.parentID === parentID), cursor: { previous: null, next: null } }
+      },
+      async remove({ sessionID }) {
+        sessions.delete(sessionID)
+      },
+      // As in OpenCode 2.6.7: answers at once when idle, otherwise only when the session stops.
+      async wait({ sessionID }) {
+        while (running.has(sessionID)) await new Promise((r) => setTimeout(r, 20).unref())
+      },
+      async interrupt({ sessionID }) {
+        interrupts.push(sessionID)
+        return { interrupted: running.delete(sessionID) }
       },
       async context({ sessionID }) {
         return [...(sessionHistory.get(sessionID) ?? [])]
@@ -507,6 +523,8 @@ export function createFakeCtx({
       tools,
       sessions,
       sessionHistory,
+      running,
+      interrupts,
       prompts,
       forms,
       permissionAsserts,

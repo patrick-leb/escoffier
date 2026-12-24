@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { connect, transaction, verify } from "./storage.js"
-import { envelope, valid } from "./validate.js"
+import { attemptKey, envelope, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -85,7 +85,7 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
   const done = new Set(order.nodes.filter(n => n.state === "done").map(n => n.id))
   if (!node.after.every(id => done.has(id))) return fail("blocked")
   if (slots.size >= limit) return fail("full")
-  const result = enqueue(db, `dispatch:${orderId}:${nodeId}`, "station", station,
+  const result = enqueue(db, `dispatch:${attemptKey(orderId, node)}`, "station", station,
     {orderId, nodeId, source, brief}, now)
   if (result.ok) {
     node.state = "reserved"
@@ -137,6 +137,36 @@ function transition(db, c) {
   return saveTask(db, {...task, state: c.state, result: c.result, worker: null, until: null})
 }
 
+// The operator ends or restarts one node. `rev` is the ledger revision the host
+// based its evidence on, so nothing can be leased, sent or reported in between.
+function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
+  if (rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
+  const all = orders(db)
+  const order = all.find(o => o.id === orderId)
+  const node = order?.nodes.find(n => n.id === nodeId)
+  if (!node) return fail("missing")
+  const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(`dispatch:${attemptKey(orderId, node)}`)
+  const task = row && decode(row)
+  const old = db.prepare("SELECT version,data FROM records WHERE space='binding' AND key=?").get(node.station)
+  if (rebind && !old) return fail("missing")
+  if (type === "cancel") {
+    if (terminal(node.state) || task?.state === "leased" && task.until > now) return fail("conflict")
+    node.state = "failed" // a held slot still waits for the verified release
+    if (task) saveTask(db, {...task, state: "failed", worker: null, until: null,
+      result: {...task.result, reason: "cancelled", note: reason}})
+  } else {
+    if (node.state !== "failed" || node.held || all.some(o => o.nodes.some(other =>
+      other !== node && other.source === node.source && (other.held || other.state === "done")))) return fail("conflict")
+    if (task) saveTask(db, {...task, state: "superseded"})
+    node.state = "waiting"
+    node.attempt = (node.attempt ?? 1) + 1
+  }
+  if (rebind) put(db, {space: "binding", key: node.station, version: old.version,
+    data: {...JSON.parse(old.data), status: "unbound", sessionID: null}})
+  saveOrder(db, touchOrder(order, now))
+  return ok(node)
+}
+
 function execute(db, c) {
   switch (c.type) {
     case "submit": {
@@ -152,6 +182,8 @@ function execute(db, c) {
     }
     case "reserve":
     case "release": return admission(db, c)
+    case "cancel":
+    case "retry": return revise(db, c)
     case "put": return put(db, c)
     case "enqueue": return enqueue(db, c.taskId, c.kind, c.target, c.payload, c.due)
     case "lease": return lease(db, c)

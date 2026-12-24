@@ -1,4 +1,4 @@
-import { ABOYEUR_AGENT_ID, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
+import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
 import { safeRealpath } from "./policy.js"
 
 function findRecord(snapshot, space, key) {
@@ -108,18 +108,20 @@ export async function ensureBoundRoot({
     return { ok: true, sessionID: existing.data.sessionID, binding: existing.data, created: false }
   }
 
-  if (existing?.data?.status === "binding") {
+  // A half-made binding is taken over once stale. The CAS below stops a slow first maker from committing.
+  if (existing?.data?.status === "binding" && now() - existing.data.boundAt < BINDING_STALE_MS) {
     return { ok: false, reason: "binding_in_progress" }
   }
 
-  // Reserve unique binding slot via CAS (version 0) before creating root session
+  // Reserve unique binding slot via CAS before creating root session
+  const version = existing?.version ?? 0
   const reserveRes = await pass.apply({
     type: "put",
-    id: `binding:reserve:${bindingKey}:${workerId}`,
+    id: `binding:reserve:${bindingKey}:${workerId}:${version}`,
     now: now(),
     space: "binding",
     key: bindingKey,
-    version: 0,
+    version,
     data: {
       key: bindingKey,
       profile,
@@ -149,8 +151,23 @@ export async function ensureBoundRoot({
     return { ok: false, reason: "binding_reservation_conflict", code: reserveRes.code }
   }
 
-  // Create root session without parentID, binding native location and Escoffier metadata
+  // Undo our own reservation, and remove the session we just made: it was never prompted.
   let created
+  const abandon = async (failure) => {
+    if (created?.id) await ctx.session.remove?.({ sessionID: created.id }).catch(() => {})
+    await pass.apply({
+      type: "put",
+      id: `binding:abandon:${bindingKey}:${reserveRes.value.version}`,
+      now: now(),
+      space: "binding",
+      key: bindingKey,
+      version: reserveRes.value.version,
+      data: { ...reserveRes.value.data, status: "unbound" },
+    })
+    return { ok: false, ...failure }
+  }
+
+  // Create root session without parentID, binding native location and Escoffier metadata
   try {
     created = await ctx.session.create({
       title,
@@ -161,17 +178,17 @@ export async function ensureBoundRoot({
       },
     })
   } catch (err) {
-    return { ok: false, reason: "session_create_failed", message: String(err?.message ?? err) }
+    return abandon({ reason: "session_create_failed", message: String(err?.message ?? err) })
   }
 
   if (!created?.id || !isRootSession(created)) {
-    return { ok: false, reason: "created_session_not_root" }
+    return abandon({ reason: "created_session_not_root" })
   }
 
   try {
     await ctx.session.switchAgent({ sessionID: created.id, agent: expectedAgent })
   } catch (err) {
-    return { ok: false, reason: "session_switch_agent_failed", message: String(err?.message ?? err) }
+    return abandon({ reason: "session_switch_agent_failed", message: String(err?.message ?? err) })
   }
 
   const readyData = {
@@ -195,7 +212,7 @@ export async function ensureBoundRoot({
     data: readyData,
   })
   if (!commitRes.ok) {
-    return { ok: false, reason: "binding_commit_failed", code: commitRes.code }
+    return abandon({ reason: "binding_commit_failed", code: commitRes.code })
   }
 
   return { ok: true, sessionID: created.id, binding: readyData, created: true }
@@ -217,6 +234,9 @@ export function buildStationDispatchPrompt({ task, stationReg }) {
     `brief: ${clampString(brief, 2000)}`,
     ``,
     `Instructions:`,
+    ...(task.id.includes("#")
+      ? [`- This is a retry. An earlier attempt was stopped: check for its branch, pull request or claim first, and continue from it instead of duplicating it.`]
+      : []),
     ...(reportOnly
       ? [`- Direct report-only investigation. Do not modify source files, do not create worktrees, do not call external providers.`]
       : build
@@ -302,7 +322,7 @@ export async function submitQueuedStationPrompt({
       fence: task.fence,
       state: "uncertain",
       due: null,
-      result: { reason: "prompt_submission_ambiguous", error: clampString(String(err?.message ?? err), 200) },
+      result: { reason: "prompt_submission_ambiguous", sessionID: bound.sessionID, error: clampString(String(err?.message ?? err), 200) },
     })
     return { ok: false, stage: "prompt", reason: "prompt_submission_ambiguous" }
   }

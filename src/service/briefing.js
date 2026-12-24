@@ -21,7 +21,7 @@ export function briefing(snapshot, now) {
     entry.free = count(station.free)
   }
   const since = snapshot?.lastBriefing ?? 0
-  const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key,r.data?.reportedAt]))
+  const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key.split("#")[0],r.data?.reportedAt]))
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
   for (const order of list(snapshot?.orders)) {
     for (const node of list(order.nodes)) {

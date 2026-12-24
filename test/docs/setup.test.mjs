@@ -100,7 +100,7 @@ test("the tool reference covers the registered closed input objects", async () =
     ctx: { tool: { transform: (register) => register({ add: (tool) => tools.set(tool.name, tool) }) } },
   });
   const reference = read("docs/tools.md");
-  assert.equal(tools.size, 9);
+  assert.equal(tools.size, 10);
   for (const [name, { input }] of tools) {
     assert.ok(reference.includes(`\`${name}\``), `Missing tool ${name}`);
     assert.equal(input.additionalProperties, false);
@@ -108,7 +108,8 @@ test("the tool reference covers the registered closed input objects", async () =
       assert.ok(reference.includes(field), `Missing ${name}.${field}`);
     }
   }
-  const [, , report, intake] = blocks(reference);
+  const [, , recover, report, intake] = blocks(reference);
+  assert.deepEqual(Object.keys(recover).sort(), [...tools.get("pass_recover").input.required].sort());
   assert.deepEqual(Object.keys(report).sort(), [...tools.get("pass_report").input.required].sort());
   assert.deepEqual(Object.keys(intake).sort(), [...tools.get("pass_intake_report").input.required].sort());
 });

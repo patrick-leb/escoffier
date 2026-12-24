@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers nine tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers ten tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -14,7 +14,7 @@ Head Chef is the conversational entry point at `headRoot`. You are the Executive
 | `stations` | Each station's `id`, `root`, `limit`, `localActive`, `boundSessionId` and `bindingStatus`. `unbound` is normal before a first handoff. The limit is not the number of free slots. Home Head Chef observe-only registrations appear with `bindingStatus: "observe-only"`, `source: "registered"`, `dispatchable: false` and `limit: 0`. |
 | `products` | Summary of policy catalog and Home Head Chef observe-only product entries. |
 | `orders` | Each `id` and its nodes: `id`, `station`, `source`, `after`, `state`, `held`. A terminal node can still occupy a slot. |
-| `tasks` | `id`, `kind`, `target`, `state`, `due`, `attempt`, and `report` once the station has reported. A `sent` prompt is not a completed report. |
+| `tasks` | `id`, `kind`, `target`, `state`, `due`, `attempt`, `reason`, and `report` once the station has reported. `reason` says why a dispatch waits or stopped, for example `binding_in_progress` or `cancelled`. A retried node has a task per attempt; `superseded` marks an old one. A `sent` prompt is not a completed report. |
 | `pendingDecisions` | `id`, `action`, `reason`, `digest`, `expiresAt`. An opaque Slack escalation can have a reason but no digest or expiry. It is not a dispatch proposal. |
 | `integrations` | `memory`, `slack`, `jiraAgent`. These describe configuration or local availability, not verified provider connectivity. |
 
@@ -105,6 +105,19 @@ Planning stores a pending proposal, not a dispatch. The result includes `proposa
 Reject or cancel if the scope differs. In both cases the host checks session, actor, proposal digest, loaded policy revision and expiry before consuming a decision once. A stale proposal needs a new plan. A digest identifies the proposal, **not the person responding**. See [the local client trust boundary](safety.md#an-order-is-not-an-approval).
 
 After consuming the proposal, the host submits the order and returns `admitted` and `blocked` entries from an admission pass. Match them by order and node ID. A node waiting for prerequisites may be in neither list. Dispatch loads the station's project if needed and wakes its worker right away. The worker checks the queue asynchronously; the default tick interval is 15 seconds and lease duration is 60 seconds. Follow [the task and node states](recovery.md#read-a-dispatch-record), not the presence of a consumed proposal alone.
+
+## Cancel or retry a stuck node
+
+**`pass_recover`** ends or restarts one node. All four fields are required:
+
+```json
+{"orderId":"o1","nodeId":"n1","action":"retry","reason":"The station session was deleted."}
+```
+
+- **`cancel`** works on a `waiting` or in-flight (`reserved`) node. The node becomes `failed` with the reason `cancelled`, and later nodes stay blocked.
+- **`retry`** works on an in-flight or `failed` node. The node goes back to `waiting` and gets a new task, `dispatch:o1:n1#2`. A late report for the old task is refused. If the station's bound session is missing or runs another agent, the station binds a new one. It never adopts a session by its title.
+
+It follows the same rule as dispatch: no separate prompt by default, and independent consent when `verifyConsent` is installed. Before it changes the node, it interrupts the old cook and its subagents and checks that they are idle. It never deletes a worktree. A cancelled node keeps its slot until the [verified release](recovery.md#no-free-slots); a retry is refused while earlier work may still exist. See [each refusal and what to do](recovery.md#cancel-or-retry-a-stuck-order).
 
 ## Manage a schedule
 

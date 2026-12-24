@@ -36,6 +36,8 @@ export const MAX_SUMMARY_LEN = 20_000
 export const SUMMARY_PREVIEW_LEN = 160
 export const MAX_REVISION_LEN = 128
 export const DEFAULT_LEASE_TTL_MS = 60_000
+// Past its lease, a worker can no longer send the prompt it was binding a session for.
+export const BINDING_STALE_MS = 2 * DEFAULT_LEASE_TTL_MS
 export const DEFAULT_CONSENT_TTL_MS = 300_000
 export const DEFAULT_TICK_MS = 15_000
 export const RETRY_DELAYS_MS = Object.freeze([30_000, 120_000, 480_000])
@@ -52,6 +54,7 @@ export const HEAD_TOOLS = Object.freeze([
   "pass_schedule",
   "pass_briefing",
   "pass_settings",
+  "pass_recover",
 ])
 
 export const REGISTER_PROJECT_TOOL = "pass_register_project"

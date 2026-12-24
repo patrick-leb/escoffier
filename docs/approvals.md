@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Operator cookbook · Local preview
 
-**This setup is optional.** Without a `verifyConsent` function, `pass_dispatch`, `pass_schedule` and `pass_settings` go ahead with a valid proposal and no separate approval prompt. Install a verifier when you want to approve each one. Neither a chat reply nor an OpenCode form proves who approved it.
+**This setup is optional.** Without a `verifyConsent` function, `pass_dispatch`, `pass_schedule`, `pass_settings` and `pass_recover` go ahead with a valid proposal and no separate approval prompt. Install a verifier when you want to approve each one. Neither a chat reply nor an OpenCode form proves who approved it.
 
 This cookbook uses the shipped Ed25519 verifier. It signs **one frozen proposal for one session and one form**. It does not authorize a future proposal, a merge, a Jira claim or a Slack reply. It does not stop previously admitted work. Start with the disposable [Home sandbox](install.md), not production state.
 

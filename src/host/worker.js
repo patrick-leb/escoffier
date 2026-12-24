@@ -8,6 +8,7 @@ import {
   isDirectSource,
   sha256Hex,
 } from "./constants.js"
+import { attemptKey } from "../pass/validate.js"
 import { collectProfileOccupancy, verifySafeForRelease } from "./board.js"
 import {
   ensureAboyeurRoot,
@@ -131,7 +132,7 @@ export function createWorker({
         const stationOcc = occupancy.byStation.get(node.station)?.occupied ?? []
         const reserveRes = await pass.apply({
           type: "reserve",
-          id: `slot:${order.id}:${node.id}`,
+          id: `slot:${attemptKey(order.id, node)}`,
           now: now(),
           orderId: order.id,
           nodeId: node.id,
@@ -213,6 +214,32 @@ export function createWorker({
     return { recovered, reconciled }
   }
 
+  async function requeueUnsent(task, reason) {
+    const ts = now()
+    const result = { reason }
+    const settled = await pass.apply({
+      type: "settle",
+      id: `settle:unsent:${task.id}:${task.fence}`,
+      now: ts,
+      taskId: task.id,
+      fence: task.fence,
+      state: "pending",
+      due: ts + RETRY_DELAYS_MS[Math.min(task.attempt, RETRY_DELAYS_MS.length) - 1],
+      result,
+    })
+    if (settled.ok) return
+    // The lease ran out first. Only this worker knows that nothing was sent; a cancelled task stays cancelled.
+    await pass.apply({ type: "recover", id: `recover:unsent:${task.id}:${task.fence}`, now: ts })
+    await pass.apply({
+      type: "resolve",
+      id: `resolve:unsent:${task.id}:${task.fence}`,
+      now: ts,
+      taskId: task.id,
+      state: "pending",
+      result,
+    })
+  }
+
   /**
    * Leases and submits pending station dispatches ONLY for active stations registered at THIS location.
    */
@@ -251,7 +278,11 @@ export function createWorker({
           workerId,
         })
         dispatched.push({ taskId: task.id, stationId, ...sendRes })
-        if (!sendRes.ok) break
+        if (!sendRes.ok) {
+          // Nothing was sent at these stages, so the dispatch can safely wait and try again.
+          if (["binding", "fence", "ticket"].includes(sendRes.stage)) await requeueUnsent(task, sendRes.reason)
+          break
+        }
       }
     }
 
@@ -899,15 +930,16 @@ export function createWorker({
 
   /**
    * Verifies safe release for a terminal node (never invokes forced worktree cleanup!).
+   * With `checkOnly`, runs the same checks on a node in any state and releases nothing.
    */
-  async function releaseNode({ orderId, nodeId, expectedBranch, expectedHead }) {
+  async function releaseNode({ orderId, nodeId, expectedBranch, expectedHead, checkOnly = false }) {
     const policy = getPolicy()
     if (!pass || !policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
     const snap = await pass.read()
     const found = getOrderNode(snap, orderId, nodeId)
     if (!found) return { ok: false, code: "missing", reason: "node_not_found" }
     const { node } = found
-    if (node.state !== "done" && node.state !== "failed") {
+    if (!checkOnly && node.state !== "done" && node.state !== "failed") {
       return { ok: false, code: "conflict", reason: "node_not_terminal", state: node.state }
     }
     if (!node.held) {
@@ -929,7 +961,10 @@ export function createWorker({
 
     const stationOcc = occ.byStation.get(stationReg.id)
     const boardEntry = stationOcc?.entriesBySource?.get(node.source)?.entry ?? null
-    const deliveryRecord = findRecord(snap, "delivery", `dispatch:${orderId}:${nodeId}`)
+    // Any attempt may have left work behind.
+    const taskId = `dispatch:${orderId}:${nodeId}`
+    const deliveries = snap.records.filter((r) => r.space === "delivery" && r.key.split("#")[0] === taskId)
+    const deliveryRecord = deliveries.find((r) => r.data?.ref) ?? deliveries.at(-1) ?? null
 
     const safety = verifySafeForRelease({
       source: node.source,
@@ -949,10 +984,11 @@ export function createWorker({
     if (!safety.ok) {
       return { ok: false, code: "blocked", ...safety }
     }
+    if (checkOnly) return { ok: true, mode: safety.mode }
 
     const relRes = await pass.apply({
       type: "release",
-      id: `release:${orderId}:${nodeId}`,
+      id: `release:${attemptKey(orderId, node)}`,
       now: now(),
       orderId,
       nodeId,

@@ -16,10 +16,15 @@ function copy(value, depth = 0) {
   return Object.fromEntries(Object.keys(value).sort().map(k => [k, copy(value[k], depth + 1)]))
 }
 
+// A retried node gets a new task. Its earlier task, events and reports keep the old name.
+export const attemptKey = (orderId, {id, attempt}) => `${orderId}:${id}${attempt > 1 ? `#${attempt}` : ""}`
+
 const fields = new Map([
   ["submit", ["order"]],
   ["reserve", ["orderId", "nodeId", "limit", "occupied"]],
   ["release", ["orderId", "nodeId"]],
+  ["cancel", ["orderId", "nodeId", "rev", "rebind", "reason"]],
+  ["retry", ["orderId", "nodeId", "rev", "rebind", "reason"]],
   ["put", ["space", "key", "version", "data"]],
   ["enqueue", ["taskId", "kind", "target", "payload", "due"]],
   ["lease", ["kind", "target", "worker", "ttl"]],
@@ -90,6 +95,9 @@ export function valid(c) {
     case "reserve": return slug(c.orderId) && slug(c.nodeId) && integer(c.limit) && c.limit > 0 &&
       Array.isArray(c.occupied) && c.occupied.every(key)
     case "release": return slug(c.orderId) && slug(c.nodeId)
+    case "cancel":
+    case "retry": return slug(c.orderId) && slug(c.nodeId) && integer(c.rev) && typeof c.rebind === "boolean" &&
+      typeof c.reason === "string" && c.reason.length > 0 && c.reason.length <= 1000
     case "put": return slug(c.space) && key(c.key) && recordKey(c.space, c.key) &&
       integer(c.version) && c.version >= 0
     case "enqueue": return key(c.taskId) && !c.taskId.startsWith("dispatch:") &&

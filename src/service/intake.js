@@ -168,7 +168,7 @@ export async function claimCheckpoint({profile,station,item,taskId}, io) {
   const scope = profile === "home" ? station?.forgeRepo : station?.jiraSite
   const claim = profile === "home" ? io.homeLabel : io.stationMcp
   if (!scope || !slug(station?.id) || !validItem(item,profile,scope) || !item.eligible ||
-      typeof taskId !== "string" || !/^dispatch:[a-z0-9][\w-]{0,63}:[a-z0-9][\w-]{0,63}$/i.test(taskId) ||
+      typeof taskId !== "string" || !/^dispatch:[a-z0-9][\w-]{0,63}:[a-z0-9][\w-]{0,63}(#\d+)?$/i.test(taskId) ||
       (profile === "home" ? station.intake?.provider !== "github-issues" : station.intake?.provider !== "jira-mcp") ||
       typeof claim !== "function" || typeof io.verifyOwner !== "function" ||
       io.conditional !== true) return decision("ask","coordination")

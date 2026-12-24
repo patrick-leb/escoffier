@@ -37,7 +37,8 @@ In the [DAG lab](offline.md#lab-1-release-two-branches-of-an-order), `cart` is a
 | `pending` | `reserved` | A slot is held. A worker can lease the task once `due` arrives. |
 | `leased` | `reserved` | Compare `worker`, `until`, `attempt` and `fence`. A stale fence or expired lease cannot settle this task. |
 | `sent` | `reserved` | Prompt receipt recorded. Check for a terminal report awaiting reconciliation. |
-| `uncertain` | `reserved` | The effect may have happened. Inspect evidence before deciding what to do. |
+| `uncertain` | `reserved` | The effect may have happened. Inspect evidence, then [cancel or retry](#cancel-or-retry-a-stuck-order). |
+| `superseded` | Any | An old attempt of a retried node. The current task is `dispatch:<order>:<node>#<attempt>`. |
 | `done` or `failed` | Same terminal state | The slot remains occupied until `held` becomes `false`. Only `done` unblocks dependents. |
 
 **Crash after the report:** The station recorded `done` or `failed` in `delivery` but the worker stopped before finishing the `sent` task. On the next tick at the active local station, the worker automatically finishes the task from that record if the task ID, station ID and source all match. It does not prompt the station again. A missing, nonterminal or mismatched record cannot finish the task. Check a fresh snapshot after the tick; [slot release](#no-free-slots) is a separate check.
@@ -51,7 +52,27 @@ Replaying an identical successful operation ID returns the saved receipt, **not*
 1. Note the profile, order ID, station, dispatch ID and last confirmed checkpoint. Do not submit another order.
 2. Check `opencode service status` if you run an OpenCode background service. Is the registered target location loaded? Is its bound root still using the station agent? Look for a pending permission request.
 3. Compare the session history with The Pass and the board. “Queued” is not a station report. A missing receipt after a crash means the prompt **may** have been sent.
-4. Hold the slot until the effect is known. Rebind a missing session only after inspection. Never adopt another session because its title looks right.
+4. Hold the slot until the effect is known. Never adopt another session because its title looks right.
+5. Ask Head Chef to [cancel or retry the node](#cancel-or-retry-a-stuck-order).
+
+## Cancel or retry a stuck order
+
+Some faults repair themselves. If a worker stops while it creates a station session, another attempt takes over the half-made binding after two minutes. If a dispatch fails **before** the prompt is sent, its task returns to `pending` and tries again after 30, 120 and then every 480 seconds. An ambiguous send is never repeated automatically.
+
+For the rest, ask Head Chef to cancel or retry the node, with a reason. It calls [`pass_recover`](tools.md#cancel-or-retry-a-stuck-node). If it cannot prove that this is safe, it refuses:
+
+| Reason | What to do |
+|---|---|
+| `dispatch_in_progress` | The prompt is being sent now. Ask again after `retryAt`, at most a minute later. |
+| `report_already_received` | Wait for the station's next tick. If its project is not loaded, open it. |
+| `station_session_shared` | Another order uses the same session, so it cannot be interrupted. Wait until it is idle, or stop or delete that session in OpenCode. |
+| `station_session_in_use`, `cook_still_running` | Stop the session in OpenCode, then ask again. |
+| `supervised_cleanup_required`, `orphan_worktree_exists` or another [release check](#no-free-slots) | Earlier work may still exist. Save it and clean up its worktree under supervision, then retry. |
+| `station_evidence_unreadable`, `kitchen_changed` | Check `pass_status`, then ask again. |
+
+A refused retry may already have stopped the old cook. Then the node is `failed` and keeps its slot until its worktree is cleaned up.
+
+**Limit:** OpenCode reports only the sessions that run in the same server process. Do not run two OpenCode servers on one kitchen: a cook in the other server looks idle. Background shell commands that a cook started are not checked either.
 
 ## No free slots
 

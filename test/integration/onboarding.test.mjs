@@ -360,6 +360,7 @@ export default Plugin.define({
         "pass_briefing:*",
         "pass_dispatch:*",
         "pass_plan:*",
+        "pass_recover:*",
         "pass_register_project:*",
         "pass_schedule:*",
         "pass_settings:*",
