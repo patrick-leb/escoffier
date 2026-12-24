@@ -73,8 +73,9 @@ See [tool inputs, responses and consent limits](tools.md). These are not termina
 
 | Caller | Tools | Boundary |
 |---|---|---|
-| Head Chef | `pass_status`, `pass_briefing` | Scoped reads |
-| Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule` | Draft a proposal; dispatch and schedule changes need approval only when `verifyConsent` is installed |
+| Head Chef | `pass_status`, `pass_briefing`, `pass_version`, `pass_doctor`, `pass_logs`, `pass_memory_status`, `pass_memory_search`, `pass_explain`, `pass_trace`, `pass_docs` | Scoped read-only status, diagnostics, logs, memory probe/search, and operating manual |
+| Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule`, `pass_settings` | Draft a proposal; dispatch, schedule, and settings changes need approval only when `verifyConsent` is installed |
+| Home Head Chef | `pass_register_project` | Register observe-only local Git repo metadata with interactive confirmation |
 | Bound station | `pass_report` | Checkpoints and results for its own task only |
 | Work discovery agent | `pass_intake_report` | Structured candidates for one pending Jira run, not a claim |
 | Sous Chef | None | Advice from supplied context only |

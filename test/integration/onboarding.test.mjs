@@ -359,11 +359,19 @@ export default Plugin.define({
       assert.deepEqual(headPerms.allowed, [
         "pass_briefing:*",
         "pass_dispatch:*",
+        "pass_docs:*",
+        "pass_doctor:*",
+        "pass_explain:*",
+        "pass_logs:*",
+        "pass_memory_search:*",
+        "pass_memory_status:*",
         "pass_plan:*",
         "pass_register_project:*",
         "pass_schedule:*",
         "pass_settings:*",
         "pass_status:*",
+        "pass_trace:*",
+        "pass_version:*",
         "subagent:sous-chef",
       ])
       assert.ok(

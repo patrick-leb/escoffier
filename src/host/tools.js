@@ -22,6 +22,7 @@ import {
 } from "./constants.js"
 import { collectProfileOccupancy } from "./board.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
+import { registerDiagnosticsTools } from "./diagnostics.js"
 import {
   buildPreviewCatalog,
   buildProductsSummary,
@@ -1416,6 +1417,17 @@ export async function registerTools({
           earlyTerminal,
         })
       },
+    })
+
+    // 10-17. Read-only Head Chef diagnostics and version-matched operating manual
+    registerDiagnosticsTools(editor, {
+      ctx,
+      pass,
+      state,
+      now,
+      kitchenHome,
+      homeDir,
+      deps,
     })
   })
 

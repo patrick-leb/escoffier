@@ -62,6 +62,14 @@ export function createWorker({
   const unloadedRoots = new Set()
 
   async function recordHealth(component, status, detail = null) {
+    state?.diagLog?.record({
+      level: status === "enabled" || status === "ok" ? "info" : "warn",
+      component: "health",
+      event: "health_recorded",
+      code: status,
+      message: `${component}: ${status}${detail ? ` (${detail})` : ""}`,
+      meta: { component, status },
+    })
     if (!pass) return
     try {
       const snap = await pass.read()
@@ -141,8 +149,24 @@ export function createWorker({
 
         if (reserveRes.ok) {
           admitted.push({ orderId: order.id, nodeId: node.id, taskId: reserveRes.value.id })
+          state?.diagLog?.record({
+            level: "info",
+            component: "worker",
+            event: "node_admitted",
+            code: "ok",
+            message: `Admitted ${order.id}:${node.id} on ${node.station}`,
+            meta: { orderId: order.id, nodeId: node.id, station: node.station },
+          })
         } else {
           blocked.push({ orderId: order.id, nodeId: node.id, reason: reserveRes.code })
+          state?.diagLog?.record({
+            level: "debug",
+            component: "worker",
+            event: "node_blocked",
+            code: reserveRes.code,
+            message: `Blocked ${order.id}:${node.id} (${reserveRes.code})`,
+            meta: { orderId: order.id, nodeId: node.id, station: node.station },
+          })
         }
       }
     }
@@ -210,6 +234,17 @@ export function createWorker({
       }
     }
 
+    if (recovered > 0 || reconciled.length > 0) {
+      state?.diagLog?.record({
+        level: "warn",
+        component: "worker",
+        event: "recover_reconcile",
+        code: "ok",
+        message: `Recovered ${recovered}, reconciled ${reconciled.length}`,
+        meta: { recovered, reconciledCount: reconciled.length },
+      })
+    }
+
     return { recovered, reconciled }
   }
 
@@ -251,6 +286,14 @@ export function createWorker({
           workerId,
         })
         dispatched.push({ taskId: task.id, stationId, ...sendRes })
+        state?.diagLog?.record({
+          level: sendRes.ok ? "info" : "warn",
+          component: "worker",
+          event: sendRes.ok ? "dispatch_sent" : "dispatch_failed",
+          code: sendRes.ok ? "ok" : (sendRes.reason ?? sendRes.code ?? "send_failed"),
+          message: `${sendRes.ok ? "Sent" : "Failed"} ${task.id} to ${stationId}`,
+          meta: { taskId: task.id, stationId, attempt: task.attempt },
+        })
         if (!sendRes.ok) break
       }
     }
@@ -466,6 +509,16 @@ export function createWorker({
         runId,
         activeLockRecord: lockRes.value,
       })
+      if (!runOutcome.ok) {
+        state?.diagLog?.record({
+          level: "warn",
+          component: "worker",
+          event: "job_failed",
+          code: runOutcome.reason ?? "job_failed",
+          message: `Job ${jobId} failed: ${runOutcome.reason ?? "unknown"}`,
+          meta: { jobId, taskId: task.id },
+        })
+      }
       executed.push({ jobId, taskId: task.id, ...runOutcome })
     }
 
@@ -1163,7 +1216,17 @@ export function createWorker({
       } catch (err) {
         if (unloadedRoots.has(root)) continue
         unloadedRoots.add(root)
-        await recordHealth(`project:${sha256Hex(root).slice(0, 12)}`, "unavailable", clampString(String(err?.message ?? err), 200))
+        const healthKey = `project:${sha256Hex(root).slice(0, 12)}`
+        const msg = clampString(String(err?.message ?? err), 200)
+        state?.diagLog?.record({
+          level: "warn",
+          component: "worker",
+          event: "wake_station_failed",
+          code: healthKey,
+          message: `Failed to wake station project: ${msg}`,
+          meta: { healthKey },
+        })
+        await recordHealth(healthKey, "unavailable", msg)
       }
     }
   }

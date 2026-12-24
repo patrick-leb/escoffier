@@ -182,7 +182,7 @@ test(
       const sousAfterDeny = sous.permissions.slice(sousDenyIdx + 1).filter((r) => r.effect !== "deny")
       assert.equal(sousAfterDeny.length, 0, "sous-chef must have ZERO allow exceptions")
 
-      // Verify head-chef allows ONLY exact 7 pass tools + subagent:sous-chef after deny-all
+      // Verify head-chef allows ONLY exact 15 pass tools + subagent:sous-chef after deny-all
       const headDenyIdx = head.permissions.findLastIndex(
         (r) => r.action === "*" && r.resource === "*" && r.effect === "deny",
       )
@@ -195,11 +195,19 @@ test(
       assert.deepEqual(headAllowed, [
         "pass_briefing:*",
         "pass_dispatch:*",
+        "pass_docs:*",
+        "pass_doctor:*",
+        "pass_explain:*",
+        "pass_logs:*",
+        "pass_memory_search:*",
+        "pass_memory_status:*",
         "pass_plan:*",
         "pass_register_project:*",
         "pass_schedule:*",
         "pass_settings:*",
         "pass_status:*",
+        "pass_trace:*",
+        "pass_version:*",
         "subagent:sous-chef",
       ])
 

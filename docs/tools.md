@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Version 0.4.0 · Inputs are JSON objects, not shell commands
 
-Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers nine tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
+Head Chef is the conversational entry point at `headRoot`. You are the Executive Chef. The host registers 17 tools, each with a closed input schema: no extra keys or model-supplied approval flags. Results are JSON serialized in the tool's `content` string. Inspect `ok` and, on failure, `code` and `reason` when present. No tool exposes raw ledger commands.
 
 ## Read status
 
@@ -134,4 +134,19 @@ All fields are required. `summary` is cleaned and limited to 1,000 characters. `
 
 All fields are required. Use the assigned `jobId`, exact `runId` (1–160 ASCII letters, digits, colon, underscore or hyphen), at most 100 unique items from the approved site, a `revision` of 1–128 ASCII letters, digits or `_.:+-`, and boolean eligibility. A verified report records candidate decisions and releases the run lock, **not Jira claims**. Do not infer assignment from a candidate action called `reserve`.
 
-**Next:** [Check agent isolation](safety.md) · [Review configuration defaults](configuration.md#project-options)
+## Diagnostics and operating manual
+
+All eight tools below are read-only, redacted, bounded, and restricted to `head-chef`. See [Diagnostics and operating manual](diagnostics.md) for state taxonomy, lifecycle guidance, and known gaps.
+
+| Tool | Inputs (closed object, no extra keys) | Returns |
+|---|---|---|
+| `pass_version` | `{}` | Package `version`, `passSchemaVersion`, `policyVersion`, `guiContract`, `nodeVersion`, `profile`, `policyRev`, `policyState`, `docsVersion`, `docsDigest`, `hostCompat`, and `capabilities`. |
+| `pass_doctor` | Optional `refreshMemory` (boolean), `stationId` (safe ID validated against policy). | `overall` (`healthy \| degraded \| unavailable \| disabled`), `checks` (policy, ledger, settings, agents, consent, memory, Jira, Slack, stations/bindings, orders/pickup, schedules), `summary`, and `recoveryDocs`. |
+| `pass_logs` | Optional `level` (`debug \| info \| warn \| error`), `component` (string), `sinceSeq` (integer ≥ 0), `search` (string), `limit` (integer 1–100, default 50). | Redacted in-memory ring-buffer `entries`, `totalBuffered`, `droppedCount`, `nextSeq`, and `truncated`. |
+| `pass_memory_status` | Optional `refresh` (boolean). | Memory `state` (`disabled \| enabled \| degraded \| unavailable \| unknown`), `legacyHealth`, `configured`, `backend`, sanitized `endpoint`, `timeoutMs`, `latencyMs`, `httpStatus`, `checkedAt`, `reason`, `searchAdapterAvailable`, `recovery`, and `docRef`. |
+| `pass_memory_search` | Required `query` (string, max 200 chars). Optional `product` (catalog name), `stationId` (registered station ID), `limit` (integer 1–20, default 10). | Policy-scoped, read-only keyword matches (or `code: "unavailable"` when no read-only `deps.searchMemory` adapter is wired). |
+| `pass_explain` | Required `subject` (`order \| station \| decision \| memory \| consent \| binding \| job`). Optional `id`, `orderId`, `nodeId`. | Evidence, plain-language `explanation`, actionable `recovery`, and verified `docRef` (`docId`, `anchor`). |
+| `pass_trace` | Optional `orderId`, `taskId`, `stationId`, `jobId`, `sinceRev` (integer ≥ 0), `limit` (integer 1–100, default 50). | Bounded, redacted timeline of `events`, `tasks`, `deliveries`, `decisions`, and `health`. |
+| `pass_docs` | Required `action` (`list \| search \| get`). Optional `query`, `docId`, `anchor`, `limit` (1–20), `maxChars` (200–8000). | Version-matched allowlisted manual listing, search hits, or section content (`version`, `docsDigest`). |
+
+**Next:** [Check agent isolation](safety.md) · [Review configuration defaults](configuration.md#project-options) · [Diagnostics guide](diagnostics.md)

@@ -909,6 +909,14 @@ export async function applySettingsChanges({
       })
       if (!reloaded.ok) {
         const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
+        state?.diagLog?.record({
+          level: "error",
+          component: "settings",
+          event: "settings_apply_rollback",
+          code: reloaded.reason ?? "reload_failed",
+          message: `Settings reload failed (${reloaded.reason}); rolledBack=${rollback.ok}`,
+          meta: { rolledBack: rollback.ok },
+        })
         return {
           ok: false,
           code: "invalid",
@@ -924,6 +932,14 @@ export async function applySettingsChanges({
           normalized.station.patch.maxConcurrentWorktrees
       if (!stationConsistent) {
         const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
+        state?.diagLog?.record({
+          level: "error",
+          component: "settings",
+          event: "settings_apply_rollback",
+          code: "policy_changed_during_apply",
+          message: `Settings apply detected drift; rolledBack=${rollback.ok}`,
+          meta: { rolledBack: rollback.ok },
+        })
         return {
           ok: false,
           code: "stale",
@@ -936,6 +952,14 @@ export async function applySettingsChanges({
     }
   } catch (err) {
     const rollback = rollbackFiles(writtenSnapshots, { writeRaw: restoreFile, unlink: unlinkFile })
+    state?.diagLog?.record({
+      level: "error",
+      component: "settings",
+      event: "settings_apply_failed",
+      code: "settings_write_failed",
+      message: `Settings write failed: ${clampString(err?.message || "write_error", 160)}`,
+      meta: { rolledBack: rollback.ok },
+    })
     return {
       ok: false,
       code: "error",
@@ -1014,6 +1038,15 @@ export async function applySettingsChanges({
       }
     }
   }
+
+  state?.diagLog?.record({
+    level: reloadErrors.length > 0 ? "warn" : "info",
+    component: "settings",
+    event: "settings_applied",
+    code: reloadErrors.length > 0 ? "reload_errors" : "ok",
+    message: `Settings applied (policyRev=${state.policy.policyRev.slice(0, 12)})`,
+    meta: { targets: validated.targets, reloadErrorCount: reloadErrors.length },
+  })
 
   return {
     ok: true,

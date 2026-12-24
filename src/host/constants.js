@@ -50,6 +50,14 @@ export const HEAD_TOOLS = Object.freeze([
   "pass_schedule",
   "pass_briefing",
   "pass_settings",
+  "pass_doctor",
+  "pass_logs",
+  "pass_memory_status",
+  "pass_memory_search",
+  "pass_explain",
+  "pass_docs",
+  "pass_version",
+  "pass_trace",
 ])
 
 export const REGISTER_PROJECT_TOOL = "pass_register_project"

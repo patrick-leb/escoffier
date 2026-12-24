@@ -7,6 +7,8 @@ import * as service from "../service/index.js"
 import * as product from "../product/index.js"
 import { registerAndVerifyAgents } from "./agents.js"
 import { registerCompactionModelTransform } from "./compaction.js"
+import { createDiagLog } from "./diag-log.js"
+import { probeMemoryStatus } from "./memory.js"
 import { loadAndIntersectPolicy, resolveKitchenHome } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
 import { registerRailRpc } from "./rail.js"
@@ -60,21 +62,6 @@ export function createEscoffierPlugin(providers) {
   })
 }
 
-async function probeMemoryHttp(url, timeoutMs) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  if (typeof timer.unref === "function") timer.unref()
-  try {
-    const res = await fetch(url, { method: "GET", signal: controller.signal })
-    await res.body?.cancel?.().catch(() => {})
-    return res.status < 500
-  } catch {
-    return false
-  } finally {
-    clearTimeout(timer)
-  }
-}
-
 /**
  * Starts the Escoffier host runtime for a single OpenCode location context.
  * Contract (`docs/escoffier/contracts.md`):
@@ -86,6 +73,11 @@ export async function start(ctx, deps = {}) {
   const kitchenHome = deps.kitchenHome ?? resolveKitchenHome(deps.env ?? process.env, homeDir)
   const installedProfile = deps.installedProfile ?? deps.env?.ESCOFFIER_PROFILE ?? null
   const workerId = deps.workerId ?? `worker-${randomUUID()}`
+  const diagLog = createDiagLog({
+    maxEntries: deps.diagLogMaxEntries ?? 500,
+    now,
+    homeDir,
+  })
 
   const policy = loadAndIntersectPolicy({
     options: ctx?.options ?? {},
@@ -94,36 +86,43 @@ export async function start(ctx, deps = {}) {
     kitchenHome,
     homeDir,
   })
-
-  // Optional Kitchen Memory probe: failure/absence marks degraded and NEVER halts dispatch
-  let memoryHealth = "disabled"
-  if (policy.ok && policy.memory) {
-    const timeoutMs = deps.memoryTimeoutMs ?? 500
-    if (typeof deps.probeMemory === "function") {
-      let timer = null
-      try {
-        const ok = await Promise.race([
-          Promise.resolve(deps.probeMemory()),
-          new Promise((resolve) => {
-            timer = setTimeout(() => resolve(false), timeoutMs)
-            if (typeof timer.unref === "function") timer.unref()
-          }),
-        ])
-        memoryHealth = ok ? "enabled" : "degraded"
-      } catch {
-        memoryHealth = "degraded"
-      } finally {
-        if (timer) clearTimeout(timer)
-      }
-    } else {
-      const memoryUrl =
-        deps.memoryUrl ??
-        (deps.env ?? process.env).KITCHEN_MEMORY_URL ??
-        "http://127.0.0.1:8765/mcp"
-      const ok = await probeMemoryHttp(memoryUrl, timeoutMs)
-      memoryHealth = ok ? "enabled" : "degraded"
-    }
+  if (policy.ok) {
+    diagLog.record({
+      level: "info",
+      component: "host",
+      event: "policy_loaded",
+      code: policy.profile,
+      message: `Loaded ${policy.profile} policy (mode=${policy.mode})`,
+      meta: { profile: policy.profile, mode: policy.mode, policyRev: policy.policyRev, stations: policy.stationsById.size },
+    })
+  } else {
+    diagLog.record({
+      level: "error",
+      component: "host",
+      event: "policy_failed",
+      code: policy.reason ?? "invalid_policy",
+      message: `Policy load failed: ${policy.reason ?? "unknown"}`,
+      meta: { location: ctx?.location?.directory ?? null },
+    })
   }
+
+  // Optional Kitchen Memory probe: failure/absence degrades cleanly and NEVER halts dispatch
+  const memoryStatus = await probeMemoryStatus({
+    policy,
+    env: deps.env ?? process.env,
+    deps,
+    now,
+    homeDir,
+  })
+  const memoryHealth = memoryStatus.legacyHealth
+  diagLog.record({
+    level: memoryStatus.state === "enabled" || memoryStatus.state === "disabled" ? "info" : "warn",
+    component: "memory",
+    event: "memory_probe",
+    code: memoryStatus.reason,
+    message: `Memory probe: ${memoryStatus.state}`,
+    meta: { state: memoryStatus.state, backend: memoryStatus.backend, latencyMs: memoryStatus.latencyMs, httpStatus: memoryStatus.httpStatus },
+  })
 
   let persistedSettings = { models: {}, rail: null, compaction: null }
   let settingsError = null
@@ -134,6 +133,13 @@ export async function start(ctx, deps = {}) {
       mergePersistedSettingsIntoPolicy(policy, persistedSettings)
     } else {
       settingsError = settingsRes.reason
+      diagLog.record({
+        level: "warn",
+        component: "settings",
+        event: "settings_error",
+        code: settingsError,
+        message: `Persisted settings failed to load: ${settingsError}`,
+      })
     }
   }
 
@@ -142,6 +148,9 @@ export async function start(ctx, deps = {}) {
     settings: persistedSettings,
     settingsError,
     memoryHealth,
+    memoryStatus,
+    diagLog,
+    hasVerifyConsent: false,
     enabledAgents: {},
     verificationErrors: {},
   }
@@ -150,9 +159,31 @@ export async function start(ctx, deps = {}) {
   if (policy.ok && deps.openPass) {
     try {
       pass = await deps.openPass({ file: policy.dbPath, profile: policy.profile })
-    } catch {
+      diagLog.record({
+        level: "info",
+        component: "pass",
+        event: "pass_ready",
+        code: policy.profile,
+        message: "Pass ledger opened",
+      })
+    } catch (err) {
       pass = null
+      diagLog.record({
+        level: "error",
+        component: "pass",
+        event: "pass_open_failed",
+        code: err?.code ?? "open_failed",
+        message: err?.message ?? "Failed to open Pass ledger",
+      })
     }
+  } else if (policy.ok && pass) {
+    diagLog.record({
+      level: "info",
+      component: "pass",
+      event: "pass_ready",
+      code: policy.profile,
+      message: "Pass ledger attached",
+    })
   }
   const service = deps.service ?? null
   const product = deps.product ?? null
@@ -168,12 +199,21 @@ export async function start(ctx, deps = {}) {
       verifyJiraScope: Object.hasOwn(providers ?? {}, "verifyJiraScope") ? providers.verifyJiraScope : null,
     }
   }
+  state.hasVerifyConsent = typeof deps.verifyConsent === "function"
 
   // Register and verify agents (fail closed if isolation cannot be verified)
   const agentResult = await registerAndVerifyAgents(ctx, state, pass && deps.verifyJiraScope)
   registrations.push(...agentResult.registrations)
   state.enabledAgents = agentResult.enabledAgents
   state.verificationErrors = agentResult.verificationErrors
+  diagLog.record({
+    level: Object.keys(agentResult.verificationErrors).length > 0 ? "warn" : "info",
+    component: "agents",
+    event: "agents_verified",
+    code: Object.keys(agentResult.verificationErrors).length > 0 ? "verification_errors" : "ok",
+    message: `Agents verified (head=${Boolean(agentResult.enabledAgents["head-chef"])}, sous=${Boolean(agentResult.enabledAgents["sous-chef"])}, aboyeur=${Boolean(agentResult.enabledAgents["aboyeur-jira"])})`,
+    meta: { enabledAgents: agentResult.enabledAgents, errorCount: Object.keys(agentResult.verificationErrors).length },
+  })
 
   // Register opt-in HQ compaction model window cap (no-op unless compaction is enabled)
   const compactionRegs = await registerCompactionModelTransform({ ctx, policy, state, registrations })
@@ -220,6 +260,13 @@ export async function start(ctx, deps = {}) {
     deps,
   })
   registrations.push(...toolRegs)
+  diagLog.record({
+    level: toolRegs.length > 0 ? "info" : "warn",
+    component: "tools",
+    event: "tool_registered",
+    code: toolRegs.length > 0 ? "ok" : "unavailable",
+    message: `Registered ${toolRegs.length} tool transform(s)`,
+  })
 
   // Register read-only rail RPC for validated location/profile (zero tool grants, safe on old hosts)
   const railRegs = await registerRailRpc({

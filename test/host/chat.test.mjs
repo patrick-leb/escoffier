@@ -31,7 +31,23 @@ test("Head Chef chat retains deny-by-default permissions and command isolation",
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings", "pass_register_project"]
+    ...[
+      "pass_status",
+      "pass_plan",
+      "pass_dispatch",
+      "pass_schedule",
+      "pass_briefing",
+      "pass_settings",
+      "pass_doctor",
+      "pass_logs",
+      "pass_memory_status",
+      "pass_memory_search",
+      "pass_explain",
+      "pass_docs",
+      "pass_version",
+      "pass_trace",
+      "pass_register_project",
+    ]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "subagent", resource: "sous-chef", effect: "allow" },
     { action: "escoffier_consent", resource: "*", effect: "ask" },
@@ -51,7 +67,22 @@ test("Head Chef on Work HQ does not grant pass_register_project or Home registra
   const baseline = head.permissions.findLastIndex(rule => rule.effect === "deny")
   assert.deepEqual(head.permissions.slice(baseline), [
     { action: "*", resource: "*", effect: "deny" },
-    ...["pass_status", "pass_plan", "pass_dispatch", "pass_schedule", "pass_briefing", "pass_settings"]
+    ...[
+      "pass_status",
+      "pass_plan",
+      "pass_dispatch",
+      "pass_schedule",
+      "pass_briefing",
+      "pass_settings",
+      "pass_doctor",
+      "pass_logs",
+      "pass_memory_status",
+      "pass_memory_search",
+      "pass_explain",
+      "pass_docs",
+      "pass_version",
+      "pass_trace",
+    ]
       .map(action => ({ action, resource: "*", effect: "allow" })),
     { action: "subagent", resource: "sous-chef", effect: "allow" },
     { action: "escoffier_consent", resource: "*", effect: "ask" },
