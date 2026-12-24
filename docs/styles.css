@@ -1029,6 +1029,162 @@ h3 {
   padding: 3px 9px;
 }
 
+.rail-master-detail {
+  display: grid;
+  grid-template-columns: minmax(0, 0.92fr) minmax(0, 1.28fr);
+  gap: 10px;
+  flex: 1;
+}
+
+.rail-triage-pane,
+.rail-inspector-pane {
+  background: var(--bg);
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 195px;
+}
+
+.rail-triage-tabs {
+  display: flex;
+  gap: 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  color: var(--ink-subtle);
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--border);
+}
+
+.rail-triage-tabs .is-active {
+  color: var(--terracotta);
+}
+
+.rail-triage-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rail-triage-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.68rem;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-subtle);
+}
+
+.rail-triage-row {
+  background: var(--bg-elevated);
+  border: 1.5px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  font-size: 0.76rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.rail-triage-row.is-selected {
+  border-color: var(--terracotta);
+  background: #fffaf6;
+}
+
+.rail-triage-row.needs-approval {
+  border-color: var(--saffron-fill);
+}
+
+.rail-triage-empty {
+  font-size: 0.72rem;
+  color: var(--ink-subtle);
+  padding: 2px 0;
+}
+
+.rail-inspector-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.rail-inspector-id {
+  font-family: var(--font-mono);
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.rail-inspector-sub {
+  font-size: 0.74rem;
+  color: var(--ink-muted);
+  margin-top: 2px;
+}
+
+.rail-stage-pill {
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--saffron-soft);
+  color: var(--saffron-ink);
+  border: 1px solid var(--saffron-border);
+  white-space: nowrap;
+}
+
+.rail-stage-pill.cooking {
+  background: var(--slate-soft);
+  color: var(--slate);
+  border-color: var(--slate-border);
+}
+
+.rail-stage-pill.served {
+  background: var(--sage-soft);
+  color: var(--sage);
+  border-color: var(--sage-border);
+}
+
+.rail-timeline {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rail-step {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.76rem;
+  color: var(--ink-subtle);
+}
+
+.rail-step.done {
+  color: var(--sage);
+  font-weight: 600;
+}
+
+.rail-step.active {
+  color: var(--ink);
+  font-weight: 700;
+}
+
+.rail-step-mark {
+  width: 15px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+}
+
 .rail-columns {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1665,11 +1821,14 @@ h3 {
     grid-template-columns: 1fr;
   }
 
-  .rail-columns {
+  .rail-columns,
+  .rail-master-detail {
     grid-template-columns: 1fr;
   }
 
-  .rail-col {
+  .rail-col,
+  .rail-triage-pane,
+  .rail-inspector-pane {
     min-height: auto;
   }
 

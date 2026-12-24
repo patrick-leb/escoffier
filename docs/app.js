@@ -222,6 +222,12 @@
         orders: [{ id: "o1", node: "n1", stage: "awaiting-approval", station: "demo", approval: true }],
         cooking: [],
         served: [],
+        timeline: [
+          { label: "Proposal frozen with SHA-256 digest", state: "active" },
+          { label: "Reserve Pass slot", state: "pending" },
+          { label: "Station investigates in isolated tree", state: "pending" },
+          { label: "Report verified & slot released", state: "pending" }
+        ],
         note: "Not connected to a live server. In OpenCode (via server-rpc), The Rail shows card ID, column, stage, stations, timestamps, approval flags, progress steps, and short report excerpts—never raw briefs, ticket sources, session IDs, or secrets—with zero approve or dispatch buttons."
       }
     },
@@ -254,6 +260,12 @@ export default createEscoffierPlugin({ profile: "home", verifyConsent })`,
         orders: [{ id: "o1", node: "n1", stage: "awaiting-approval", station: "demo", approval: true }],
         cooking: [],
         served: [],
+        timeline: [
+          { label: "Proposal frozen with SHA-256 digest", state: "done" },
+          { label: "Independent verifyConsent check", state: "active" },
+          { label: "Reserve Pass slot", state: "pending" },
+          { label: "Report verified & slot released", state: "pending" }
+        ],
         note: "Highlighting needsApproval on The Rail only tells you where attention is needed. To act on a proposal, switch to Head Chef; with a verifier installed, complete independent consent there."
       }
     },
@@ -283,6 +295,12 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
         orders: [{ id: "o1", node: "n1", stage: "waiting for a cook", station: "demo", approval: false }],
         cooking: [],
         served: [],
+        timeline: [
+          { label: "Proposal frozen & admitted", state: "done" },
+          { label: "Pass slot 1/1 reserved", state: "done" },
+          { label: "onWrite queued dispatch to demo", state: "active" },
+          { label: "Report verified & slot released", state: "pending" }
+        ],
         note: "Card o1 stays in Orders while its slot waits for a cook, and moves into Cooking when a cook picks it up. The Rail receives a changed push event on Pass writes alongside its configured fallback interval."
       }
     },
@@ -315,7 +333,13 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
         orders: [],
         cooking: [{ id: "o1", node: "n1", stage: "running", station: "demo", approval: false }],
         served: [],
-        note: "If anything fails or becomes uncertain, the card stays visible in Cooking (stage: failed or uncertain). Failures are never hidden in Served."
+        timeline: [
+          { label: "Proposal frozen & admitted", state: "done" },
+          { label: "Pass slot 1/1 reserved", state: "done" },
+          { label: "Explore cook inspecting demo", state: "active" },
+          { label: "Report verified & slot released", state: "pending" }
+        ],
+        note: "If anything fails, it stays in Cooking while holding a slot or active siblings, then moves to Orders (failed, needs you) once unheld—never hidden in Served."
       }
     },
     {
@@ -346,6 +370,12 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
         orders: [],
         cooking: [],
         served: [{ id: "o1", node: "n1", stage: "served", station: "demo", approval: false }],
+        timeline: [
+          { label: "Proposal frozen & admitted", state: "done" },
+          { label: "Pass slot reserved & cleaned", state: "done" },
+          { label: "Explore cook reported finding", state: "done" },
+          { label: "Report delivered · slot released", state: "done" }
+        ],
         note: "Only successful completions enter Served. Run /rail in OpenCode Terminal or open Escoffier Rail in Desktop to inspect live cards or searchable history."
       }
     }
@@ -469,47 +499,83 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
   const stepPrev = document.getElementById("step-prev");
   const stepNext = document.getElementById("step-next");
 
-  const railColOrders = document.getElementById("rail-col-orders");
-  const railColCooking = document.getElementById("rail-col-cooking");
-  const railColServed = document.getElementById("rail-col-served");
-  const railCountOrders = document.getElementById("rail-count-orders");
-  const railCountCooking = document.getElementById("rail-count-cooking");
-  const railCountServed = document.getElementById("rail-count-served");
+  const railTriageList = document.getElementById("rail-triage-list");
+  const railInspId = document.getElementById("rail-insp-id");
+  const railInspSub = document.getElementById("rail-insp-sub");
+  const railInspStage = document.getElementById("rail-insp-stage");
+  const railTimeline = document.getElementById("rail-timeline");
   const railNote = document.getElementById("rail-note");
 
   let currentStep = 0;
 
-  function renderRailColumn(container, countEl, cards) {
-    if (!container || !countEl) return;
-    countEl.textContent = String(cards.length);
-    container.innerHTML = "";
-    cards.forEach((card) => {
-      const div = document.createElement("div");
-      div.className = "rail-card highlight" + (card.approval ? " needs-approval" : "");
+  function renderRailMasterDetail(rail) {
+    const groups = [
+      { key: "orders", title: "Orders", cards: rail.orders },
+      { key: "cooking", title: "Cooking", cards: rail.cooking },
+      { key: "served", title: "Served", cards: rail.served }
+    ];
+    let selected = rail.orders[0] || rail.cooking[0] || rail.served[0];
+    let selectedGroup = rail.orders[0] ? "orders" : rail.cooking[0] ? "cooking" : "served";
 
-      const top = document.createElement("div");
-      top.className = "rail-card-id";
-      top.innerHTML = `<span>${card.id}</span><span>${card.node}</span>`;
+    if (railTriageList) {
+      railTriageList.innerHTML = "";
+      groups.forEach((group) => {
+        const wrap = document.createElement("div");
+        wrap.className = "rail-triage-group";
 
-      const stage = document.createElement("div");
-      stage.className = "rail-card-meta";
-      stage.textContent = `stage: ${card.stage}`;
+        const head = document.createElement("div");
+        head.className = "rail-triage-head";
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = group.title;
+        const countSpan = document.createElement("span");
+        countSpan.textContent = String(group.cards.length);
+        head.append(titleSpan, countSpan);
+        wrap.appendChild(head);
 
-      const station = document.createElement("div");
-      station.className = "rail-card-meta";
-      station.textContent = `station: ${card.station}`;
+        if (group.cards.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "rail-triage-empty";
+          empty.textContent = "—";
+          wrap.appendChild(empty);
+        } else {
+          group.cards.forEach((card) => {
+            const row = document.createElement("div");
+            row.className = "rail-triage-row is-selected" + (card.approval ? " needs-approval" : "");
+            const left = document.createElement("strong");
+            left.textContent = `${card.id} · ${card.station}`;
+            const right = document.createElement("span");
+            right.textContent = card.approval ? "approval" : card.stage;
+            row.append(left, right);
+            wrap.appendChild(row);
+          });
+        }
+        railTriageList.appendChild(wrap);
+      });
+    }
 
-      div.append(top, stage, station);
-
-      if (card.approval) {
-        const badge = document.createElement("span");
-        badge.className = "rail-approval-pill";
-        badge.textContent = "Needs approval";
-        div.appendChild(badge);
+    if (selected) {
+      if (railInspId) railInspId.textContent = `${selected.id} · ${selected.station}`;
+      if (railInspSub) railInspSub.textContent = `node ${selected.node} · mode: report`;
+      if (railInspStage) {
+        railInspStage.textContent = selected.stage;
+        railInspStage.className = `rail-stage-pill ${selectedGroup}`;
       }
+    }
 
-      container.appendChild(div);
-    });
+    if (railTimeline) {
+      railTimeline.innerHTML = "";
+      (rail.timeline || []).forEach((item) => {
+        const li = document.createElement("li");
+        li.className = `rail-step ${item.state}`;
+        const mark = document.createElement("span");
+        mark.className = "rail-step-mark";
+        mark.textContent = item.state === "done" ? "✓" : item.state === "active" ? "●" : "○";
+        const text = document.createElement("span");
+        text.textContent = item.label;
+        li.append(mark, text);
+        railTimeline.appendChild(li);
+      });
+    }
   }
 
   function renderOrderStep(index) {
@@ -556,9 +622,7 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
       stepNext.textContent = safeIndex === ORDER_STEPS.length - 1 ? "Order Served ✓" : "Next Step →";
     }
 
-    renderRailColumn(railColOrders, railCountOrders, step.rail.orders);
-    renderRailColumn(railColCooking, railCountCooking, step.rail.cooking);
-    renderRailColumn(railColServed, railCountServed, step.rail.served);
+    renderRailMasterDetail(step.rail);
     if (railNote) {
       railNote.innerHTML = `<strong>Simulated Rail preview:</strong> ${step.rail.note}`;
     }
