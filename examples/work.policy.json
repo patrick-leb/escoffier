@@ -2,8 +2,8 @@
   "version": 1,
   "profile": "work",
   "headRoot": "/srv/platform",
-  "mode": "observe",
-  "memory": false,
+  "mode": "auto",
+  "memory": true,
   "locations": [
     {
       "root": "/srv/platform",

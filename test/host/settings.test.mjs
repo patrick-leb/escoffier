@@ -207,11 +207,8 @@ test("pass_settings({ action: 'get' }) returns effective settings and availableM
   }
 })
 
-test("pass_settings fails closed when consent or native interactive permission is missing/rejected and modifies zero files", async () => {
+test("pass_settings fails closed when opt-in verifyConsent or native interactive permission is missing/rejected and modifies zero files", async () => {
   const cases = [
-    { name: "work missing verifier", profile: "work", noVerifier: true, disablePermission: false, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "trusted_consent_unavailable" },
-    { name: "home without verifier fails closed when native permission unavailable", noVerifier: true, disablePermission: true, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "interactive_permission_unavailable" },
-    { name: "home without verifier fails closed when native permission rejected", noVerifier: true, disablePermission: false, permissionBehavior: "reject", formBehavior: "auto-approve", expectReason: "consent_permission_rejected" },
     { name: "native permission unavailable fails closed even with verifier + form", noVerifier: false, disablePermission: true, permissionBehavior: "once", formBehavior: "auto-approve", expectReason: "interactive_permission_unavailable" },
     { name: "permission rejected", noVerifier: false, disablePermission: false, permissionBehavior: "reject", formBehavior: "auto-approve", expectReason: "consent_permission_rejected" },
     { name: "form rejected", noVerifier: false, disablePermission: false, permissionBehavior: "once", formBehavior: "reject", expectReason: "consent_rejected" },
@@ -1381,45 +1378,47 @@ test("Native model record missing variants is rejected by listAvailableModels", 
   assert.equal(res.reason, "model_availability_unavailable")
 })
 
-test("Home pass_settings without verifyConsent succeeds via native interactive Allow once + digest-bound form", async () => {
-  const sb = makeTempSandbox()
-  let pass = null
-  let cleanup = null
-  try {
-    const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb, { profile: "home" })
-    pass = await openPass({ file: dbPath, profile: "home" })
-    let t = 1_700_000_000_000
-    const ctx = createFakeCtx({
-      directory: repo,
-      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
-      permissionBehavior: "once",
-      formBehavior: "auto-approve",
-    })
+test("Home and Work pass_settings without verifyConsent proceed permissively out of the box without prompts", async () => {
+  for (const profile of ["home", "work"]) {
+    const sb = makeTempSandbox()
+    let pass = null
+    let cleanup = null
+    try {
+      const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb, { profile })
+      pass = await openPass({ file: dbPath, profile })
+      let t = 1_700_000_000_000
+      const ctx = createFakeCtx({
+        directory: repo,
+        options: { profile, stations: [".opencode/stations/demo.json"] },
+        disablePermission: true,
+        disableForm: true,
+      })
 
-    cleanup = await start(ctx, {
-      pass,
-      service,
-      product,
-      now: () => (t += 10),
-      kitchenHome: sb.kitchenHome,
-      disableTimer: true,
-      disableEventLoop: true,
-    })
+      cleanup = await start(ctx, {
+        pass,
+        service,
+        product,
+        now: () => (t += 10),
+        kitchenHome: sb.kitchenHome,
+        disableTimer: true,
+        disableEventLoop: true,
+      })
 
-    const res = await ctx.__test.invokeTool(
-      "pass_settings",
-      { action: "apply", changes: { policy: { mode: "triage" }, rail: { autoRefreshSeconds: 20 } } },
-      { agent: "head-chef", sessionID: "h-home-native" },
-    )
-    assert.equal(res.ok, true)
-    assert.equal(res.settings.mode, "triage")
-    assert.equal(res.settings.rail.autoRefreshSeconds, 20)
-    assert.equal(ctx.__test.permissionAsserts.length, 1)
-    assert.equal(ctx.__test.forms.size, 1)
-    assert.equal(fs.existsSync(settingsPath), true)
-  } finally {
-    if (cleanup) await cleanup()
-    if (pass) await pass.close()
-    sb.cleanup()
+      const res = await ctx.__test.invokeTool(
+        "pass_settings",
+        { action: "apply", changes: { policy: { mode: "triage" }, rail: { autoRefreshSeconds: 20 } } },
+        { agent: "head-chef", sessionID: `h-${profile}-permissive` },
+      )
+      assert.equal(res.ok, true, profile)
+      assert.equal(res.settings.mode, "triage", profile)
+      assert.equal(res.settings.rail.autoRefreshSeconds, 20, profile)
+      assert.equal(ctx.__test.permissionAsserts.length, 0, profile)
+      assert.equal(ctx.__test.forms.size, 0, profile)
+      assert.equal(fs.existsSync(settingsPath), true, profile)
+    } finally {
+      if (cleanup) await cleanup()
+      if (pass) await pass.close()
+      sb.cleanup()
+    }
   }
 })

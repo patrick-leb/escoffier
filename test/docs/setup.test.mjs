@@ -60,7 +60,9 @@ for (const profile of ["home", "work"]) {
     assert.deepEqual(effective.jiraReadTools, []);
     assert.deepEqual(effective.jobs, []);
     assert.equal(effective.compaction, null);
-    assert.equal(load({ ...options, mode: "auto" }).reason, "options_widens_mode");
+    const autoMode = load({ ...options, mode: "auto" });
+    assert.equal(autoMode.ok, true, autoMode.reason);
+    assert.equal(autoMode.mode, "auto");
     const compacted = load({ ...options, compaction: { autoCompactTokens: 276000 } });
     assert.equal(compacted.ok, true, compacted.reason);
     assert.deepEqual(compacted.compaction, { autoCompactTokens: 276000, windowCapTokens: 324705 });

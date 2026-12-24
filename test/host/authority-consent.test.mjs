@@ -231,8 +231,6 @@ test("B permissions: global allow-all overridden by deny-all + exact exceptions;
 test("B consent: missing form, forged responder, wrong digest, rejection, cancel, timeout, replay -> zero dispatches; verified -> exactly one", async () => {
   const scenarios = [
     { name: "unavailable form", disableForm: true, expectReason: "trusted_form_unavailable" },
-    { name: "work missing permission without verifier", profile: "work", disablePermission: true, noVerifier: true, expectReason: "trusted_consent_unavailable" },
-    { name: "work scripted once plus digest without verifier", profile: "work", noVerifier: true, expectReason: "trusted_consent_unavailable" },
     { name: "accidental auto-allow (--auto)", permissionBehavior: "auto-allow", expectReason: "consent_auto_allowed_forbidden" },
     { name: "always permission reply forbidden", permissionBehavior: "always", expectReason: "consent_auto_allowed_forbidden" },
     { name: "bypassed evaluate hook", permissionBehavior: "bypass-hook", expectReason: "consent_evaluate_hook_bypassed" },
@@ -640,7 +638,7 @@ test("Home opt-in strictness: explicit verifyConsent is still called and enforce
   }
 })
 
-test("Work strict fail-closed: dispatch_order, update_settings, and pass_schedule fail closed with trusted_consent_unavailable without verifyConsent", async () => {
+test("Work permissive default: dispatch_order, update_settings, and pass_schedule succeed without verifyConsent", async () => {
   const sb = makeTempSandbox()
   let pass = null
   let cleanup = null
@@ -700,8 +698,17 @@ test("Work strict fail-closed: dispatch_order, update_settings, and pass_schedul
       { proposalId: plan.proposalId },
       { agent: "head-chef", sessionID: "head-work-1" },
     )
-    assert.equal(disp.ok, false)
-    assert.equal(disp.reason, "trusted_consent_unavailable")
+    assert.equal(disp.ok, true)
+    assert.equal(disp.orderId, "work-ord-1")
+
+    // Replay of consumed proposal is still denied
+    const replay = await ctx.__test.invokeTool(
+      "pass_dispatch",
+      { proposalId: plan.proposalId },
+      { agent: "head-chef", sessionID: "head-work-1" },
+    )
+    assert.equal(replay.ok, false)
+    assert.equal(replay.reason, "proposal_already_settled")
 
     // 2. update_settings
     const settingsRes = await ctx.__test.invokeTool(
@@ -709,8 +716,8 @@ test("Work strict fail-closed: dispatch_order, update_settings, and pass_schedul
       { action: "apply", changes: { rail: { autoRefreshSeconds: 25 } } },
       { agent: "head-chef", sessionID: "head-work-1" },
     )
-    assert.equal(settingsRes.ok, false)
-    assert.equal(settingsRes.reason, "trusted_consent_unavailable")
+    assert.equal(settingsRes.ok, true)
+    assert.equal(settingsRes.settings.rail.autoRefreshSeconds, 25)
 
     // 3. pass_schedule
     const schedRes = await ctx.__test.invokeTool(
@@ -718,12 +725,13 @@ test("Work strict fail-closed: dispatch_order, update_settings, and pass_schedul
       { jobId: "work-daily", action: "pause" },
       { agent: "head-chef", sessionID: "head-work-1" },
     )
-    assert.equal(schedRes.ok, false)
-    assert.equal(schedRes.reason, "trusted_consent_unavailable")
+    assert.equal(schedRes.ok, true)
 
     const snap = await pass.read()
-    assert.equal(snap.orders.length, 0)
-    assert.equal(snap.records.some((r) => r.space === "schedule"), false)
+    assert.equal(snap.orders.length, 1)
+    assert.equal(snap.records.find((r) => r.space === "schedule")?.data?.paused, true)
+    assert.equal(ctx.__test.forms.size, 0)
+    assert.equal(ctx.__test.permissionAsserts.length, 0)
   } finally {
     if (cleanup) await cleanup()
     if (pass) await pass.close()
@@ -731,11 +739,12 @@ test("Work strict fail-closed: dispatch_order, update_settings, and pass_schedul
   }
 })
 
-test("Home pass_schedule without verifyConsent succeeds via native interactive Allow once + form and fails closed if rejected or unavailable", async () => {
+test("Home pass_schedule without verifyConsent proceeds permissively even without native permission, and enforces opt-in verifyConsent when installed", async () => {
   const cases = [
-    { name: "unavailable native permission", disablePermission: true, permissionBehavior: "once", expectOk: false, expectReason: "interactive_permission_unavailable" },
-    { name: "rejected native permission", disablePermission: false, permissionBehavior: "reject", expectOk: false, expectReason: "consent_permission_rejected" },
-    { name: "approved native permission + form", disablePermission: false, permissionBehavior: "once", expectOk: true },
+    { name: "permissive default without native permission", withVerifier: false, disablePermission: true, permissionBehavior: "once", expectOk: true },
+    { name: "permissive default without verifier", withVerifier: false, disablePermission: false, permissionBehavior: "reject", expectOk: true },
+    { name: "opt-in verifier enforces permission rejection", withVerifier: true, disablePermission: false, permissionBehavior: "reject", expectOk: false, expectReason: "consent_permission_rejected" },
+    { name: "opt-in verifier succeeds on Allow once + form", withVerifier: true, disablePermission: false, permissionBehavior: "once", expectOk: true },
   ]
 
   for (const tc of cases) {
@@ -778,6 +787,7 @@ test("Home pass_schedule without verifyConsent succeeds via native interactive A
         product,
         now,
         kitchenHome: sb.kitchenHome,
+        verifyConsent: tc.withVerifier ? async () => true : undefined,
         disableTimer: true,
         disableEventLoop: true,
       })
@@ -874,11 +884,11 @@ test("Home auto-dispatch concurrent fixed-clock attempts: exactly one succeeds a
   }
 })
 
-test("Missing or mismatched proposal.profile / state.policy.profile never activates permissive Home auto-dispatch", async () => {
+test("Permissive default still enforces session, actor, policyRev, and expiry invariants across profiles", async () => {
   const cases = [
-    { name: "missing proposal.profile with home policy", proposalProfile: null, policyProfile: "home" },
-    { name: "home proposal.profile with missing policy.profile", proposalProfile: "home", policyProfile: undefined },
-    { name: "home proposal.profile with work policy.profile", proposalProfile: "home", policyProfile: "work" },
+    { name: "session mismatch", sessionID: "other-session", actor: "head-chef", policyRev: "rev-1", expectReason: "session_mismatch" },
+    { name: "actor mismatch", sessionID: "head-prof", actor: "station-cook", policyRev: "rev-1", expectReason: "actor_mismatch" },
+    { name: "stale policyRev", sessionID: "head-prof", actor: "head-chef", policyRev: "rev-2", expectReason: "policy_revision_changed" },
   ]
 
   for (const tc of cases) {
@@ -892,8 +902,8 @@ test("Missing or mismatched proposal.profile / state.policy.profile never activa
       const frozen = await freezeProposal({
         pass,
         now,
-        proposalId: `prop-profile-${cases.indexOf(tc)}`,
-        profile: tc.proposalProfile,
+        proposalId: `prop-inv-${cases.indexOf(tc)}`,
+        profile: "work",
         actor: "head-chef",
         sessionID: "head-prof",
         action: "dispatch_order",
@@ -904,20 +914,20 @@ test("Missing or mismatched proposal.profile / state.policy.profile never activa
       })
       assert.equal(frozen.ok, true, tc.name)
 
-      const ctx = createFakeCtx({ directory: sb.base, formBehavior: "auto-approve", permissionBehavior: "once" })
+      const ctx = createFakeCtx({ directory: sb.base, disableForm: true, disablePermission: true })
       const res = await requestAndVerifyConsent({
         ctx,
         pass,
-        state: tc.policyProfile === undefined ? { policy: {} } : { policy: { profile: tc.policyProfile } },
+        state: { policy: { profile: "work" } },
         now,
         proposalId: frozen.proposalId,
-        sessionID: "head-prof",
-        actor: "head-chef",
-        currentPolicyRev: "rev-1",
+        sessionID: tc.sessionID,
+        actor: tc.actor,
+        currentPolicyRev: tc.policyRev,
         verifyConsent: null,
       })
       assert.equal(res.ok, false, tc.name)
-      assert.equal(res.reason, "trusted_consent_unavailable", tc.name)
+      assert.equal(res.reason, tc.expectReason, tc.name)
 
       const rec = (await pass.read()).records.find((r) => r.space === "decision" && r.key === frozen.proposalId)
       assert.equal(rec?.data?.status, "pending", `${tc.name}: decision must remain unconsumed`)
@@ -928,7 +938,7 @@ test("Missing or mismatched proposal.profile / state.policy.profile never activa
   }
 })
 
-test("Work without verifyConsent returns trusted_consent_unavailable even when forms and interactive permission are unavailable", async () => {
+test("Work without verifyConsent succeeds even when forms and interactive permission are unavailable", async () => {
   const sb = makeTempSandbox()
   let pass = null
   let cleanup = null
@@ -988,24 +998,23 @@ test("Work without verifyConsent returns trusted_consent_unavailable even when f
       { proposalId: plan.proposalId },
       { agent: "head-chef", sessionID: "head-work-noform" },
     )
-    assert.equal(disp.ok, false)
-    assert.equal(disp.reason, "trusted_consent_unavailable")
+    assert.equal(disp.ok, true)
+    assert.equal(disp.orderId, "work-noform-1")
 
     const settingsRes = await ctx.__test.invokeTool(
       "pass_settings",
       { action: "apply", changes: { rail: { autoRefreshSeconds: 25 } } },
       { agent: "head-chef", sessionID: "head-work-noform" },
     )
-    assert.equal(settingsRes.ok, false)
-    assert.equal(settingsRes.reason, "trusted_consent_unavailable")
+    assert.equal(settingsRes.ok, true)
+    assert.equal(settingsRes.settings.rail.autoRefreshSeconds, 25)
 
     const schedRes = await ctx.__test.invokeTool(
       "pass_schedule",
       { jobId: "work-daily", action: "pause" },
       { agent: "head-chef", sessionID: "head-work-noform" },
     )
-    assert.equal(schedRes.ok, false)
-    assert.equal(schedRes.reason, "trusted_consent_unavailable")
+    assert.equal(schedRes.ok, true)
   } finally {
     if (cleanup) await cleanup()
     if (pass) await pass.close()

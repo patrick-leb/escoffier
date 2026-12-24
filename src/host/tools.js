@@ -452,12 +452,11 @@ export async function registerTools({
     })
 
     // 3. pass_dispatch
-    const isHomeAutoDispatch =
-      state?.policy?.profile === "home" && typeof deps?.verifyConsent !== "function"
+    const isPermissiveDefault = typeof deps?.verifyConsent !== "function"
     editor.add({
       name: "pass_dispatch",
-      description: isHomeAutoDispatch
-        ? "Atomically consume a frozen Home proposal, then submit the order to Pass and admit ready nodes (or enforce verified consent when a custom verifier is installed)."
+      description: isPermissiveDefault
+        ? "Atomically consume a frozen proposal, then submit the order to Pass and admit ready nodes (or enforce verified consent when a custom verifier is installed)."
         : "Obtain verified human consent bound to the proposal digest, then submit the order to Pass and admit ready nodes.",
       input: {
         type: "object",

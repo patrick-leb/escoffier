@@ -2,8 +2,8 @@
   "version": 1,
   "profile": "home",
   "headRoot": "/srv/demo",
-  "mode": "observe",
-  "memory": false,
+  "mode": "auto",
+  "memory": true,
   "locations": [
     {
       "root": "/srv/demo",

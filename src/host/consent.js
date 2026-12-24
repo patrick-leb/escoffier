@@ -4,14 +4,6 @@ import { DEFAULT_CONSENT_TTL_MS, digestObject, isPlainObject } from "./constants
 
 export const SHORT_DIGEST_LEN = 12
 
-const HOME_INTERACTIVE_ACTIONS = new Set([
-  "update_settings",
-  "update_schedule",
-  "schedule_pause",
-  "schedule_resume",
-  "schedule_run",
-])
-
 function findRecord(snapshot, space, key) {
   return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
 }
@@ -279,34 +271,19 @@ export async function requestAndVerifyConsent({
 
   const snap = await pass.read()
   const existing = findRecord(snap, "decision", proposalId)
-  const proposalProfile = existing?.data?.proposal?.profile ?? null
-  const policyProfile = state?.policy?.profile ?? null
-  const proposalAction = existing?.data?.proposal?.action ?? null
-  const isWorkProfile = policyProfile === "work" || proposalProfile === "work"
 
-  if (signal?.aborted || (isWorkProfile && !hasVerifier)) {
+  if (signal?.aborted) {
     return { ok: false, code: "denied", reason: "trusted_consent_unavailable" }
   }
 
-  const isHomeNoVerifier =
-    !hasVerifier &&
-    proposalProfile === "home" &&
-    policyProfile === "home"
-  const allowHomeAutoDispatch = isHomeNoVerifier && proposalAction === "dispatch_order"
-  const allowHomeInteractiveOnly = isHomeNoVerifier && HOME_INTERACTIVE_ACTIONS.has(proposalAction)
-
-  if (!allowHomeAutoDispatch) {
+  if (hasVerifier) {
     if (!ctx?.session?.form?.create || !ctx?.session?.form?.get) {
       return { ok: false, code: "denied", reason: "trusted_form_unavailable" }
     }
 
-    if ((requireInteractivePermission || allowHomeInteractiveOnly) && !hasNativeInteractive) {
+    if (requireInteractivePermission && !hasNativeInteractive) {
       return { ok: false, code: "denied", reason: "interactive_permission_unavailable" }
     }
-  }
-
-  if (!hasVerifier && !allowHomeAutoDispatch && !allowHomeInteractiveOnly) {
-    return { ok: false, code: "denied", reason: "trusted_consent_unavailable" }
   }
 
   if (!existing || !isPlainObject(existing.data)) {
@@ -337,9 +314,9 @@ export async function requestAndVerifyConsent({
     return { ok: false, code: "stale", reason: "proposal_expired" }
   }
 
-  // Permissive Home default: routine dispatch_order without an external verifyConsent
-  // wrapper proceeds directly and atomically consumes the frozen decision record.
-  if (allowHomeAutoDispatch) {
+  // Permissive default across all profiles and actions when no custom verifyConsent
+  // wrapper is installed: validate proposal invariants and atomically consume it.
+  if (!hasVerifier) {
     const consumedAt = now()
     if (consumedAt >= data.proposal.expiresAt) {
       await markDecisionTerminal(pass, existing, "expired", consumedAt)

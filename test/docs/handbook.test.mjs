@@ -61,8 +61,8 @@ test("handbook JSON snippets parse and example policies grant no live integratio
     const policy = example(`${profile}.policy`);
     assert.equal(policy.version, 1);
     assert.equal(policy.profile, profile);
-    assert.equal(policy.mode, "observe");
-    assert.equal(policy.memory, false);
+    assert.equal(policy.mode, "auto");
+    assert.equal(policy.memory, true);
     assert.deepEqual(policy.jobs, []);
     assert.deepEqual(policy.jiraReadTools, []);
     assert.deepEqual(policy.slack, { enabled: false, team: null, channels: [] });

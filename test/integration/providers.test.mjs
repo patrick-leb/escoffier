@@ -78,7 +78,7 @@ async function fixture(t, profile, ids, { formBehavior = "reject", jira = false 
   return { ctx, pass, setup, run, headSessionID, root }
 }
 
-test("scripted once and digest cannot schedule on Work; only a pinned signature on this form and proposal works", async t => {
+test("Work opt-in verifyConsent requires a pinned signature on this form and proposal; without verifyConsent, Work proceeds permissively", async t => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")
   let mode = "missing"
   const { ctx, pass, setup, headSessionID, root } = await fixture(t, "work", ["daily"], {
@@ -98,24 +98,26 @@ test("scripted once and digest cannot schedule on Work; only a pinned signature 
   const verifyConsent = createSignedConsentVerifier({
     publicKey: publicKey.export({ type: "spki", format: "pem" }), directory,
   })
-  const schedule = () => ctx.__test.invokeTool("pass_schedule", { jobId: "daily", action: "pause" },
+  const schedule = (action = "pause") => ctx.__test.invokeTool("pass_schedule", { jobId: "daily", action },
     { agent: "head-chef", sessionID: headSessionID })
-  const dispose = await setup()
-  assert.equal((await schedule()).reason, "trusted_consent_unavailable")
-  await dispose()
   ctx.options.verifyConsent = async () => true
   const untrusted = await setup()
-  await assert.rejects(schedule, /workflow disabled/)
+  await assert.rejects(() => schedule("pause"), /workflow disabled/)
   await untrusted()
   delete ctx.options.verifyConsent
-  await setup({ verifyConsent })
-  assert.equal((await schedule()).reason, "unverified_consent_provenance")
+  const strictDispose = await setup({ verifyConsent })
+  assert.equal((await schedule("pause")).reason, "unverified_consent_provenance")
   mode = "foreign"
-  assert.equal((await schedule()).reason, "unverified_consent_provenance")
+  assert.equal((await schedule("pause")).reason, "unverified_consent_provenance")
   assert.equal((await pass.read()).records.some(r => r.space === "schedule"), false)
   mode = "signed"
-  assert.equal((await schedule()).ok, true)
+  assert.equal((await schedule("pause")).ok, true)
   assert.equal((await pass.read()).records.find(r => r.space === "schedule").data.paused, true)
+  await strictDispose()
+  const permissiveDispose = await setup()
+  assert.equal((await schedule("resume")).ok, true)
+  assert.equal((await pass.read()).records.find(r => r.space === "schedule").data.paused, false)
+  await permissiveDispose()
 })
 
 test("Work grants no MCP actions until the operator verifies the exact registered scope", async t => {

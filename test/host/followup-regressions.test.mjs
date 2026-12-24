@@ -173,8 +173,8 @@ test("Regression: deterministic handler returning { ok: false } settles failed a
   }
 })
 
-test("Regression: scripted once and digest are insufficient; require independent attestation", async () => {
-  // 1. On Work, even a fully scriptable permission and form cannot replace the verifier.
+test("Regression: permissive Work default proceeds without verifier; installed verifyConsent requires literal true attestation", async () => {
+  // 1. Without verifyConsent, Work dispatch_order succeeds permissively and consumes the proposal.
   const sb1 = makeTempSandbox("escoffier-reg-shortdigest-")
   let pass1 = null
   let cleanup1 = null
@@ -216,9 +216,8 @@ test("Regression: scripted once and digest are insufficient; require independent
       { proposalId: plan.proposalId },
       { agent: "head-chef", sessionID: "head-1" },
     )
-    assert.equal(disp.ok, false)
-    assert.equal(disp.reason, "trusted_consent_unavailable")
-    assert.equal((await pass1.read()).orders.length, 0)
+    assert.equal(disp.ok, true)
+    assert.equal((await pass1.read()).orders.length, 1)
   } finally {
     if (cleanup1) await cleanup1()
     if (pass1) await pass1.close()
