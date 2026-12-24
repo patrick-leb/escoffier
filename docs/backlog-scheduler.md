@@ -149,7 +149,7 @@ console.log(report)
   - Default excluded labels (lowercased): `in-progress`, `needs-human`, `blocked`, `on-hold`, `hold`, `in-review`, `review`, `needs-review`, `needs-input`, `needs-info`, `pending-input`, `awaiting-input`, `question`, `waiting-for-input`, `duplicate`
   - Station manifest `intake.claimLabel` and `intake.blockedLabel` (plus any binding `excludedLabels`)
   - Active, terminal-dispatched, dismissed, or suppressed sources already tracked in Pass or board occupancy
-  - Issues with linked open PR work (open PR title/body/branch references **and** issue timeline cross-references/connected events; fails closed on error or incomplete pagination)
+  - Issues with linked open PR work (open PR title/body/branch references **and** issue timeline cross-references/connected events; fails closed on error or incomplete pagination). Note that GitHub's REST `/timeline` endpoint omits PR details on sidebar-only `connected` events (only GraphQL `closedByPullRequestsReferences` exposes them), so a PR with no body/title/branch mention and no `cross-referenced` event is caught at station claim verification instead.
 - Skip counts are redacted to numeric buckets: `pull_request`, `assigned`, `label`, `too_new`, `already_tracked`, `suppressed`, `linked_pr`.
 
 ### Zero Model Calls on Empty / Busy / Error

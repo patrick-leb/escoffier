@@ -1,7 +1,7 @@
 import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
 import { bindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
-import { STATION_AGENT_ID, buildTicket, hasExactKeys, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
+import { GITHUB_SOURCE_RE, STATION_AGENT_ID, buildTicket, hasExactKeys, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
 import { loadAndIntersectPolicy, safeRealpath, validateRailOptions } from "./policy.js"
 import {
   RAIL_ASSIGNMENT_STATUSES,
@@ -101,11 +101,24 @@ const SKIP_KEYS = [
 ]
 const VALID_JOB_KINDS = new Set(["agent", "deterministic"])
 const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+const SAFE_RUN_ID_RE = /^[A-Za-z0-9:._-]{1,160}$/
 
 function redactCode(value) {
   if (value === null || value === undefined) return null
   if (typeof value !== "string" || value.length === 0) return null
   return SAFE_REASON_CODE_RE.test(value) ? value : "redacted_error"
+}
+
+function sanitizeOrderId(value) {
+  return typeof value === "string" && isSafeId(value) ? value : null
+}
+
+function sanitizeGithubSource(value) {
+  return typeof value === "string" && value.length <= 200 && GITHUB_SOURCE_RE.test(value) ? value : null
+}
+
+function sanitizeRunId(value) {
+  return typeof value === "string" && SAFE_RUN_ID_RE.test(value) ? value : ""
 }
 
 function sanitizeSkips(raw) {
@@ -151,12 +164,12 @@ function sanitizeAutomations(raw) {
       const skips = sanitizeSkips(h.skips)
       if (!skips) return null
       history.push({
-        runId: h.runId,
+        runId: sanitizeRunId(h.runId),
         at: h.at,
         status: SAFE_REASON_CODE_RE.test(h.status) ? h.status : "unknown",
         reason: redactCode(h.reason),
-        orderId: h.orderId,
-        source: h.source,
+        orderId: sanitizeOrderId(h.orderId),
+        source: sanitizeGithubSource(h.source),
         issueNumber: h.issueNumber,
         skips,
       })
@@ -172,8 +185,8 @@ function sanitizeAutomations(raw) {
       lastError: redactCode(item.lastError),
       lockActive: item.lockActive,
       lockState: item.lockState === null ? null : redactCode(item.lockState),
-      activeOrderId: item.activeOrderId,
-      activeSource: item.activeSource,
+      activeOrderId: sanitizeOrderId(item.activeOrderId),
+      activeSource: sanitizeGithubSource(item.activeSource),
       history,
     })
   }
@@ -201,27 +214,27 @@ export function collectRailAutomations({ snap, policy }) {
         skips[key] = isNonNegativeInt(val) ? val : 0
       }
       return {
-        runId: typeof e?.runId === "string" ? e.runId : "",
+        runId: sanitizeRunId(e?.runId),
         at: typeof e?.at === "number" && Number.isFinite(e.at) ? e.at : 0,
         status: typeof e?.status === "string" && SAFE_REASON_CODE_RE.test(e.status) ? e.status : "unknown",
         reason: redactCode(e?.reason ?? null),
-        orderId: typeof e?.orderId === "string" ? e.orderId : null,
-        source: typeof e?.source === "string" ? e.source : null,
+        orderId: sanitizeOrderId(e?.orderId),
+        source: sanitizeGithubSource(e?.source),
         issueNumber: Number.isInteger(e?.issueNumber) && e.issueNumber >= 1 ? e.issueNumber : null,
         skips,
       }
     })
     const activeOrderId =
-      lock?.active === true && typeof lock.handedOffOrderId === "string"
-        ? lock.handedOffOrderId
-        : backlog?.state === "active" && typeof backlog.orderId === "string"
-          ? backlog.orderId
+      lock?.active === true
+        ? sanitizeOrderId(lock.handedOffOrderId)
+        : backlog?.state === "active"
+          ? sanitizeOrderId(backlog.orderId)
           : null
     const activeSource =
-      lock?.active === true && typeof lock.handedOffSource === "string"
-        ? lock.handedOffSource
-        : backlog?.state === "active" && typeof backlog.source === "string"
-          ? backlog.source
+      lock?.active === true
+        ? sanitizeGithubSource(lock.handedOffSource)
+        : backlog?.state === "active"
+          ? sanitizeGithubSource(backlog.source)
           : null
     out.push({
       jobId: job.id,

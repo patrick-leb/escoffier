@@ -53,12 +53,19 @@ const REDACTED_ERROR_CODES = new Set([
 ])
 
 const TRANSIENT_NET_CODES = new Set(["ECONNRESET", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN"])
+const SAFE_REASON_CODE_RE = /^[A-Za-z0-9][A-Za-z0-9_:-]{0,63}$/
+
+function sanitizeStatus(value, fallback) {
+  if (Number.isInteger(value) && value >= 100 && value <= 599) return value
+  if (typeof value === "string" && REDACTED_ERROR_CODES.has(value)) return value
+  return fallback
+}
 
 function createBacklogError(code, opts = {}) {
   const safeCode = REDACTED_ERROR_CODES.has(code) ? code : "network_error"
   const err = new Error(safeCode)
   err.code = safeCode
-  err.status = opts.status ?? safeCode
+  err.status = sanitizeStatus(opts.status, safeCode)
   err.authFailure = opts.authFailure === true
   err.transient = opts.transient === true
   if (Number.isInteger(opts.retryAfterMs) && opts.retryAfterMs > 0) {
@@ -300,10 +307,11 @@ function buildExcludedLabels(manifest, extraLabels) {
 function extractLinkedIssueNumbersFromPr(pr, repo) {
   if (!isPlainObject(pr)) throw createBacklogError("malformed_response")
   if (!Number.isSafeInteger(pr.number) || pr.number < 1) throw createBacklogError("malformed_response")
-  if (pr.base?.repo?.full_name !== undefined) {
-    if (typeof pr.base.repo.full_name !== "string" || pr.base.repo.full_name.toLowerCase() !== repo) {
-      throw createBacklogError("repo_mismatch")
-    }
+  if (typeof pr.base?.repo?.full_name !== "string" || pr.base.repo.full_name.length === 0) {
+    throw createBacklogError("malformed_response")
+  }
+  if (pr.base.repo.full_name.toLowerCase() !== repo) {
+    throw createBacklogError("repo_mismatch")
   }
   const refs = new Set()
   const text = [
@@ -311,8 +319,8 @@ function extractLinkedIssueNumbersFromPr(pr, repo) {
     typeof pr.body === "string" ? pr.body : "",
   ].join("\n")
 
-  // Explicit repo-qualified or closing/reference mentions like "Fixes #42", "org/repo#42", or standalone "#42"
-  const hashRe = /(?:^|[\s([,;:])(?:([a-z0-9._-]+\/[a-z0-9._-]+))?#([1-9][0-9]*)\b/gi
+  // Explicit repo-qualified or closing/reference mentions like "Fixes #42", "`#42`", "**#42**", "org/repo#42", or "#42"
+  const hashRe = /(?:^|[\s([,;:*"'`])(?:([a-z0-9._-]+\/[a-z0-9._-]+))?#([1-9][0-9]*)\b/gi
   for (const m of text.matchAll(hashRe)) {
     const refRepo = m[1]?.toLowerCase()
     if (refRepo && refRepo !== repo) continue
@@ -364,6 +372,7 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
   const tracked = new Set()
   const suppressed = new Set()
   const backlogOrderIds = new Set()
+  const dismissedOrderIds = new Set()
 
   for (const rec of snapshot.records ?? []) {
     if (rec.space === BACKLOG_STATE_SPACE && isPlainObject(rec.data)) {
@@ -382,8 +391,11 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
       const src = typeof rec.data.source === "string" ? rec.data.source : rec.key
       if (typeof src === "string") suppressed.add(src)
     } else if (rec.space === "dismissed") {
-      const src = typeof rec.data?.source === "string" ? rec.data.source : rec.key
-      if (typeof src === "string" && GITHUB_SOURCE_RE.test(src)) suppressed.add(src)
+      if (typeof rec.key === "string" && rec.key.length > 0) dismissedOrderIds.add(rec.key)
+      if (typeof rec.data?.orderId === "string" && rec.data.orderId.length > 0) dismissedOrderIds.add(rec.data.orderId)
+      if (typeof rec.data?.source === "string" && GITHUB_SOURCE_RE.test(rec.data.source)) {
+        suppressed.add(rec.data.source)
+      }
     } else if (rec.space === "delivery" && isPlainObject(rec.data) && typeof rec.data.source === "string") {
       if (
         GITHUB_SOURCE_RE.test(rec.data.source) &&
@@ -403,11 +415,12 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
   }
 
   for (const order of snapshot.orders ?? []) {
-    const isBacklogOrder = backlogOrderIds.has(order.id) || order.id.startsWith("bl-")
+    const isBacklogOrder = backlogOrderIds.has(order.id)
+    const isDismissedOrder = dismissedOrderIds.has(order.id)
     for (const node of order.nodes ?? []) {
       if (typeof node.source === "string") {
         tracked.add(node.source)
-        if (isBacklogOrder && node.state === "failed") {
+        if ((isBacklogOrder && node.state === "failed") || (isDismissedOrder && GITHUB_SOURCE_RE.test(node.source))) {
           suppressed.add(node.source)
         }
       }
@@ -419,8 +432,8 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
 
 function isIssueEligibleBase(issue, { repo, nowMs, minAgeMs, excludedLabels, trackedSources, suppressedSources, linkedPrNumbers }) {
   validateIssueObject(issue, repo)
+  if (issue.state !== "open") return "closed"
   if (Object.hasOwn(issue, "pull_request") && issue.pull_request != null) return "pull_request"
-  if (issue.state !== "open") return "pull_request"
   if (issue.assignee != null || issue.assignees.length > 0) return "assigned"
 
   const labels = issue.labels.map((l) => l.name.toLowerCase())
@@ -484,9 +497,7 @@ export function selectBacklogCandidate({
       linkedPrNumbers: linked,
     })
     if (reason) {
-      if (reason === "pull_request" && issue.state !== "open" && !(Object.hasOwn(issue, "pull_request") && issue.pull_request != null)) {
-        continue
-      }
+      if (reason === "closed") continue
       skips[reason] = (skips[reason] ?? 0) + 1
       continue
     }
@@ -501,10 +512,20 @@ export function selectBacklogCandidate({
 }
 
 export function makeBacklogOrderId(jobId, issueNumber) {
-  const slug = String(jobId).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "")
-  const base = `bl-${slug.slice(0, 24)}-${issueNumber}`
-  if (SAFE_ID_RE.test(base)) return base
-  return `bl-${sha256Hex(`${jobId}:${issueNumber}`).slice(0, 12)}-${issueNumber}`.slice(0, 64)
+  const rawSlug = String(jobId).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "")
+  const hash = sha256Hex(jobId).slice(0, 8)
+  const suffix = `-${issueNumber}`
+  const maxPrefix = 64 - "bl-".length - suffix.length
+  let prefix = rawSlug.length > 24 ? `${rawSlug.slice(0, 15)}-${hash}` : (rawSlug || hash)
+  if (prefix.length > maxPrefix) {
+    const keep = Math.max(0, maxPrefix - hash.length - 1)
+    prefix = keep > 0
+      ? `${prefix.slice(0, keep).replace(/-+$/g, "")}-${hash}`
+      : hash.slice(0, Math.max(1, maxPrefix))
+  }
+  const id = `bl-${prefix}${suffix}`
+  if (SAFE_ID_RE.test(id)) return id
+  return `bl-${hash.slice(0, Math.max(1, maxPrefix))}${suffix}`
 }
 
 export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
@@ -536,7 +557,7 @@ export async function suppressBacklogSource({ pass, now, source, reason, jobId =
   const snap = await pass.read()
   const key = `suppressed:${source}`
   const existing = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === key)
-  const safeReason = clampString(String(reason ?? "suppressed"), 64) || "suppressed"
+  const safeReason = typeof reason === "string" && SAFE_REASON_CODE_RE.test(reason) ? reason : "suppressed"
   return pass.apply({
     type: "put",
     id: `backlog:suppress:${sha256Hex(source).slice(0, 12)}:${ts}:${existing?.version ?? 0}`,
@@ -869,6 +890,61 @@ export async function runBacklogJob({
     }
   }
 
+  // Re-read Pass state immediately before handoff to close the TOCTOU window during gh I/O.
+  const latestSnap = await pass.read()
+  if (activeLock?.taskId) {
+    const lockRec = latestSnap.records.find((r) => r.space === "jobrun" && r.key === job.id)
+    if (!lockRec || lockRec.data?.active !== true || lockRec.data?.taskId !== activeLock.taskId) {
+      return { ok: false, reason: "lock_lost" }
+    }
+  }
+  const latestGuard = checkBacklogGuards({ snap: latestSnap, policy, job, station, kitchenHome, readBoard })
+  if (latestGuard.blocked) {
+    if (!binding.dryRun) {
+      await appendHistory({
+        pass,
+        jobId: job.id,
+        now,
+        entry: {
+          runId,
+          at: now(),
+          status: latestGuard.status,
+          reason: latestGuard.reason,
+          orderId: latestGuard.orderId ?? null,
+          source: latestGuard.source ?? null,
+          skips: scan.skips,
+        },
+      })
+    }
+    return {
+      ok: true,
+      status: latestGuard.status,
+      ...(latestGuard.reason ? { reason: latestGuard.reason } : {}),
+      ...(latestGuard.orderId ? { orderId: latestGuard.orderId } : {}),
+      skips: scan.skips,
+    }
+  }
+  const latestSources = collectTrackedAndSuppressedSources(latestSnap, latestGuard.occupancy)
+  if (latestSources.suppressed.has(candidate.source) || latestSources.tracked.has(candidate.source)) {
+    const conflictStatus = latestSources.suppressed.has(candidate.source) ? "suppressed" : "already_tracked"
+    if (!binding.dryRun) {
+      await appendHistory({
+        pass,
+        jobId: job.id,
+        now,
+        entry: {
+          runId,
+          at: now(),
+          status: conflictStatus,
+          source: candidate.source,
+          issueNumber: candidate.issueNumber,
+          skips: scan.skips,
+        },
+      })
+    }
+    return { ok: true, status: conflictStatus, skips: scan.skips }
+  }
+
   const orderId = makeBacklogOrderId(job.id, candidate.issueNumber)
   const nodeId = "n1"
   const ts = now()
@@ -909,11 +985,11 @@ export async function runBacklogJob({
 
   const putRes = await pass.apply({
     type: "put",
-    id: `backlog:handoff:${job.id}:${runId}:${guard.stateRec?.version ?? 0}`,
+    id: `backlog:handoff:${job.id}:${runId}:${latestGuard.stateRec?.version ?? 0}`,
     now: ts,
     space: BACKLOG_STATE_SPACE,
     key: job.id,
-    version: guard.stateRec?.version ?? 0,
+    version: latestGuard.stateRec?.version ?? 0,
     data: handoffData,
   })
   if (!putRes.ok) {
@@ -928,15 +1004,39 @@ export async function runBacklogJob({
   })
   if (!submitRes.ok) {
     const failedState = submitRes.code === "conflict" ? "already_tracked" : "submit_failed"
-    await pass.apply({
-      type: "put",
-      id: `backlog:rollback:${job.id}:${runId}:${putRes.value.version}`,
-      now: now(),
-      space: BACKLOG_STATE_SPACE,
-      key: job.id,
-      version: putRes.value.version,
-      data: { ...handoffData, state: failedState, finishedAt: now() },
-    }).catch(() => {})
+    let rollbackOk = false
+    try {
+      const rollbackRes = await pass.apply({
+        type: "put",
+        id: `backlog:rollback:${job.id}:${runId}:${putRes.value.version}`,
+        now: now(),
+        space: BACKLOG_STATE_SPACE,
+        key: job.id,
+        version: putRes.value.version,
+        data: { ...handoffData, state: failedState, finishedAt: now() },
+      })
+      rollbackOk = rollbackRes?.ok === true
+    } catch {
+      rollbackOk = false
+    }
+    if (!rollbackOk) {
+      await appendHistory({
+        pass,
+        jobId: job.id,
+        now,
+        entry: {
+          runId,
+          at: ts,
+          status: "error",
+          reason: "rollback_failed",
+          orderId,
+          source: candidate.source,
+          issueNumber: candidate.issueNumber,
+          skips: scan.skips,
+        },
+      })
+      return { ok: false, reason: "rollback_failed" }
+    }
 
     if (submitRes.code === "conflict") {
       await appendHistory({

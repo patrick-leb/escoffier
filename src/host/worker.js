@@ -879,7 +879,7 @@ export function createWorker({
       await updateScheduleStats(job.id, { lastSuccess: now(), lastError: null })
       if (safeResult.keepLock === true && typeof safeResult.orderId === "string" && safeResult.orderId.length > 0) {
         const ts = now()
-        await pass.apply({
+        const lockHandoffRes = await pass.apply({
           type: "put",
           id: `jobrun:handoff:${activeLockRecord.key}:${activeLockRecord.version}:${safeResult.orderId}`,
           now: ts,
@@ -895,6 +895,9 @@ export function createWorker({
             handedOffSource: typeof safeResult.source === "string" ? safeResult.source : null,
           },
         })
+        if (!lockHandoffRes?.ok) {
+          await recordHealth(`job:${job.id}`, "lock_handoff_unrecorded", "jobrun_handoff_update_failed")
+        }
         return { ok: true, state: "done", lockHeld: true, outcome }
       }
       await clearActiveJobLock(activeLockRecord, "done")
@@ -1214,19 +1217,70 @@ export function createWorker({
     if (!pass || !policy?.ok) return []
     const snap = await pass.read()
     const released = []
+    const reportOnce = async (component, status, detail) => {
+      const existing = findRecord(snap, "health", component)
+      if (existing?.data?.status === status && existing?.data?.detail === detail) return
+      await recordHealth(component, status, detail)
+    }
     for (const rec of snap.records) {
       if (rec.space !== "jobrun" || rec.data?.active !== true) continue
-      const orderId = rec.data.handedOffOrderId
-      if (typeof orderId !== "string" || orderId.length === 0) continue
-      const nodeId = typeof rec.data.handedOffNodeId === "string" ? rec.data.handedOffNodeId : "n1"
-      const found = getOrderNode(snap, orderId, nodeId)
-      let finalStatus = null
-      if (!found) {
-        finalStatus = "missing_order"
-      } else if ((found.node.state === "done" || found.node.state === "failed") && !found.node.held) {
-        finalStatus = found.node.state
+      const backlogRec = findRecord(snap, "backlog", rec.key)
+      let orderId = typeof rec.data.handedOffOrderId === "string" && rec.data.handedOffOrderId.length > 0
+        ? rec.data.handedOffOrderId
+        : null
+      let nodeId = typeof rec.data.handedOffNodeId === "string" ? rec.data.handedOffNodeId : "n1"
+      let source = typeof rec.data.handedOffSource === "string" ? rec.data.handedOffSource : null
+      let adoptedFromBacklog = false
+
+      if (!orderId) {
+        if (
+          backlogRec?.data?.lockTaskId &&
+          backlogRec.data.lockTaskId === rec.data.taskId &&
+          typeof backlogRec.data.orderId === "string" &&
+          backlogRec.data.orderId.length > 0
+        ) {
+          orderId = backlogRec.data.orderId
+          nodeId = typeof backlogRec.data.nodeId === "string" ? backlogRec.data.nodeId : "n1"
+          source = typeof backlogRec.data.source === "string" ? backlogRec.data.source : null
+          adoptedFromBacklog = true
+        } else {
+          const task = snap.tasks.find((t) => t.id === rec.data.taskId)
+          if (task && (task.state === "done" || task.state === "failed")) {
+            await reportOnce(`job:${rec.key}`, "lock_orphaned", "active_lock_without_handoff")
+          }
+          continue
+        }
       }
-      if (!finalStatus) continue
+
+      const found = getOrderNode(snap, orderId, nodeId)
+      if (!found) {
+        // Fail closed: never auto-unlock when the handed-off order/node is missing.
+        await reportOnce(`job:${rec.key}`, "lock_missing_order", "handed_off_order_missing")
+        continue
+      }
+      const isTerminalReleased = (found.node.state === "done" || found.node.state === "failed") && !found.node.held
+      if (!isTerminalReleased) {
+        if (adoptedFromBacklog) {
+          await pass.apply({
+            type: "put",
+            id: `jobrun:adopt:${rec.key}:${rec.version}:${orderId}`,
+            now: now(),
+            space: "jobrun",
+            key: rec.key,
+            version: rec.version,
+            data: {
+              ...rec.data,
+              active: true,
+              state: "awaiting_terminal_release",
+              handedOffOrderId: orderId,
+              handedOffNodeId: nodeId,
+              handedOffSource: source,
+            },
+          })
+        }
+        continue
+      }
+      const finalStatus = found.node.state
       const ts = now()
       const res = await pass.apply({
         type: "put",
@@ -1239,13 +1293,15 @@ export function createWorker({
           ...rec.data,
           active: false,
           state: finalStatus,
+          handedOffOrderId: orderId,
+          handedOffNodeId: nodeId,
+          handedOffSource: source,
           finishedAt: ts,
           status: finalStatus,
           error: null,
         },
       })
       if (res.ok) {
-        const backlogRec = findRecord(snap, "backlog", rec.key)
         if (backlogRec?.data?.orderId === orderId && backlogRec.data.state === "active") {
           await pass.apply({
             type: "put",

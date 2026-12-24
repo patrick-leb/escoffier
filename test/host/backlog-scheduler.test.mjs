@@ -16,9 +16,10 @@ import {
   selectBacklogCandidate,
   suppressBacklogSource,
 } from "../../src/host/backlog.js"
+import { SAFE_ID_RE } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
 import { bindProviders } from "../../src/host/providers.js"
-import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
+import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { RailRpc } from "../../src/rail/rpc.js"
 import { createWorker } from "../../src/host/worker.js"
 import {
@@ -706,4 +707,348 @@ test("RailRpc snapshot exposes optional redacted automations with schedule/histo
   // sanitizeSnapshotOutput still accepts snapshots without automations (backwards compat)
   const { automations: _omitted, ...legacy } = snap
   assert.equal(sanitizeSnapshotOutput(legacy).ok, true)
+})
+
+test("TOCTOU: post-scan pause, capacity full, or concurrent manual order for same source aborts handoff", async (t) => {
+  // 1. Job paused during gh scan
+  {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const issue101 = makeIssue(101)
+    const gh = makeGhRouter({
+      issues: async () => {
+        await pass.apply({
+          type: "put", id: "pause-mid", now: NOW, space: "schedule", key: JOB_ID, version: 0,
+          data: { jobId: JOB_ID, paused: true, cursor: NOW, skipped: 0, nextDue: null, lastAttempt: null, lastSuccess: null, lastError: null },
+        })
+        return [issue101]
+      },
+      freshIssues: { 101: issue101 },
+    })
+    const res = await runBacklogJob({
+      pass, policy, job: makeJob(), runId: "r-toctou-pause", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+      binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+    })
+    assert.equal(res.status, "paused")
+    assert.equal((await pass.read()).orders.length, 0)
+  }
+
+  // 2. Capacity filled during gh scan
+  {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const issue102 = makeIssue(102)
+    let filled = false
+    const gh = makeGhRouter({
+      issues: async () => {
+        filled = true
+        return [issue102]
+      },
+      freshIssues: { 102: issue102 },
+    })
+    const res = await runBacklogJob({
+      pass, policy, job: makeJob(), runId: "r-toctou-cap", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+      readBoard: () => ({
+        ok: true,
+        missing: false,
+        board: { stationId: STATION_ID, active: filled ? { "gh-999": { worktreePath: "/tmp/wt" } } : {}, history: [] },
+      }),
+      binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+    })
+    assert.equal(res.status, "capacity_full")
+    assert.equal((await pass.read()).orders.length, 0)
+  }
+
+  // 3. Manual order for same source submitted during gh scan (on a capacity-2 station so capacity doesn't mask it)
+  {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const issue103 = makeIssue(103)
+    const cap2Manifest = { ...manifest, maxConcurrentWorktrees: 2 }
+    const gh = makeGhRouter({
+      issues: async () => {
+        await pass.apply({
+          type: "submit", id: "submit:manual-103", now: NOW,
+          order: { id: "manual-103", nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#103`, after: [], brief: "manual" }] },
+        })
+        return [issue103]
+      },
+      freshIssues: { 103: issue103 },
+    })
+    const res = await runBacklogJob({
+      pass, policy, job: makeJob(), runId: "r-toctou-src", stations: [{ reg: stationReg, manifest: cap2Manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+      binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+    })
+    assert.equal(res.status, "already_tracked")
+    const snap = await pass.read()
+    assert.equal(snap.orders.length, 1)
+    assert.equal(snap.orders[0].id, "manual-103")
+  }
+})
+
+test("submit failure with failed rollback surfaces redacted rollback_failed error", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  let putCount = 0
+  const flakyPass = {
+    read: () => pass.read(),
+    async apply(cmd) {
+      if (cmd.type === "submit") return { ok: false, code: "invalid" }
+      if (cmd.type === "put" && cmd.space === BACKLOG_STATE_SPACE) {
+        putCount++
+        if (putCount === 2) return { ok: false, code: "stale" }
+      }
+      return pass.apply(cmd)
+    },
+  }
+  const gh = makeGhRouter({ issues: [makeIssue(110)] })
+  const res = await runBacklogJob({
+    pass: flakyPass, policy, job: makeJob(), runId: "r-rb-fail", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+  })
+  assert.deepEqual(res, { ok: false, reason: "rollback_failed" })
+})
+
+test("jobrun:handoff failure records health and releaseBacklogLocks recovers orphaned lock via backlog.lockTaskId", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const gh = makeGhRouter({ issues: [makeIssue(88)] })
+  const orderId = makeBacklogOrderId(JOB_ID, 88)
+
+  await pass.apply({ type: "enqueue", id: "enq-h", now: NOW, taskId: "job:run-h", kind: "job", target: JOB_ID, payload: { runId: "run-h" }, due: NOW })
+
+  // Inject failure ONLY on jobrun:handoff CAS update
+  const flakyPass = {
+    read: () => pass.read(),
+    async apply(cmd) {
+      if (cmd.type === "put" && cmd.space === "jobrun" && String(cmd.id).startsWith("jobrun:handoff:")) {
+        return { ok: false, code: "stale" }
+      }
+      return pass.apply(cmd)
+    },
+  }
+  const worker1 = createWorker({
+    ctx, pass: flakyPass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w1",
+    deps: {
+      disableTimer: true,
+      jobHandlers: {
+        [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+      },
+    },
+  })
+  await worker1.tick()
+
+  let snap = await pass.read()
+  const lockAfterFail = snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID)
+  assert.equal(lockAfterFail.data.active, true)
+  assert.equal(lockAfterFail.data.handedOffOrderId, undefined)
+  const health = snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+  assert.equal(health.data.status, "lock_handoff_unrecorded")
+  const bl = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
+  assert.equal(bl.data.lockTaskId, "job:run-h")
+
+  // Restart with healthy Pass: releaseBacklogLocks adopts orderId from backlog.lockTaskId while non-terminal
+  const worker2 = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW + 1000, kitchenHome: sb.kitchenHome, workerId: "w2",
+    deps: { disableTimer: true },
+  })
+  await worker2.tick()
+  snap = await pass.read()
+  const adopted = snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID)
+  assert.equal(adopted.data.active, true)
+  assert.equal(adopted.data.handedOffOrderId, orderId)
+
+  // Finish & release -> lock unlocks cleanly
+  await pass.apply({ type: "finish", id: "fin-h", now: NOW + 2000, taskId: `dispatch:${orderId}:n1`, state: "done", result: { outcome: "done" } })
+  await worker2.tick()
+  snap = await pass.read()
+  const finalLock = snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID)
+  assert.equal(finalLock.data.active, false)
+  assert.equal(finalLock.data.status, "done")
+})
+
+test("releaseBacklogLocks fails closed on missing_order (keeps lock active and records health)", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  await pass.apply({
+    type: "put", id: "lock-miss", now: NOW, space: "jobrun", key: JOB_ID, version: 0,
+    data: { active: true, jobId: JOB_ID, taskId: "job:miss", runId: "r-miss", state: "awaiting_terminal_release", handedOffOrderId: "bl-gone-9", handedOffNodeId: "n1" },
+  })
+  await pass.apply({
+    type: "put", id: "bl-miss", now: NOW, space: BACKLOG_STATE_SPACE, key: JOB_ID, version: 0,
+    data: { jobId: JOB_ID, orderId: "bl-gone-9", nodeId: "n1", source: `github:${REPO}#9`, state: "active" },
+  })
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-miss",
+    deps: { disableTimer: true },
+  })
+  await worker.tick()
+  const health1 = (await pass.read()).records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+  assert.equal(health1.data.status, "lock_missing_order")
+  assert.equal((await pass.read()).records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  assert.equal((await pass.read()).records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "active")
+
+  // Second tick deduplicates health record version
+  await worker.tick()
+  const health2 = (await pass.read()).records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+  assert.equal(health2.version, health1.version)
+})
+
+test("PR markdown delimiters exclude issues, dismissed orderId suppresses, and manual bl-* failure does not falsely suppress", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  // Real dismissed record shape (keyed by orderId, no data.source)
+  await pass.apply({
+    type: "submit", id: "submit:ord-dism", now: NOW,
+    order: { id: "ord-dism", nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#5`, after: [], brief: "b" }] },
+  })
+  await pass.apply({
+    type: "put", id: "dism-5", now: NOW, space: "dismissed", key: "ord-dism", version: 0,
+    data: { orderId: "ord-dism", taskIds: ["dispatch:ord-dism:n1"], reason: "human_dismissed", dismissedAt: NOW },
+  })
+
+  // Manual order named bl-hotfix-1 failed (NOT referenced in backlog/backlog_history)
+  await pass.apply({
+    type: "submit", id: "submit:bl-hotfix-1", now: NOW,
+    order: { id: "bl-hotfix-1", nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#6`, after: [], brief: "manual" }] },
+  })
+  assert.equal((await pass.apply({ type: "reserve", id: "res-bh", now: NOW, orderId: "bl-hotfix-1", nodeId: "n1", limit: 1, occupied: [] })).ok, true)
+  const leasedBh = await pass.apply({ type: "lease", id: "lease-bh", now: NOW, kind: "station", target: STATION_ID, worker: "w-t", ttl: 60_000 })
+  assert.equal(leasedBh.ok, true)
+  assert.equal((await pass.apply({ type: "settle", id: "fin-bh", now: NOW, taskId: leasedBh.value.id, fence: leasedBh.value.fence, state: "failed", due: null, result: { reason: "oops" } })).ok, true)
+  assert.equal((await pass.apply({ type: "release", id: "rel-bh", now: NOW, orderId: "bl-hotfix-1", nodeId: "n1" })).ok, true)
+
+  const issues = [makeIssue(1), makeIssue(2), makeIssue(3), makeIssue(4), makeIssue(5), makeIssue(6), makeIssue(7)]
+  const openPrs = [
+    makePr(200, { body: "Addresses `#1` and \"#2\" and **#3**" }),
+    makePr(201, { body: "Not a ref: foo#4 and a/b#4" }),
+  ]
+  const sel = selectBacklogCandidate({ issues, openPrs, repo: REPO, nowMs: NOW })
+  assert.deepEqual(sel.eligible.map((i) => i.number), [4, 5, 6, 7])
+  assert.equal(sel.skips.linked_pr, 3)
+
+  // Missing base.repo.full_name fails closed
+  assert.throws(
+    () => selectBacklogCandidate({ issues: [makeIssue(4)], openPrs: [{ number: 300, body: "" }], repo: REPO, nowMs: NOW }),
+    /malformed_response/,
+  )
+
+  // Run full job: #5 is suppressed via dismissed orderId; #6 is already_tracked (NOT suppressed!)
+  const gh = makeGhRouter({ issues: [makeIssue(5), makeIssue(6), makeIssue(7)] })
+  const res = await runBacklogJob({
+    pass, policy, job: makeJob(), runId: "r-dism", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+  })
+  assert.equal(res.status, "dispatched")
+  assert.equal(res.issueNumber, 7)
+  assert.equal(res.skips.suppressed, 1)
+  assert.equal(res.skips.already_tracked, 1)
+})
+
+test("makeBacklogOrderId avoids collisions for shared 24-char prefixes and preserves huge issue numbers", () => {
+  const idA = makeBacklogOrderId("aaaaaaaaaaaaaaaaaaaaaaaa-one", 5)
+  const idB = makeBacklogOrderId("aaaaaaaaaaaaaaaaaaaaaaaa-two", 5)
+  assert.notEqual(idA, idB)
+  assert.match(idA, SAFE_ID_RE)
+  assert.match(idB, SAFE_ID_RE)
+
+  const huge = "987654321098765432109876543210"
+  const idHuge = makeBacklogOrderId("very-long-backlog-scheduler-job-name-here", huge)
+  assert.match(idHuge, SAFE_ID_RE)
+  assert.equal(idHuge.endsWith(`-${huge}`), true)
+  assert.equal(idHuge.length <= 64, true)
+})
+
+test("collectRailAutomations and sanitizeSnapshotOutput drop injected or oversized orderId, source, and runId", () => {
+  const badOrderId = "bad order id; drop table"
+  const badSource = "https://evil.example.com/" + "a".repeat(250)
+  const badRunId = "run with spaces " + "x".repeat(200)
+  const snap = {
+    records: [
+      {
+        space: "jobrun", key: JOB_ID,
+        data: { active: true, state: "awaiting_terminal_release", handedOffOrderId: badOrderId, handedOffSource: badSource },
+      },
+      {
+        space: BACKLOG_HISTORY_SPACE, key: JOB_ID,
+        data: {
+          jobId: JOB_ID,
+          entries: [{
+            runId: badRunId, at: NOW, status: "dispatched", reason: null,
+            orderId: badOrderId, source: badSource, issueNumber: 1,
+            skips: { pull_request: 0, assigned: 0, label: 0, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0 },
+          }],
+        },
+      },
+    ],
+  }
+  const autos = collectRailAutomations({ snap, policy: { jobs: [{ job: makeJob() }] } })
+  assert.equal(autos[0].activeOrderId, null)
+  assert.equal(autos[0].activeSource, null)
+  assert.equal(autos[0].history[0].runId, "")
+  assert.equal(autos[0].history[0].orderId, null)
+  assert.equal(autos[0].history[0].source, null)
+
+  const sanitized = sanitizeSnapshotOutput({
+    asOf: NOW,
+    settings: { servedRetentionHours: 24, autoRefreshSeconds: 10, showAgent: true, showElapsedTime: true, highlightApprovals: true },
+    counts: { orders: 0, cooking: 0, served: 0 },
+    total: 0,
+    cards: [],
+    stations: [],
+    automations: [{
+      ...autos[0],
+      activeOrderId: badOrderId,
+      activeSource: badSource,
+      history: [{ ...autos[0].history[0], runId: badRunId, orderId: badOrderId, source: badSource }],
+    }],
+  })
+  assert.equal(sanitized.ok, true)
+  assert.equal(sanitized.value.automations[0].activeOrderId, null)
+  assert.equal(sanitized.value.automations[0].activeSource, null)
+  assert.equal(sanitized.value.automations[0].history[0].runId, "")
+  assert.equal(sanitized.value.automations[0].history[0].orderId, null)
+  assert.equal(sanitized.value.automations[0].history[0].source, null)
+})
+
+test("end-to-end bindProviders + createWorker runs github-backlog through handoff, hold, release, and unlock", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const gh = makeGhRouter({ issues: [makeIssue(55)] })
+  const orderId = makeBacklogOrderId(JOB_ID, 55)
+
+  const jobHandlers = bindProviders({
+    ctx,
+    state: { policy },
+    providers: {
+      profile: "home",
+      jobs: {
+        [JOB_ID]: createGitHubBacklogBinding({ gh, repo: REPO }),
+      },
+    },
+  })
+  assert.equal(typeof jobHandlers[JOB_ID], "function")
+
+  await pass.apply({ type: "enqueue", id: "enq-e2e", now: NOW, taskId: "job:e2e", kind: "job", target: JOB_ID, payload: { runId: "r-e2e" }, due: NOW })
+  const worker = createWorker({
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: "w-e2e",
+    deps: { disableTimer: true, jobHandlers },
+  })
+
+  // Tick 1: executes github-backlog handler, submits order, keeps lock held
+  const t1 = await worker.tick()
+  assert.equal(t1.jobs[0].lockHeld, true)
+  let snap = await pass.read()
+  assert.equal(snap.orders[0].id, orderId)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+
+  // Tick 2: admits order and reserves hold; lock stays active
+  await worker.tick()
+  snap = await pass.read()
+  assert.equal(snap.orders[0].nodes[0].held, true)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+
+  // Finish task & tick 3: releases hold AND unlocks jobrun + marks backlog done
+  await pass.apply({ type: "finish", id: "fin-e2e", now: NOW + 1000, taskId: `dispatch:${orderId}:n1`, state: "done", result: { outcome: "done" } })
+  await worker.tick()
+  snap = await pass.read()
+  assert.equal(snap.orders[0].nodes[0].held, false)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.status, "done")
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "done")
 })
