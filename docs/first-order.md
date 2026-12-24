@@ -55,6 +55,6 @@ By default, Head Chef can dispatch this proposal without a separate approval pro
 | Queued | OpenCode accepted the prompt. No finding has arrived yet. |
 | Done | The bound station reported a finding. The slot may still await release. |
 
-Ask “Show `pass_status` for `o1`” rather than submitting a second order. Status shows progress, not the report text. Reopening the same handoff after a reload should not create another investigation. If submission is uncertain, [inspect before retrying](recovery.md#queued-but-silent).
+Ask “Show `pass_status` for `o1`” rather than submitting a second order. Status shows progress and, once the station has reported, the full report. Reopening the same handoff after a reload should not create another investigation. If submission is uncertain, [inspect before retrying](recovery.md#queued-but-silent).
 
 **Next:** [Follow the order through the brigade](flow.md) or [compare the two profiles](configuration.md#choose-a-profile).

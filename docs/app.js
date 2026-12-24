@@ -274,7 +274,7 @@ export default createEscoffierPlugin({ profile: "home", verifyConsent })`,
         {
           speaker: "You (Checking progress)",
           role: "you",
-          text: "“Show pass_status for o1.” (Status shows durable state—never raw report prose.)"
+          text: "“Show pass_status for o1.” (Status shows durable state and, once finished, the full report.)"
         }
       ],
       code: `Waiting  → Order exists; no slot promised yet.

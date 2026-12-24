@@ -31,7 +31,9 @@ export const TERMINAL_OUTCOMES = new Set(["done", "failed"])
 export const MAX_CATCHUP_MS = 86_400_000
 export const MAX_INTAKE_ITEMS = 100
 export const MAX_BRIEF_LEN = 2000
-export const MAX_SUMMARY_LEN = 1000
+// Worst case is 3 UTF-8 bytes per character, which with the ref stays under Pass's 64 KiB task result.
+export const MAX_SUMMARY_LEN = 20_000
+export const SUMMARY_PREVIEW_LEN = 160
 export const MAX_REVISION_LEN = 128
 export const DEFAULT_LEASE_TTL_MS = 60_000
 export const DEFAULT_CONSENT_TTL_MS = 300_000
