@@ -684,3 +684,14 @@ test("progressLines and currentStepLine tell working, idle, stale and stopped ap
   assert.equal(showsBlockedFlag({ blocked: true, stage: "failed, needs you" }), false)
   assert.equal(showsBlockedFlag({ blocked: true, stage: "implementing" }), true)
 })
+
+test("an admin order lists only issue and milestone links", () => {
+  const links = [
+    { label: "Milestone #2", url: "https://github.com/a/b/milestone/2" },
+    { label: "Elsewhere", url: "https://example.invalid/a/b/issues/2" },
+  ]
+  const [card] = normalizeSnapshot({ cards: [{ id: "O", column: "served", nodes: [{ id: "n1", progress: { claimed: false, steps: [{ text: "Checked on GitHub", status: "completed", note: null }], facts: [], links } }] }] }).cards
+  const text = progressLines(card.nodes[0].progress, { asOf: 1 }).map((l) => l.text).join("\n")
+  assert.match(text, /Milestone #2 https:\/\/github\.com\/a\/b\/milestone\/2/)
+  assert.doesNotMatch(text, /Elsewhere/)
+})

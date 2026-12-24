@@ -154,6 +154,12 @@ function normalizePrState(raw) {
   }
 }
 
+// Only an admin order has links, and only to issues and milestones on GitHub.
+const normalizeLinks = (raw) =>
+  (Array.isArray(raw) ? raw : [])
+    .filter((l) => isPlainObject(l) && /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|milestone)\/\d+$/.test(asString(l.url)))
+    .map((l) => ({ label: asString(l.label), url: l.url }))
+
 // Null when the server sent no checklist (an older one).
 function normalizeProgress(raw) {
   if (!isPlainObject(raw) || !Array.isArray(raw.steps)) return null
@@ -173,6 +179,7 @@ function normalizeProgress(raw) {
     title: asString(raw.title) || null,
     pr: typeof raw.pr?.number === "number" ? { number: raw.pr.number, url: asString(raw.pr.url) || null } : null,
     ...(prState ? { prState } : {}),
+    links: normalizeLinks(raw.links),
     activity: activity && {
       state: activity.state === "active" && count > 0 ? "active" : activity.state === "idle" ? "idle" : "unknown",
       count,
@@ -216,6 +223,7 @@ export function progressLines(progress, { asOf, stale = false, completed = false
     const statusLabel = formatPrStatusLabel(progress.pr, progress.prState)
     lines.push({ text: `${statusLabel}${progress.pr.url ? ` ${progress.pr.url}` : ""}`, tone: "completed" })
   }
+  for (const { label, url } of progress.links ?? []) lines.push({ text: `${label} ${url}`, tone: "completed" })
   if (progress.facts.length > 0) lines.push({ text: progress.facts.join(" · "), tone: "completed" })
   if (progress.claimed && !completed) {
     lines.push({ text: "Steps written by the cook; the last one is checked.", tone: "pending" })

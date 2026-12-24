@@ -60,4 +60,16 @@ Require complete, fresh evidence for the intended repository, base, revision and
 
 If someone merges outside the kitchen, verify the actual merge receipt, target and change, including squash merges. Never merge twice. Missing historical evidence or bypassed gates need your review. A closed, unmerged change is not delivery. Keep unresolved cleanup visible even after a verified merge.
 
+## Issue and milestone changes
+
+An [admin order](tools.md#manage-issues-and-milestones) writes to GitHub with the `gh` account of the OpenCode server. The limits are in the host, not in a prompt:
+
+- `pass_admin` accepts only listed fields for issues and milestones. There is no field for a repository, URL, method or command, and nothing deletes an issue or a milestone.
+- Every request goes to the station's registered repository. Pull requests and issues that moved to another repository are refused.
+- Changing existing items or closing them needs `allow` in the approved order. The host checks it before the first write of each call.
+- GitHub text and error messages do not reach the agent through this tool, except the titles of items it named. The agent can still read issues with its own shell, so treat what it read as data.
+- Receipts come from the host reading GitHub. A claim in a report never counts.
+
+**What this does not block:** a chef de partie has a shell for its normal work, and the same `gh` login. It is told to use only `pass_admin`; that is an instruction, not a technical block. A change made another way has no receipt, so it cannot complete the order.
+
 **Next:** [Recover without replaying an effect](recovery.md)

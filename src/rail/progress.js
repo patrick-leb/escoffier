@@ -7,6 +7,7 @@ export const STEP_STATUSES = Object.freeze(["pending", "in_progress", "completed
 
 const BUILD_STEPS = ["Workspace ready", "Writing the code", "Pull request opened", "Checks and review"]
 const REPORT_STEPS = ["Picked up by a cook", "Investigating", "Report delivered"]
+const ADMIN_STEPS = ["Picked up by a cook", "Updating GitHub", "Checked on GitHub"]
 const CODE_STEP = 1
 const PR_STEP = 2
 const CHECK_STEP = 3
@@ -86,9 +87,9 @@ export function pullRequest({ forge, repo, pr, prUrl }) {
   return { number: Number(digits), url: base && (forge === "github" || claimed) ? base + digits : null }
 }
 
-function reached({ report, started, state, board, outcome, pr }) {
+function reached({ report, admin, started, state, board, outcome, pr }) {
   const finished = state === "done" || state === "held"
-  if (report) return { step: finished ? REPORT_STEPS.length : started ? 1 : 0 }
+  if (report || admin) return { step: finished ? REPORT_STEPS.length : started ? 1 : 0 }
   if (finished) return pr ? { step: BUILD_STEPS.length + 1 } : { step: PR_STEP, note: "Finished, but no pull request is recorded" }
   let at = { step: REPORTED_STEPS[outcome] ?? 0 }
   if (board) {
@@ -101,14 +102,35 @@ function reached({ report, started, state, board, outcome, pr }) {
   return at
 }
 
+const MAX_LINKS = 30
+
+/** What an admin order did on GitHub: how much, what failed and why, and where to look. */
+function adminResults(items) {
+  const count = (status) => items.filter((i) => i.status === status).length
+  const counts = ["created", "updated", "skipped", "failed", "pending", "withdrawn"].map((s) => [count(s), s]).filter(([n]) => n > 0)
+  const failed = items.filter((i) => i.status === "failed")
+  const linked = items.filter((i) => i.number && i.url)
+  const label = ({ type, number, title }) => `${type === "milestone" ? "Milestone" : "Issue"} #${number}${title ? ` ${plainText(title, 80)}` : ""}`
+  return {
+    facts: [
+      counts.map(([n, status]) => `${n} ${status}`).join(", "),
+      ...failed.slice(0, 5).map((i) => `Failed: ${plainText(i.title, 80) || label(i)} (${plainText(i.reason, 80)})`),
+      failed.length > 5 ? `and ${failed.length - 5} more failed` : null,
+      linked.length > MAX_LINKS ? `${linked.length - MAX_LINKS} more links in Head Chef's report` : null,
+    ].filter(Boolean),
+    links: linked.slice(0, MAX_LINKS).map((i) => ({ label: label(i), url: i.url })),
+  }
+}
+
 /**
+ * @param admin the receipts of an admin order, or null for any other order
  * @param state the node's projected state; `started` once a cook had it; `quiet` its silence, such as "no news for 3h"
  * @param summary the cook's report, or the recorded reason why the work stopped
  * @param board the station board entry, `outcome` the last delivery report, `cook` the cook's own steps
  */
-export function projectProgress({ report, build, started, state, quiet, summary, board, outcome, pr, cook, activity, prState, landing }) {
-  const at = reached({ report, started, state, board, outcome, pr })
-  const delivered = at.step >= (report ? REPORT_STEPS.length : BUILD_STEPS.length + 1)
+export function projectProgress({ report, admin = null, build, started, state, quiet, summary, board, outcome, pr, cook, activity, prState, landing }) {
+  const at = reached({ report, admin, started, state, board, outcome, pr })
+  const delivered = at.step >= (report || admin ? REPORT_STEPS.length : BUILD_STEPS.length + 1)
   const finalLabel = report
     ? REPORT_STEPS.at(-1)
     : prState?.state === "merged"
@@ -124,7 +146,8 @@ export function projectProgress({ report, build, started, state, quiet, summary,
               : build
                 ? "Ready for you to merge"
                 : "Delivered"
-  const labels = report ? [...REPORT_STEPS.slice(0, -1), finalLabel] : [...BUILD_STEPS, finalLabel]
+  const github = admin && adminResults(admin)
+  const labels = admin ? ADMIN_STEPS : report ? [...REPORT_STEPS.slice(0, -1), finalLabel] : [...BUILD_STEPS, finalLabel]
   const running = state === "sent" || state === "leased"
   const stopped = state === "failed" || state === "cancelled" || state === "uncertain" || (running && at.stopped === true)
 
@@ -152,7 +175,7 @@ export function projectProgress({ report, build, started, state, quiet, summary,
   const notes = [stateNote, unproven ? "Not confirmed yet" : null, at.stopped || !claimed ? at.note : null, quiet].filter(Boolean)
   const why = stopped
     ? excerpt("Reason", summary) ?? (state === "failed" ? "No reason was recorded." : null)
-    : report && delivered ? excerpt("Report", summary) : null
+    : (report || admin) && delivered ? excerpt("Report", summary) : null
   const note = [notes.join(" · "), why].filter(Boolean).join(". ") || null
 
   return {
@@ -164,12 +187,14 @@ export function projectProgress({ report, build, started, state, quiet, summary,
       return { text, status: shown, note: i === current ? note : null }
     }),
     facts: [
+      ...(github ? ["Admin order: no code changes", ...github.facts] : []),
       claimed && !at.stopped && !delivered ? at.note : null,
       board?.internalReviewVerdict === "PASS" ? "Internal review passed" : null,
       board?.internalReviewVerdict === "CHANGES_REQUESTED" ? "Internal review asked for changes" : null,
     ].filter(Boolean),
     title: plainText(board?.title, 120) || null,
     pr,
+    ...(github ? { links: github.links } : {}),
     ...(prState !== undefined ? { prState } : {}),
     activity: state === "sent" ? activity ?? { state: "unknown", count: 0, lastAt: null, agents: [] } : null,
   }

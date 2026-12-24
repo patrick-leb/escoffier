@@ -58,6 +58,7 @@ const PROGRESS_SCHEMA = {
     title: NULLABLE_STRING,
     pr: { anyOf: [closed({ number: { type: "integer", minimum: 1 }, url: NULLABLE_STRING }), { type: "null" }] },
     prState: PR_STATE_SCHEMA,
+    links: { type: "array", maxItems: 30, items: closed({ label: { type: "string" }, url: { type: "string" } }) },
     activity: {
       anyOf: [
         closed({

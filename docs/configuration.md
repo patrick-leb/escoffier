@@ -76,6 +76,7 @@ See [tool inputs, responses and consent limits](tools.md). These are not termina
 | Head Chef | `pass_status`, `pass_briefing` | Scoped reads |
 | Head Chef | `pass_plan`, `pass_dispatch`, `pass_schedule` | Draft a proposal; dispatch and schedule changes need approval only when `verifyConsent` is installed |
 | Bound station | `pass_report`, `pass_progress` | Checkpoints, results and a display-only checklist for its own task only |
+| Bound station | `pass_admin` | Issues and milestones in the station's own repository, for its own admin order only |
 | Work discovery agent | `pass_intake_report` | Structured candidates for one pending Jira run, not a claim |
 | Sous Chef | None | Advice from supplied context only |
 

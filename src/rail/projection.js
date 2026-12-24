@@ -119,6 +119,7 @@ function indexStationTasks(tasks) {
   return byKey
 }
 
+const isAdminNode = (node) => typeof node.source === "string" && node.source.startsWith("admin:")
 const taskIdOf = (order, node) => `dispatch:${attemptKey(order.id, node)}`
 
 function indexRecords(records, space) {
@@ -283,7 +284,7 @@ function projectNodeState(node, task) {
 
 function nodeProgress(order, node, state, task, news) {
   const id = taskIdOf(order, node)
-  const { board = null, pr = null, prState, landing, activity = null } = news.evidence.get(id) ?? {}
+  const { admin = null, board = null, pr = null, prState, landing, activity = null } = news.evidence.get(id) ?? {}
   const label = state === "sent" ? runningLabel(lastNewsAt(order, node, news), news.asOf) : "running"
   const delivery = news.deliveries.get(id)
   const result = task?.result
@@ -293,6 +294,7 @@ function nodeProgress(order, node, state, task, news) {
   return projectProgress({
     report: typeof node.source === "string" && node.source.startsWith("direct:"),
     build: typeof node.source === "string" && node.source.startsWith("build:"),
+    admin: isAdminNode(node) ? admin ?? [] : null,
     started: state === "sent" || state === "failed" || isReliableTimestamp(task?.result?.sentAt),
     state,
     quiet: label === "running" ? null : label.slice("running, ".length),
@@ -357,6 +359,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
         activity: ev.activity ?? null,
         prState: ev.prState ?? null,
         report: typeof node.source === "string" && node.source.startsWith("direct:"),
+        admin: isAdminNode(node),
         waitingOn,
       })
       laneMeta = {
@@ -403,7 +406,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     // A finished report changed no code; do not let it read as delivered work.
     stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
       ? "report delivered"
-      : "served"
+      : order.nodes.every(isAdminNode) ? "admin done" : "served"
   } else if (dismissed) {
     column = "served"
     stage = "dismissed"
@@ -635,6 +638,7 @@ function projectStations({
         capacity,
         agent: stationAgents.get(stationId) ?? null,
         active: [],
+        adminCount: 0,
         queuedCount: 0,
         needsApproval: false,
       }
@@ -675,6 +679,8 @@ function projectStations({
 
       if (occupiesSlot) {
         const entry = ensureStation(node.station, null)
+        // Shown, but not counted: capacity is worktrees.
+        if (isAdminNode(node)) entry.adminCount += 1
         const status = toAssignmentStatus(nodeState)
         const blocked = status === "failed" || status === "uncertain"
         entry.active.push({
@@ -715,7 +721,7 @@ function projectStations({
   for (const entry of stationMap.values()) {
     entry.active.sort(compareAssignments)
     const active = entry.active.slice(0, MAX_RAIL_STATION_ACTIVE)
-    const activeCount = entry.active.length
+    const activeCount = entry.active.length - entry.adminCount
     const blocked = entry.active.some((item) => item.blocked)
     const hasCooking = entry.active.some((item) => item.status === "running" || item.status === "leased")
 
@@ -723,7 +729,7 @@ function projectStations({
     if (blocked) status = "blocked"
     else if (hasCooking) status = "cooking"
     else if (entry.active.some((item) => item.status === "held")) status = "held"
-    else if (activeCount > 0 || entry.queuedCount > 0) status = "queued"
+    else if (entry.active.length > 0 || entry.queuedCount > 0) status = "queued"
     else status = "idle"
 
     projected.push({

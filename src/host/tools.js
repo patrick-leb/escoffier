@@ -16,6 +16,7 @@ import {
   clampString,
   hasExactKeys,
   hasOnlyAllowedKeys,
+  isAdminSource,
   isBuildSource,
   isDirectSource,
   isPlainObject,
@@ -32,6 +33,7 @@ import {
 } from "./registration-tool.js"
 import { createRecoverTool } from "./recover-tool.js"
 import { createProgressTool } from "./progress-tool.js"
+import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
 import { bindingKey } from "../pass/validate.js"
@@ -85,7 +87,8 @@ export function validateOrderAgainstPolicy(order, policy) {
   const sanitizedNodes = []
 
   for (const node of order.nodes) {
-    if (!hasExactKeys(node, ["id", "station", "source", "after", "brief"])) {
+    const { allow, ...plain } = isPlainObject(node) ? node : {}
+    if (!hasExactKeys(plain, ["id", "station", "source", "after", "brief"])) {
       return { ok: false, reason: "invalid_node_shape" }
     }
     if (!isSafeId(node.id) || nodeIds.has(node.id)) {
@@ -108,6 +111,14 @@ export function validateOrderAgainstPolicy(order, policy) {
         return { ok: false, reason: "build_order_id_too_long", nodeId: node.id }
       }
     }
+    if (isAdminSource(node.source)) {
+      const refused = adminUnavailable(policy, node.station) ??
+        (node.source === `admin:${order.id}:${node.id}` ? null : "admin_source_mismatch") ??
+        (allow === undefined ? null : invalidGrants(allow))
+      if (refused) return { ok: false, reason: refused, nodeId: node.id }
+    } else if (allow !== undefined) {
+      return { ok: false, reason: "allow_is_for_admin_only", nodeId: node.id }
+    }
     if (!Array.isArray(node.after) || !node.after.every((id) => isSafeId(id))) {
       return { ok: false, reason: "invalid_node_after", nodeId: node.id }
     }
@@ -127,6 +138,7 @@ export function validateOrderAgainstPolicy(order, policy) {
       source: node.source,
       after: [...node.after],
       brief,
+      ...(allow?.length > 0 ? { allow: [...allow] } : {}),
     })
   }
 
@@ -178,7 +190,7 @@ function claimVerifier(deps, policy, source) {
 // Refuse a tracker node whose claim could never be verified, before a cook starts on it.
 function unclaimableNode(order, policy, deps) {
   for (const { id: nodeId, station, source } of order.nodes) {
-    if (isDirectSource(source) || isBuildSource(source)) continue
+    if (isDirectSource(source) || isBuildSource(source) || isAdminSource(source)) continue
     const verifier = claimVerifier(deps, policy, source)
     const refuse = (reason, nextAction) => ({ ok: false, code: "blocked", reason, nodeId, source, nextAction })
     if (!verifier) {
@@ -198,7 +210,7 @@ function unclaimableNode(order, policy, deps) {
 }
 
 function nodeMode(node) {
-  return isDirectSource(node.source) ? "report" : "build"
+  return isDirectSource(node.source) ? "report" : isAdminSource(node.source) ? "admin" : "build"
 }
 
 function assertHeadCaller(context, state) {
@@ -218,6 +230,14 @@ function assertHeadCaller(context, state) {
     return { ok: false, code: "denied", reason: "missing_session_id" }
   }
   return { ok: true }
+}
+
+const MODE_SOURCES = { build: "build", report: "direct", admin: "admin" }
+
+const ALLOW_SCHEMA = {
+  type: "array",
+  items: { type: "string", enum: [...ADMIN_GRANTS] },
+  description: "Admin only, and only what the user asked for. An admin order may always create issues and milestones and change its own. update: also change existing ones. close: also close or reopen.",
 }
 
 const STATION_RULES_SCHEMA = {
@@ -314,9 +334,15 @@ export async function registerTools({
         let previewed = false
         const reportOf = (task) => {
           const data = deliveries.get(task.id)
-          if (!data) return {}
+          // A stopped order has no report, but what it did on GitHub must stay visible.
+          if (!data) {
+            const { orderId: order, nodeId: node, source } = task.payload ?? {}
+            const receipts = orderId && isAdminSource(source) ? adminReceipts(snap, order, node) : null
+            return receipts ? { github: receipts } : {}
+          }
           const { outcome, summary = "", ref = null, reportedAt } = data
-          if (fullReports) return { report: { outcome, reportedAt, ref, summary } }
+          const admin = isAdminSource(data.source) ? { github: data.evidence } : {}
+          if (fullReports) return { report: { outcome, reportedAt, ref, summary, ...admin } }
           if (summary.length <= SUMMARY_PREVIEW_LEN) return { report: { outcome, summary } }
           previewed = true
           const preview = summary.slice(0, SUMMARY_PREVIEW_LEN).toWellFormed()
@@ -412,7 +438,7 @@ export async function registerTools({
     editor.add({
       name: "pass_plan",
       description:
-        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Each node's source sets its mode: build:<orderId>:<nodeId> changes code and ends in a pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
+        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Each node's source sets its mode: build:<orderId>:<nodeId> changes code and ends in a pull request (Home only); admin:<orderId>:<nodeId> creates or changes issues and milestones in the station's own GitHub repository, with no code change or pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
       input: {
         type: "object",
         properties: {
@@ -430,6 +456,7 @@ export async function registerTools({
                     source: { type: "string" },
                     after: { type: "array", items: { type: "string" } },
                     brief: { type: "string", description: `The complete instructions, at most ${MAX_BRIEF_LEN} characters. Longer briefs are refused, never cut.` },
+                    allow: ALLOW_SCHEMA,
                   },
                   required: ["id", "station", "source", "after", "brief"],
                   additionalProperties: false,
@@ -445,9 +472,10 @@ export async function registerTools({
           brief: { type: "string", description: `The complete instructions, at most ${MAX_BRIEF_LEN} characters. Longer briefs are refused, never cut.` },
           mode: {
             type: "string",
-            enum: ["build", "report"],
-            description: "Required when routing by product and areas: build ends in a pull request, report only returns findings.",
+            enum: ["build", "report", "admin"],
+            description: "Required when routing by product and areas: build ends in a pull request, admin changes GitHub issues and milestones, report only returns findings.",
           },
+          allow: ALLOW_SCHEMA,
         },
         additionalProperties: false,
       },
@@ -501,8 +529,12 @@ export async function registerTools({
           if (!isSafeId(oid)) {
             return jsonContent({ ok: false, code: "invalid", reason: "invalid_order_id" })
           }
-          if (input.mode !== "build" && input.mode !== "report") {
-            return jsonContent({ ok: false, code: "invalid", reason: "mode_required", nextAction: "Set mode to build or report." })
+          if (!Object.hasOwn(MODE_SOURCES, input.mode)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "mode_required", nextAction: "Set mode to build, report or admin." })
+          }
+          // The same brief in two repositories would create everything twice.
+          if (input.mode === "admin" && routed.stations.length > 1) {
+            return jsonContent({ ok: false, code: "invalid", reason: "admin_needs_one_station", stations: routed.stations, nextAction: "Choose areas of one station, or send an explicit order with a separate brief for each station." })
           }
           const brief = input.brief ?? `${input.product} (${input.areas.join(", ")})`
           const stationToNodeId = new Map(routed.stations.map((st, idx) => [st, `n${idx + 1}`]))
@@ -519,9 +551,10 @@ export async function registerTools({
               return {
                 id: nid,
                 station: st,
-                source: `${input.mode === "build" ? "build" : "direct"}:${oid}:${nid}`,
+                source: `${MODE_SOURCES[input.mode]}:${oid}:${nid}`,
                 after: depsByStation.get(st),
                 brief,
+                ...(input.allow === undefined ? {} : { allow: input.allow }),
               }
             }),
           }
@@ -542,8 +575,8 @@ export async function registerTools({
 
         const proposalId = `prop-order-${order.id}-${now()}-${++proposalSeq}`
         const stations = [...new Set(order.nodes.map((n) => n.station))]
-        const modes = order.nodes.map((n) => ({ nodeId: n.id, station: n.station, mode: nodeMode(n) }))
-        const summary = `Order ${order.id}: ${order.nodes.length} node(s) on station(s) [${stations.join(", ")}] (${[...new Set(modes.map((m) => m.mode))].join(" + ")})`
+        const modes = order.nodes.map((n) => ({ nodeId: n.id, station: n.station, mode: nodeMode(n), ...(n.allow ? { allow: n.allow } : {}) }))
+        const summary = `Order ${order.id}: ${order.nodes.length} node(s) on station(s) [${stations.join(", ")}] (${[...new Set(modes.map((m) => (m.allow ? `${m.mode}, may ${m.allow.join(" and ")} existing issues` : m.mode)))].join(" + ")})`
 
         const frozen = await freezeProposal({
           pass,
@@ -570,7 +603,7 @@ export async function registerTools({
           stations,
           modes,
           expiresAt: frozen.proposal.expiresAt,
-          nextAction: `Present scope, mode (build or report) and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
+          nextAction: `Present scope, mode (build, report or admin, with any allow permissions) and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
         })
       },
     })
@@ -1278,6 +1311,7 @@ export async function registerTools({
     })
 
     editor.add(createProgressTool({ ctx, pass, state, now }))
+    editor.add(createAdminTool({ ctx, pass, state, now, deps }))
 
     // 9. pass_report (bound station chef-de-partie ONLY)
     editor.add({
@@ -1439,6 +1473,7 @@ export async function registerTools({
 
         const directReportOnly = isDirectSource(source)
         const build = isBuildSource(source)
+        const admin = isAdminSource(source)
 
         // Prevent overwriting terminal delivery records; if a prior crash stranded a `sent` task
         // after persisting the exact identical terminal delivery record, finish it idempotently
@@ -1465,7 +1500,7 @@ export async function registerTools({
               finished: true,
               held: true,
               recovered: true,
-              nextAction: directReportOnly
+              nextAction: directReportOnly || admin
                 ? "Recovered stranded terminal report; slot eligible for verified release."
                 : "Recovered stranded terminal delivery; verify clean supervised cleanup before slot release.",
             })
@@ -1497,8 +1532,27 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
         }
 
-        if (!directReportOnly) {
-
+        if (admin) {
+          if (!TERMINAL_OUTCOMES.has(outcome) || ref !== null) {
+            return jsonContent({ ok: false, code: "invalid", reason: "admin_reports_done_or_failed_without_ref" })
+          }
+          if (typeof deps.adminForge !== "function") {
+            return jsonContent({ ok: false, code: "blocked", reason: "admin_forge_unavailable" })
+          }
+          const checked = await collectAdminEvidence({
+            snap, order, node: orderNode, stationReg, run: deps.adminForge, now, verify: outcome === "done",
+          })
+          if (!checked.ok) {
+            return jsonContent({
+              ok: false,
+              code: "blocked",
+              reason: `admin_not_verified:${checked.reason}`,
+              github: checked.evidence,
+              nextAction: "Correct the listed items with pass_admin and report again. If you cannot, report failed and say what is missing.",
+            })
+          }
+          evidence = checked.evidence
+        } else if (!directReportOnly) {
           // A chat build has no external ticket: the admitted order is the claim.
           if (outcome === "claimed" && !build) {
             const verifyClaim = claimVerifier(deps, state.policy, source)
@@ -1682,7 +1736,7 @@ export async function registerTools({
                   },
                 }
               : {}),
-            nextAction: directReportOnly
+            nextAction: directReportOnly || admin
               ? "Terminal report recorded; slot eligible for direct release."
               : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
           })

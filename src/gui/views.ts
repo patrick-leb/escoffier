@@ -950,7 +950,7 @@ function phaseBadgeVariant(phase: string, stage: string, lane: RailColumn): Badg
   if (phase === "awaiting-approval") return "warning"
   if (phase === "ci-wait" || phase === "review-wait" || phase === "merge-wait") return "warning"
   if (phase === "awaiting-pickup" || phase === "reserved" || phase === "waiting" || phase === "queued") return "subtle"
-  if (phase === "coding") return "accent"
+  if (phase === "coding" || phase === "admin") return "accent"
   if (phase === "served" || phase === "report-delivered") return "success"
   return stageBadgeVariant(stage, lane)
 }
@@ -1359,6 +1359,15 @@ function renderChecklist(
   return ui.col({ key: `rail-steps-${key}`, w: "full", gap: 6, px: 4, py: 2 }, [
     claimedNotice ? ui.text(claimedNotice, TEXT_MUTED) : null,
     ui.col({ w: "full", gap: 6, role: "list", label: "Progress" }, rows),
+    ...(progress.links ?? []).map((link, i) =>
+      ui.button({
+        key: `rail-link-${key}-${i}`,
+        text: link.label,
+        icon: "outline-arrow-up-right",
+        size: "small",
+        variant: "ghost",
+        onPress: view.Handler(() => input.onOpenUrl(link.url)),
+      })),
     facts.length > 0 ? ui.text(facts.join(" · "), { ...TEXT_SUBTLE, wrap: true }) : null,
   ])
 }

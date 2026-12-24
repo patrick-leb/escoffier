@@ -5,6 +5,7 @@ import { promisify } from "node:util"
 import { Plugin } from "@opencode/plugin"
 import * as service from "../service/index.js"
 import * as product from "../product/index.js"
+import { runAdminForge } from "./admin.js"
 import { registerAndVerifyAgents } from "./agents.js"
 import { registerCompactionModelTransform } from "./compaction.js"
 import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
@@ -48,6 +49,7 @@ export function createEscoffierPlugin(providers) {
           providers: providers ?? {},
           forgeRead: product.createGitHubEvidenceReader({ run: runForge }),
           verifyGitHubClaim: product.createGitHubClaimVerifier({ run: runForge }),
+          adminForge: runAdminForge,
           readPrStatus: railPr.read,
           readPrBatch: railPr.readBatch,
           installedProfile: process.env.ESCOFFIER_PROFILE ?? providers?.profile,

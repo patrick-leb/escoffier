@@ -9,6 +9,7 @@ export const JIRA_SOURCE_RE = /^jira:([a-z0-9.-]+):([A-Z][A-Z0-9_]*-[1-9][0-9]*)
 export const GITHUB_SOURCE_RE = /^github:([a-z0-9._-]+\/[a-z0-9._-]+)#([1-9][0-9]*)$/
 export const DIRECT_SOURCE_RE = /^direct:([A-Za-z0-9][A-Za-z0-9_-]{0,63}):([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/
 export const BUILD_SOURCE_RE = /^build:([A-Za-z0-9][A-Za-z0-9_-]{0,63}):([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/
+export const ADMIN_SOURCE_RE = /^admin:([A-Za-z0-9][A-Za-z0-9_-]{0,63}):([A-Za-z0-9][A-Za-z0-9_-]{0,63})$/
 export const SLACK_TEAM_RE = /^T[A-Z0-9]+$/
 export const SLACK_CHANNEL_RE = /^C[A-Z0-9]+$/
 export const VETTED_JIRA_TOOL_RE = /^[a-z0-9][a-z0-9_-]*_[a-z0-9][a-z0-9_-]*$/
@@ -57,6 +58,8 @@ export const HEAD_TOOLS = Object.freeze([
   "pass_settings",
   "pass_recover",
 ])
+
+export const STATION_TOOLS = Object.freeze(["pass_report", "pass_progress", "pass_admin"])
 
 export const REGISTER_PROJECT_TOOL = "pass_register_project"
 export const HOME_HEAD_TOOLS = Object.freeze([...HEAD_TOOLS, REGISTER_PROJECT_TOOL])
@@ -107,7 +110,7 @@ export function isSafeId(value) {
 
 export function isValidSource(source) {
   if (typeof source !== "string" || source.length === 0 || source.length > 200) return false
-  return DIRECT_SOURCE_RE.test(source) || BUILD_SOURCE_RE.test(source) || GITHUB_SOURCE_RE.test(source) || JIRA_SOURCE_RE.test(source)
+  return DIRECT_SOURCE_RE.test(source) || BUILD_SOURCE_RE.test(source) || ADMIN_SOURCE_RE.test(source) || GITHUB_SOURCE_RE.test(source) || JIRA_SOURCE_RE.test(source)
 }
 
 export function isDirectSource(source) {
@@ -116,6 +119,10 @@ export function isDirectSource(source) {
 
 export function isBuildSource(source) {
   return typeof source === "string" && BUILD_SOURCE_RE.test(source)
+}
+
+export function isAdminSource(source) {
+  return typeof source === "string" && ADMIN_SOURCE_RE.test(source)
 }
 
 // Board ticket for a chat build. Lowercase, so it equals its worktree directory name.
