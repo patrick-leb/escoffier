@@ -20,6 +20,20 @@ Ask Head Chef, for example: "Let the kitchen fix itself, its code is in station 
 | A stalled cook | No activity in the station session or its helpers for 60 minutes. The chat that gave the order is told too |
 | An uncertain dispatch | Still uncertain after 10 minutes |
 | A failed order | Failed in the last 24 hours. Orders you cancelled or dismissed do not count |
+| An error in the kitchen itself | The same error came back three times in an hour: a crash in the worker loop or in the Sous Chef, a failed scheduled job, a project that does not load, a board that cannot be read, or a job that stays locked |
+
+### Errors in the kitchen itself
+
+The code that catches an error reports it, and the report wakes the Sous Chef when the error came back often enough. Each error is saved once, as a `problem` record with where it happened, its message, its stack and when it was seen. Known token formats are removed.
+
+- The same error counts once per five minutes, so a short outage does not start a fix. An error that never stops gets its fix after about ten minutes.
+- Outages and rate limits of GitHub, and an expired login, do not count: they are not bugs.
+- One broken step of the worker loop does not stop the other steps, so the fix can still be handed out.
+- When the database cannot be written, the error goes to `unsaved-problems.json` in the private profile folder.
+- An error that returns after a day without it gets a new fix.
+- A job that runs less than three times an hour never reaches the limit. Its last error is on the Automations tab.
+
+Silence sends no report. A timer looks for stalled cooks and uncertain dispatches, without using tokens.
 
 The first thing the station does is find the cause. If it is not in Escoffier's code, for example a bug in the other project or a decision only you can make, it changes nothing and reports `failed` with the cause.
 

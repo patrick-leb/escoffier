@@ -18,6 +18,7 @@ import {
   submitQueuedStationPrompt,
 } from "./sessions.js"
 import { drainHeadNotifications } from "./notifications.js"
+import { reportProblem } from "./problems.js"
 import { orderKitchenFixes } from "./sous-chef.js"
 import {
   MAX_RETRY_AFTER_MS,
@@ -73,10 +74,18 @@ export function createWorker({
   const tickMs = deps.tickMs ?? DEFAULT_TICK_MS
   let timer = null
   let inFlight = null
+  let nextRound = null
   let stopped = false
   let slackSeq = 0
   let statsSeq = 0
   const unloadedRoots = new Set()
+
+  /** Saves an error of the kitchen itself, and wakes the Sous Chef at HQ once it keeps coming back. */
+  async function report(where, error) {
+    const policy = getPolicy()
+    if (!await reportProblem({ pass, policy, kitchenHome, now, where, error })) return
+    wakeHead(policy.headRoot)
+  }
 
   async function recordHealth(component, status, detail = null) {
     if (!pass) return
@@ -115,6 +124,7 @@ export function createWorker({
 
     if (!occupancy.ok) {
       await recordHealth("board", "degraded", occupancy.reason)
+      await report("board", occupancy.reason)
       return { admitted: [], blocked: [{ reason: occupancy.reason }] }
     }
 
@@ -834,6 +844,7 @@ export function createWorker({
       })
       await updateScheduleStats(job.id, { lastError: "unsupported_job_handler" })
       await recordHealth(`job:${job.id}`, "unsupported", "unsupported_job_handler")
+      await report(`job:${job.id}`, "unsupported_job_handler")
       await clearActiveJobLock(activeLockRecord, "failed", "unsupported_job_handler")
       return { ok: false, state: "failed", reason: "unsupported_job_handler" }
     }
@@ -874,6 +885,7 @@ export function createWorker({
           result: { reason: failReason },
         })
         await updateScheduleStats(job.id, { lastError: failReason })
+        await report(`job:${job.id}`, failReason)
         await clearActiveJobLock(activeLockRecord, "failed", failReason)
         return { ok: false, state: "failed", reason: failReason }
       }
@@ -914,6 +926,7 @@ export function createWorker({
         })
         if (!lockHandoffRes?.ok) {
           await recordHealth(`job:${job.id}`, "lock_handoff_unrecorded", "jobrun_handoff_update_failed")
+          await report(`job:${job.id}`, "jobrun_handoff_update_failed")
         }
         return { ok: true, state: "done", lockHeld: true, outcome }
       }
@@ -980,6 +993,8 @@ export function createWorker({
         due: null,
         result: { reason: "job_failed", error: sanitizedError },
       })
+      // An outage or a rate limit is not a bug in the kitchen.
+      if (!isTransient) await report(`job:${job.id}`, err)
       await updateScheduleStats(job.id, { lastError: sanitizedError })
       await clearActiveJobLock(activeLockRecord, "failed", sanitizedError)
       return { ok: false, reason: "job_failed" }
@@ -1246,6 +1261,7 @@ export function createWorker({
     const snap = await pass.read()
     const released = []
     const reportOnce = async (component, status, detail) => {
+      await report(component, detail)
       const existing = findRecord(snap, "health", component)
       if (existing?.data?.status === status && existing?.data?.detail === detail) return
       await recordHealth(component, status, detail)
@@ -1413,6 +1429,7 @@ export function createWorker({
         unloadedRoots.delete(root)
         void liveWorkers.get(root)?.().catch(() => {})
       } catch (err) {
+        await report("project", err)
         if (unloadedRoots.has(root)) continue
         unloadedRoots.add(root)
         await recordHealth(`project:${sha256Hex(root).slice(0, 12)}`, "unavailable", clampString(String(err?.message ?? err), 200))
@@ -1429,17 +1446,26 @@ export function createWorker({
     if (stopped || !pass || !policy?.ok) return { skipped: true }
     if (inFlight) return inFlight
 
+    // One broken step must not stop the others: the fix for it needs them.
+    const step = async (where, run) => {
+      try {
+        return await run()
+      } catch (error) {
+        await report(where, error)
+        return null
+      }
+    }
     inFlight = (async () => {
-      const recovery = await recoverAndReconcile()
-      const releases = await releaseVerifiedTerminalHolds()
-      await releaseBacklogLocks()
-      const fixes = await orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps }).catch(() => null)
-      const admission = await admitWaitingNodes()
-      const dispatches = await pumpStationDispatches()
-      const notifications = await drainHeadNotifications({ ctx, pass, state, now })
-      const schedules = await tickSchedules()
-      const jobs = await pumpJobs()
-      await wakeStations()
+      const recovery = await step("recover", recoverAndReconcile)
+      const releases = await step("release", releaseVerifiedTerminalHolds)
+      await step("job-locks", releaseBacklogLocks)
+      const fixes = await step("sous-chef", () => orderKitchenFixes({ ctx, pass, state, now, kitchenHome, deps, report }))
+      const admission = await step("admit", admitWaitingNodes)
+      const dispatches = await step("dispatch", pumpStationDispatches)
+      const notifications = await step("notify", () => drainHeadNotifications({ ctx, pass, state, now }))
+      const schedules = await step("schedule", tickSchedules)
+      const jobs = await step("jobs", pumpJobs)
+      await step("wake-stations", wakeStations)
       return { recovery, releases, fixes, admission, dispatches, notifications, schedules, jobs }
     })()
 
@@ -1450,6 +1476,15 @@ export function createWorker({
     }
   }
 
+  /** Runs a round now. During a round it queues one more, because that round may already be past the new work. */
+  function wake() {
+    if (!inFlight) return tick()
+    return (nextRound ??= inFlight.then(() => {
+      nextRound = null
+      return tick()
+    }))
+  }
+
   function startLoop() {
     const policy = getPolicy()
     if (stopped || timer || !pass || !policy?.ok || deps.disableTimer === true) return
@@ -1457,13 +1492,13 @@ export function createWorker({
       void tick().catch(() => {})
     }, tickMs)
     if (typeof timer.unref === "function") timer.unref()
-    liveWorkers.set(policy.canonicalDir, tick)
+    liveWorkers.set(policy.canonicalDir, wake)
     void tick().catch(() => {})
   }
 
   async function stop() {
     stopped = true
-    for (const [root, wake] of liveWorkers) if (wake === tick) liveWorkers.delete(root)
+    for (const [root, live] of liveWorkers) if (live === wake) liveWorkers.delete(root)
     if (timer) {
       clearInterval(timer)
       timer = null
@@ -1475,6 +1510,7 @@ export function createWorker({
 
   return {
     tick,
+    wake,
     admitWaitingNodes,
     recoverAndReconcile,
     releaseVerifiedTerminalHolds,
