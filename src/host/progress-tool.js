@@ -1,5 +1,6 @@
 import { MAX_STEPS, MAX_STEP_TEXT, STEP_STATUSES, attemptKey, parseCookSteps } from "../rail/progress.js"
 import { STATION_AGENT_ID, canonicalJson, digestObject } from "./constants.js"
+import { bindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
 const reply = (payload) => ({ content: JSON.stringify(payload) })
@@ -57,7 +58,7 @@ export function createProgressTool({ ctx, pass, state, now }) {
       if (!state.policy.activeLocalStationIds.has(stationId) || reg.root !== state.policy.canonicalDir) {
         return refuse("denied", "station_not_local_to_location")
       }
-      const binding = find("binding", stationId)?.data
+      const binding = find("binding", bindingKey(stationId, task.payload?.orderId))?.data
       if (
         binding?.status !== "ready" ||
         binding.profile !== state.policy.profile ||

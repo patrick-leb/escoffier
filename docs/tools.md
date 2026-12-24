@@ -11,7 +11,7 @@ Head Chef is the conversational entry point at `headRoot`. You are the Executive
 | Fields | How to interpret them |
 |---|---|
 | `profile`, `mode`, `canonicalLocation`, `policyRev`, `rev` | Confirm the expected root and profile. `policyRev` identifies configuration; `rev` tracks ledger changes. |
-| `stations` | Each station's `id`, `root`, `limit`, `localActive`, `boundSessionId` and `bindingStatus`. `unbound` is normal before a first handoff. The limit is not the number of free slots. Home Head Chef observe-only registrations appear with `bindingStatus: "observe-only"`, `source: "registered"`, `dispatchable: false` and `limit: 0`. |
+| `stations` | Each station's `id`, `root`, `limit`, `localActive`, `boundSessionId` and `bindingStatus`. Each order gets its own session, which its steps and retries share; `boundSessionId` is the newest one. `unbound` is normal before a first handoff. The limit is not the number of free slots. Home Head Chef observe-only registrations appear with `bindingStatus: "observe-only"`, `source: "registered"`, `dispatchable: false` and `limit: 0`. |
 | `products` | Summary of policy catalog and Home Head Chef observe-only product entries. |
 | `orders` | Each `id` and its nodes: `id`, `station`, `source`, `after`, `state`, `held`. A terminal node can still occupy a slot. |
 | `tasks` | `id`, `kind`, `target`, `state`, `due`, `attempt`, `reason`, and `report` once the station has reported. `reason` says why a dispatch waits or stopped, for example `binding_in_progress` or `cancelled`. A retried node has a task per attempt; `superseded` marks an old one. A `sent` prompt is not a completed report. |

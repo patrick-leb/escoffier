@@ -1,4 +1,5 @@
 import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
+import { bindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
 import { STATION_AGENT_ID, buildTicket, hasExactKeys, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
 import { loadAndIntersectPolicy, safeRealpath, validateRailOptions } from "./policy.js"
@@ -418,7 +419,7 @@ export async function collectRailEvidence({
       }
       evidence.set(id, entry)
       if (node.state === "reserved" && task.state === "sent") {
-        const sessionID = task.result?.sessionID ?? record("binding", node.station)?.sessionID
+        const sessionID = task.result?.sessionID ?? record("binding", bindingKey(node.station, order.id))?.sessionID
         if (sessionID) running.set(sessionID, [...(running.get(sessionID) ?? []), { entry, since: task.result?.sentAt }])
       }
     }
@@ -429,7 +430,7 @@ export async function collectRailEvidence({
     if (Number.isNaN(since)) return
     const activity = await readSessionActivity({ ctx, sessionID, since, processStartedAt, timeoutMs })
     if (work.length === 1) work[0].entry.activity = activity
-    // Several orders share this session: nobody working is true for all, but who works on which is not known.
+    // Several steps of the order share this session: nobody working is true for all, but who works on which is not known.
     else if (activity?.state === "idle") for (const { entry } of work) entry.activity = { ...activity, lastAt: null }
   }))
   return evidence

@@ -19,6 +19,9 @@ function copy(value, depth = 0) {
 // A retried node gets a new task. Its earlier task, events and reports keep the old name.
 export const attemptKey = (orderId, {id, attempt}) => `${orderId}:${id}${attempt > 1 ? `#${attempt}` : ""}`
 
+// Each order gets its own station session, so no order carries the history of another one.
+export const bindingKey = (station, orderId) => `${station}:${orderId}`
+
 const fields = new Map([
   ["submit", ["order"]],
   ["reserve", ["orderId", "nodeId", "limit", "occupied"]],
@@ -80,11 +83,10 @@ function dag(order) {
 }
 
 function recordKey(space, name) {
-  if (space === "ticket") {
-    const parts = name.split(":")
-    return parts.length === 2 && parts.every(slug)
-  }
-  if (space === "binding") return slug(name) || name.startsWith("aboyeur:") && slug(name.slice(8))
+  const parts = name.split(":")
+  const pair = parts.length === 2 && parts.every(slug)
+  if (space === "ticket") return pair
+  if (space === "binding") return slug(name) || pair
   return space !== "schedule" || slug(name)
 }
 

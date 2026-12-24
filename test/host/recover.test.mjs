@@ -59,12 +59,12 @@ async function kitchen(t, { limit = 1, failPrompt = false, deps = {} } = {}) {
     },
   }
 }
-const binding = (snap) => snap.records.find((r) => r.space === "binding" && r.key === "demo")?.data
+const binding = (snap, orderId = "o1") => snap.records.find((r) => r.space === "binding" && r.key === `demo:${orderId}`)?.data
 
 test("a crash while binding is repaired once stale, and a slow first maker cannot become ready too", async (t) => {
   const k = await kitchen(t)
   const args = {
-    ctx: k.ctx, pass: k.pass, now: k.now, bindingKey: "demo", title: "escoffier:demo",
+    ctx: k.ctx, pass: k.pass, now: k.now, bindingKey: "demo:o1", title: "escoffier:demo:o1",
     expectedRoot: k.repo, expectedAgent: "chef-de-partie", profile: "home",
   }
   const create = k.ctx.session.create
@@ -186,7 +186,7 @@ test("retry of a sent node stops the cook, and a late old report cannot finish t
   assert.deepEqual(k.ctx.__test.interrupts, [first.sessionID, child.id])
   await k.tick()
   const second = k.prompts[1]
-  // An interrupted session keeps its queued prompts, so the station moves to a new one.
+  // An interrupted session keeps its queued prompts, so the order moves to a new one.
   assert.notEqual(second.sessionID, first.sessionID)
   assert.match(second.text, /taskId: dispatch:o1:n1#2/)
   assert.match(second.text, /This is a retry/)
@@ -222,7 +222,7 @@ test("retry binds a new session when the bound one was deleted or switched", asy
     if (change === "deleted") k.ctx.__test.sessions.delete(old)
     else k.ctx.__test.sessions.get(old).agent = "build"
     // A session with the right title is not adopted.
-    const lookalike = await k.ctx.session.create({ title: "escoffier:demo", agent: "chef-de-partie" })
+    const lookalike = await k.ctx.session.create({ title: "escoffier:demo:o1", agent: "chef-de-partie" })
     if (change === "switched") {
       k.ctx.__test.running.add(old)
       assert.equal((await k.recover("retry")).reason, "station_session_in_use")
@@ -238,18 +238,40 @@ test("retry binds a new session when the bound one was deleted or switched", asy
 
 test("a dispatch blocked by a deleted session waits, and a retry unblocks it", async (t) => {
   const k = await kitchen(t)
-  await k.order("o0")
+  await k.order("o1", "direct", ["n2"])
   await k.tick()
-  await k.report("dispatch:o0:n1", k.prompts[0].sessionID, "done")
+  await k.report("dispatch:o1:n1", k.prompts[0].sessionID, "done")
   k.ctx.__test.sessions.clear()
-  await k.order("o1")
   await k.tick()
   await k.tick()
-  const { task } = await k.state()
+  const { task } = await k.state("o1", "dispatch:o1:n2")
   assert.deepEqual([task.state, task.result.reason], ["pending", "rebind_required:bound_session_missing"])
-  assert.equal((await k.recover("retry")).ok, true)
+  assert.equal((await k.recover("retry", "o1", "n2")).ok, true)
   await k.tick()
-  assert.equal((await k.state("o1", "dispatch:o1:n1#2")).task.state, "sent")
+  assert.equal((await k.state("o1", "dispatch:o1:n2#2")).task.state, "sent")
+})
+
+test("each order starts in its own session, and the steps of one order share it", async (t) => {
+  const k = await kitchen(t, { limit: 2 })
+  await k.order("o1", "direct", ["n2"])
+  await k.order("o2")
+  await k.tick()
+  const [first, other] = k.prompts.map((p) => p.sessionID)
+  assert.notEqual(other, first)
+  assert.equal((await k.report("dispatch:o2:n1", first, "done")).reason, "unbound_or_foreign_station_session")
+  assert.equal((await k.report("dispatch:o1:n1", first, "done")).finished, true)
+  await k.tick()
+  assert.match(k.prompts[2].text, /taskId: dispatch:o1:n2/)
+  assert.equal(k.prompts[2].sessionID, first)
+
+  const status = await k.ctx.__test.invokeTool("pass_status", {}, { agent: "head-chef", sessionID: "head-1" })
+  assert.deepEqual([status.stations[0].bindingStatus, status.stations[0].boundSessionId], ["ready", other])
+
+  // One order can be stopped while the other one runs.
+  k.ctx.__test.running.add(first).add(other)
+  assert.equal((await k.recover("cancel", "o2")).ok, true)
+  assert.deepEqual(k.ctx.__test.interrupts, [other])
+  assert.equal(binding(await k.pass.read()).sessionID, first)
 })
 
 test("a worktree or unreadable board keeps the slot, and nothing is deleted", async (t) => {
@@ -290,8 +312,8 @@ test("a worktree or unreadable board keeps the slot, and nothing is deleted", as
 
 test("refuses when the cook cannot be stopped, is shared, or cannot be read", async (t) => {
   const k = await kitchen(t, { limit: 2 })
-  await k.order("o1")
-  await k.order("o2")
+  await k.pass.apply({ type: "submit", id: "submit:o1", now: k.now(), order: { id: "o1", nodes: ["n1", "n2"].map((id) => (
+    { id, station: "demo", source: `direct:o1:${id}`, after: [], brief: "Look" })) } })
   await k.tick()
   const { sessionID } = k.prompts[0]
   assert.equal(k.prompts[1].sessionID, sessionID)
@@ -306,16 +328,16 @@ test("refuses when the cook cannot be stopped, is shared, or cannot be read", as
   assert.equal((await k.recover("cancel")).reason, "station_session_shared")
   k.ctx.__test.sessionHistory.set(sessionID, history)
   assert.equal((await k.recover("cancel")).ok, true)
-  assert.equal(binding(await k.pass.read()).sessionID, sessionID, "the other order keeps its session")
+  assert.equal(binding(await k.pass.read()).sessionID, sessionID, "the other step keeps its session")
 
   k.ctx.__test.running.add(sessionID)
   const interrupt = k.ctx.session.interrupt
   k.ctx.session.interrupt = async () => ({ interrupted: false })
-  assert.equal((await k.recover("retry", "o2")).reason, "cook_still_running")
+  assert.equal((await k.recover("retry", "o1", "n2")).reason, "cook_still_running")
   k.ctx.session.interrupt = interrupt
   k.ctx.session.get = async () => { throw new Error("database is locked") }
-  assert.equal((await k.recover("retry", "o2")).reason, "station_evidence_unreadable")
-  assert.equal((await k.state("o2")).task.state, "sent")
+  assert.equal((await k.recover("retry", "o1", "n2")).reason, "station_evidence_unreadable")
+  assert.equal((await k.state("o1", "dispatch:o1:n2")).task.state, "sent")
 })
 
 test("a dispatch sent while the cook is being stopped makes the change fail", async (t) => {

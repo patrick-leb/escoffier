@@ -34,6 +34,7 @@ import { createRecoverTool } from "./recover-tool.js"
 import { createProgressTool } from "./progress-tool.js"
 import { isDismissed } from "../rail/progress.js"
 import { matchesRepo } from "./providers.js"
+import { bindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import {
   INSTRUCTION_TARGETS,
@@ -337,7 +338,10 @@ export async function registerTools({
         const seenStationIds = new Set(policy.stationsById.keys())
         const stations = [...policy.stationsById.values()].map((regSt) => {
           const manifest = policy.manifestsById.get(regSt.id)
-          const binding = findRecord(snap, "binding", regSt.id)
+          // The station's newest session: each order has its own.
+          const binding = snap.records
+            .filter((r) => r.space === "binding" && r.key.startsWith(`${regSt.id}:`))
+            .sort((a, b) => b.data.boundAt - a.data.boundAt)[0]
           return {
             id: regSt.id,
             root: regSt.root,
@@ -1293,7 +1297,7 @@ export async function registerTools({
         }
 
         // Strict bound-station verification + live root session revalidation
-        const binding = findRecord(snap, "binding", stationId)
+        const binding = findRecord(snap, "binding", bindingKey(stationId, task.payload?.orderId))
         if (
           !binding?.data ||
           binding.data.status !== "ready" ||

@@ -445,7 +445,10 @@ test("B authority: switched root rejected, absent memory degrades cleanly withou
       {
         order: {
           id: "o1",
-          nodes: [{ id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Check cart" }],
+          nodes: [
+            { id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "Check cart" },
+            { id: "n2", station: "demo", source: "direct:o1:n2", after: ["n1"], brief: "Second" },
+          ],
         },
       },
       { agent: "head-chef", sessionID: "head-1" },
@@ -465,12 +468,7 @@ test("B authority: switched root rejected, absent memory degrades cleanly withou
     assert.equal(spoofed.ok, false)
     assert.equal(spoofed.code, "denied")
 
-    const order2 = {
-      id: "o2",
-      nodes: [{ id: "n2", station: "demo", source: "direct:o2:n2", after: [], brief: "Second" }],
-    }
-    assert.ok((await pass.apply({ type: "submit", id: "submit:o2", now: now(), order: order2 })).ok)
-    // Finish & release o1 first
+    // Finish & release n1 first
     assert.ok(
       (
         await ctx.__test.invokeTool(
@@ -482,7 +480,7 @@ test("B authority: switched root rejected, absent memory degrades cleanly withou
     )
     assert.ok((await c2.controller.worker.releaseNode({ orderId: "o1", nodeId: "n1" })).ok)
 
-    // Tick admits o2 and attempts dispatch -> MUST refuse switched root and NOT send second prompt
+    // Tick admits n2 in the same session and attempts dispatch -> MUST refuse switched root and NOT send second prompt
     ctx.__test.sessions.get(boundSessionId).agent = "build"
     await c2.controller.worker.tick()
     assert.equal(ctx.__test.prompts.length, 1)

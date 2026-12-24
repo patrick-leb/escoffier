@@ -1,4 +1,4 @@
-import { attemptKey } from "../pass/validate.js"
+import { attemptKey, bindingKey } from "../pass/validate.js"
 import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isSafeId } from "./constants.js"
@@ -50,9 +50,11 @@ async function areIdle(ctx, ids) {
   }
 }
 
+const boundTo = (snap, station, orderId) => findRecord(snap, "binding", bindingKey(station, orderId))?.data
+
 // Uncertain and leased tasks may not have recorded a session. They could only have used the bound one.
 const sessionOf = (snap, task) =>
-  task.result?.sessionID ?? findRecord(snap, "binding", task.target)?.data?.sessionID ?? null
+  task.result?.sessionID ?? boundTo(snap, task.target, task.payload.orderId)?.sessionID ?? null
 
 const sessionIsShared = (snap, task, sessionID) =>
   snap.tasks.some((t) => t.kind === "station" && t.id !== task.id && IN_FLIGHT.has(t.state) && sessionOf(snap, t) === sessionID)
@@ -60,7 +62,7 @@ const sessionIsShared = (snap, task, sessionID) =>
 /**
  * Proves that no cook works, or will start to work, on this task.
  * An interrupted session keeps its queued prompts and runs them on the next wake. So unless the
- * old prompt was already read, the station must move to a new session (`rebind`).
+ * old prompt was already read, the order must move to a new session (`rebind`).
  */
 async function stopCook(ctx, snap, task) {
   const sessionID = task && IN_FLIGHT.has(task.state) ? sessionOf(snap, task) : null
@@ -76,7 +78,7 @@ async function stopCook(ctx, snap, task) {
   if (sessionIsShared(snap, task, sessionID)) {
     return refuse(
       "station_session_shared",
-      "Other orders use the same station session, so it cannot be interrupted. Wait until it is idle, or stop or delete that session in OpenCode, then ask again.",
+      "Other steps of this order use the same station session, so it cannot be interrupted. Wait until it is idle, or stop or delete that session in OpenCode, then ask again.",
       { sessionID },
     )
   }
@@ -90,12 +92,12 @@ async function stopCook(ctx, snap, task) {
       return refuse("cook_still_running", "The cook did not stop. Stop its session in OpenCode, then ask again.", { sessionID })
     }
   }
-  return { ok: true, rebind: findRecord(snap, "binding", task.target)?.data?.sessionID === sessionID }
+  return { ok: true, rebind: boundTo(snap, task.target, task.payload.orderId)?.sessionID === sessionID }
 }
 
-/** A missing or switched bound session blocks every later dispatch. Let the station bind a new one. */
-async function bindingNeedsReset(ctx, snap, stationReg) {
-  const binding = findRecord(snap, "binding", stationReg.id)?.data
+/** A missing or switched bound session blocks every later dispatch of its order. Let the order bind a new one. */
+async function bindingNeedsReset(ctx, snap, stationReg, orderId) {
+  const binding = boundTo(snap, stationReg.id, orderId)
   if (binding?.status !== "ready") return { ok: true, rebind: false }
   const session = await getSession(ctx, binding.sessionID)
   if (!session) return { ok: true, rebind: true }
@@ -189,7 +191,7 @@ export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertH
     }
 
     snap = await pass.read()
-    const binding = await bindingNeedsReset(ctx, snap, state.policy.stationsById.get(seen.node.station))
+    const binding = await bindingNeedsReset(ctx, snap, state.policy.stationsById.get(seen.node.station), orderId)
     if (!binding.ok) return binding
     const retried = await revise("retry", args, proposalId, snap, binding.rebind)
     if (!retried.ok) return retried

@@ -296,7 +296,9 @@ test("Review #2: pass_report rejects pending tasks, foreign locations, live-swit
     const o2 = { id: "o2", nodes: [{ id: "n1", station: "demo", source: "direct:o2:n1", after: [], brief: "Second" }] }
     assert.ok((await pass.apply({ type: "submit", id: "submit:o2", now: now(), order: o2 })).ok)
     assert.ok((await pass.apply({ type: "reserve", id: "slot:o2:n1", now: now(), orderId: "o2", nodeId: "n1", limit: 1, occupied: [] })).ok)
-    // Do NOT tick worker — dispatch:o2:n1 is still `pending`!
+    // Do NOT tick worker — dispatch:o2:n1 is still `pending`, even for a session bound to its order.
+    await pass.apply({ type: "put", id: "bind:o2", now: now(), space: "binding", key: "demo:o2", version: 0,
+      data: (await pass.read()).records.find((r) => r.space === "binding" && r.key === "demo:o1").data })
     const pendingRep = await demoCtx.__test.invokeTool(
       "pass_report",
       { taskId: "dispatch:o2:n1", outcome: "done", summary: "premature", ref: null },

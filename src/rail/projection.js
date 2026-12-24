@@ -153,10 +153,11 @@ function indexStationAgents(records) {
   const byStation = new Map()
   for (const record of records) {
     if (!isPlainObject(record) || record.space !== "binding") continue
-    if (!isSafeSlug(record.key) || !isPlainObject(record.data)) continue
+    const station = String(record.key).split(":")[0]
+    if (!isSafeSlug(station) || !isPlainObject(record.data)) continue
     if (record.data.status !== "ready") continue
     if (!isApprovedPublicRole(record.data.agent)) continue
-    byStation.set(record.key, record.data.agent)
+    byStation.set(station, record.data.agent)
   }
   return byStation
 }

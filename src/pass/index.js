@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { connect, transaction, verify } from "./storage.js"
-import { attemptKey, envelope, valid } from "./validate.js"
+import { attemptKey, bindingKey, envelope, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -147,7 +147,7 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
   if (!node) return fail("missing")
   const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(`dispatch:${attemptKey(orderId, node)}`)
   const task = row && decode(row)
-  const old = db.prepare("SELECT version,data FROM records WHERE space='binding' AND key=?").get(node.station)
+  const old = db.prepare("SELECT version,data FROM records WHERE space='binding' AND key=?").get(bindingKey(node.station, orderId))
   if (rebind && !old) return fail("missing")
   if (type === "cancel") {
     if (terminal(node.state) || task?.state === "leased" && task.until > now) return fail("conflict")
@@ -161,7 +161,7 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
     node.state = "waiting"
     node.attempt = (node.attempt ?? 1) + 1
   }
-  if (rebind) put(db, {space: "binding", key: node.station, version: old.version,
+  if (rebind) put(db, {space: "binding", key: bindingKey(node.station, orderId), version: old.version,
     data: {...JSON.parse(old.data), status: "unbound", sessionID: null}})
   saveOrder(db, touchOrder(order, now))
   return ok(node)

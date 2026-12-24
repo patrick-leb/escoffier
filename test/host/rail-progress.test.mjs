@@ -154,6 +154,8 @@ test("pass_progress takes a plan only from the cook of a running task and The Ra
     const [{ sessionID, text }] = ctx.__test.prompts
     assert.match(text, /pass_progress\(\{ taskId: "dispatch:o1:n1"/)
     await queue("o2")
+    await pass.apply({ type: "put", id: "bind:o2", now: now(), space: "binding", key: "demo:o2", version: 0,
+      data: (await pass.read()).records.find((r) => r.space === "binding" && r.key === "demo:o1").data })
 
     const steps = [{ text: "Read <b>the</b>\u0007 cart code", status: "in_progress" }, { text: "Write it up", status: "pending" }]
     const call = (input, who = {}) =>

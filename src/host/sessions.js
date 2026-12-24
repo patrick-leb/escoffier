@@ -1,5 +1,6 @@
 import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isBuildSource, isDirectSource } from "./constants.js"
 import { safeRealpath } from "./policy.js"
+import { bindingKey } from "../pass/validate.js"
 
 function findRecord(snapshot, space, key) {
   return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
@@ -73,7 +74,7 @@ export async function revalidateBoundRoot({ ctx, binding, expectedRoot, expected
 }
 
 /**
- * Ensures a unique long-lived root session binding exists for a station (or aboyeur job root).
+ * Ensures a unique root session binding exists for one order on a station (or an aboyeur job root).
  * Strictly enforces location affinity: only the worker at expectedRoot may create or reuse it.
  */
 export async function ensureBoundRoot({
@@ -271,8 +272,8 @@ export async function submitQueuedStationPrompt({
     ctx,
     pass,
     now,
-    bindingKey: stationReg.id,
-    title: `escoffier:${stationReg.id}`,
+    bindingKey: bindingKey(stationReg.id, task.payload.orderId),
+    title: `escoffier:${stationReg.id}:${task.payload.orderId}`,
     expectedRoot: stationReg.root,
     expectedAgent: STATION_AGENT_ID,
     profile,
@@ -401,7 +402,7 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
     })
   }
 
-  const binding = findRecord(snap, "binding", stationReg.id)
+  const binding = findRecord(snap, "binding", bindingKey(stationReg.id, task.payload.orderId))
   if (!binding?.data?.sessionID) {
     // Missing binding is not authoritative proof of non-admission; remain uncertain for inspection
     return { ok: false, code: "blocked", reason: "reconcile_blocked:missing_station_binding" }

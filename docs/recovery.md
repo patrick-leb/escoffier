@@ -65,7 +65,7 @@ For the rest, ask Head Chef to cancel or retry the node, with a reason. It calls
 |---|---|
 | `dispatch_in_progress` | The prompt is being sent now. Ask again after `retryAt`, at most a minute later. |
 | `report_already_received` | Wait for the station's next tick. If its project is not loaded, open it. |
-| `station_session_shared` | Another order uses the same session, so it cannot be interrupted. Wait until it is idle, or stop or delete that session in OpenCode. |
+| `station_session_shared` | Another step of the same order uses the same session, so it cannot be interrupted. Wait until it is idle, or stop or delete that session in OpenCode. |
 | `station_session_in_use`, `cook_still_running` | Stop the session in OpenCode, then ask again. |
 | `supervised_cleanup_required`, `orphan_worktree_exists` or another [release check](#no-free-slots) | Earlier work may still exist. Save it and clean up its worktree under supervision, then retry. |
 | `station_evidence_unreadable`, `kitchen_changed` | Check `pass_status`, then ask again. |
