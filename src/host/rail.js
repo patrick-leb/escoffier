@@ -1,7 +1,7 @@
 import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
 import { bindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
-import { GITHUB_SOURCE_RE, STATION_AGENT_ID, buildTicket, hasExactKeys, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
+import { GITHUB_SOURCE_RE, STATION_AGENT_ID, buildTicket, hasExactKeys, isAdminSource, isBuildSource, isPlainObject, isSafeId, sanitizeSlug } from "./constants.js"
 import { loadAndIntersectPolicy, safeRealpath, validateRailOptions } from "./policy.js"
 import {
   RAIL_ASSIGNMENT_STATUSES,
@@ -281,11 +281,13 @@ function sanitizePrState(raw) {
 
 /** A copy with only the known fields, or null when the shape is wrong. */
 function sanitizeProgress(raw, showAgent) {
-  const { prState: rawPrState, ...rest } = isPlainObject(raw) ? raw : {}
+  const { prState: rawPrState, links, ...rest } = isPlainObject(raw) ? raw : {}
   if (!hasExactKeys(rest, PROGRESS_KEYS) || typeof raw.claimed !== "boolean" || !isNullableString(raw.title)) return null
   if (!Array.isArray(raw.steps) || !raw.steps.every((s) => hasExactKeys(s, ["text", "status", "note"]) &&
       typeof s.text === "string" && STEP_STATES.has(s.status) && isNullableString(s.note))) return null
   if (!Array.isArray(raw.facts) || !raw.facts.every((f) => typeof f === "string")) return null
+  if (links !== undefined && !(Array.isArray(links) && links.every((l) => hasExactKeys(l, ["label", "url"]) &&
+      typeof l.label === "string" && typeof l.url === "string"))) return null
   const { pr, activity } = raw
   if (pr !== null && !(hasExactKeys(pr, ["number", "url"]) && isNonNegativeInt(pr.number) && isNullableString(pr.url))) return null
   let prState
@@ -303,6 +305,7 @@ function sanitizeProgress(raw, showAgent) {
     facts: [...raw.facts],
     title: raw.title,
     pr: pr && { ...pr },
+    ...(links === undefined ? {} : { links: links.map((l) => ({ ...l })) }),
     ...(prState === undefined ? {} : { prState }),
     activity: activity && { ...activity, agents: showAgent ? activity.agents.map((a) => ({ ...a })) : [] },
   }
@@ -664,6 +667,7 @@ export async function collectRailEvidence({
         board,
         pr,
         activity: null,
+        ...(isAdminSource(node.source) ? { admin: Object.values(record("admin", `${order.id}:${node.id}`)?.items ?? {}) } : {}),
         ...(manifest?.landing !== undefined ? { landing: manifest.landing ?? null } : {}),
       }
       evidence.set(id, entry)

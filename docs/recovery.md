@@ -74,6 +74,27 @@ A refused retry may already have stopped the old cook. Then the node is `failed`
 
 **Limit:** OpenCode reports only the sessions that run in the same server process. Do not run two OpenCode servers on one kitchen: a cook in the other server looks idle. Background shell commands that a cook started are not checked either.
 
+## Admin orders
+
+An admin order that stopped keeps its receipts. Ask Head Chef to [retry it](#cancel-or-retry-a-stuck-order): finished items are recognised, and only the rest is done. See the items and their reasons in `pass_status` with the order's ID, or in [The Rail](rail.md#progress-checklist).
+
+| Reason | What to do |
+|---|---|
+| `admin_orders_home_only`, `admin_needs_github_station` | Admin orders need the Home profile and a station with a registered GitHub repository. |
+| `admin_needs_one_station` | Name areas of one station, or send one node per station with its own brief. |
+| `update_not_allowed`, `close_not_allowed` | The order may not change existing items, or close them. If you want that, ask Head Chef for a new order that allows it. |
+| `admin_not_verified:nothing_changed` | The station reported done without any receipt. Nothing is accepted from the text alone. |
+| `admin_not_verified:unfinished_items` | Some items failed or were not reached. The station sends those again, or withdraws a receipt that was a mistake. |
+| `admin_not_verified:items_not_verified` | GitHub no longer shows an item as requested, for example because someone edited it. `changed_since:` names the fields. |
+| `not_applied:` with field names | GitHub accepted the request but did not apply it, often because the account has no write access or an assignee is not a collaborator. |
+| `github_401`, `github_403`, `github_404` | Check that the server's `gh` account can write issues in this repository. `github_403` and `github_429` can also mean a rate limit; wait, then retry. |
+| `github_unreachable` | `gh` is missing, timed out or had no network. |
+| `github_422` with field names | GitHub refused that field. |
+| `still_on_github` | A receipt cannot be withdrawn, because the item exists and the order changed it. The station corrects the item. |
+| `station_repository_changed` | The station now points to another repository. Cancel this order and send a new one. |
+| `milestone_not_found` | Create the milestone first, or correct its exact title. |
+| `outside_station_repository`, `is_a_pull_request` | The number belongs to something this order may not touch. |
+
 ## No free slots
 
 Each tick reconciles `sent` and `uncertain` tasks, checks terminal holds at active local stations, then considers new admissions. Both `done` and `failed` nodes can release a slot. **Direct and tracker work both require positive evidence that no associated worktree remains.** A direct report-only order has no bypass.

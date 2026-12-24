@@ -5,6 +5,7 @@ import {
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
   clampString,
+  isAdminSource,
   isDirectSource,
   serverWide,
   sha256Hex,
@@ -143,14 +144,16 @@ export function createWorker({
           continue
         }
 
-        const stationOcc = occupancy.byStation.get(node.station)?.occupied ?? []
+        // One admin order at a time per station, whatever its worktrees are doing.
+        const admin = isAdminSource(node.source)
+        const stationOcc = admin ? [] : occupancy.byStation.get(node.station)?.occupied ?? []
         const reserveRes = await pass.apply({
           type: "reserve",
           id: `slot:${attemptKey(order.id, node)}`,
           now: now(),
           orderId: order.id,
           nodeId: node.id,
-          limit: manifest.maxConcurrentWorktrees,
+          limit: admin ? 1 : manifest.maxConcurrentWorktrees,
           occupied: stationOcc,
         })
 

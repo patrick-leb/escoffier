@@ -553,7 +553,7 @@ export function RailBoard(props: RailBoardProps) {
       if (item.phase === "ci-wait" || item.phase === "review-wait" || item.phase === "merge-wait" || item.phase === "awaiting-approval") {
         return colors().warning
       }
-      if (item.phase === "coding") return colors().info
+      if (item.phase === "coding" || item.phase === "admin") return colors().info
       if (item.phase === "served" || item.phase === "report-delivered") return colors().success
       return colors().textMuted
     }

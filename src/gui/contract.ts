@@ -66,6 +66,8 @@ export interface RailProgress {
   title: string | null
   pr: { number: number; url: string | null } | null
   prState?: RailPrState | null
+  /** What an admin order created or changed on GitHub. */
+  links?: { label: string; url: string }[]
   activity: RailActivity | null
 }
 
@@ -186,6 +188,7 @@ function asString(value: unknown, fallback = ""): string {
 }
 
 const PR_URL_RE = /^https:\/\/(github|gitlab)\.com\/[\w./-]+\/\d+$/
+const ADMIN_URL_RE = /^https:\/\/github\.com\/[\w.-]+\/[\w.-]+\/(issues|milestone)\/\d+$/
 const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
 const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
 
@@ -223,6 +226,10 @@ function normalizeProgress(raw: unknown): RailProgress | null {
     title: asString(raw.title) || null,
     pr: pr && typeof pr.number === "number" ? { number: pr.number, url: PR_URL_RE.test(url) ? url : null } : null,
     ...(prState ? { prState } : {}),
+    links: (Array.isArray(raw.links) ? raw.links : [])
+      .filter(isRecord)
+      .map((l) => ({ label: asString(l.label), url: asString(l.url) }))
+      .filter((l) => ADMIN_URL_RE.test(l.url)),
     activity: activity && {
       state: activity.state === "active" && count > 0 ? "active" : activity.state === "idle" ? "idle" : "unknown",
       count,

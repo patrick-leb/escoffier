@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto"
 import { connect, transaction, verify } from "./storage.js"
-import { attemptKey, bindingKey, envelope, valid } from "./validate.js"
+import { attemptKey, bindingKey, envelope, isAdmin, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -73,12 +73,12 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
     return ok(node)
   }
   if (node.state !== "waiting") return fail("conflict")
-  const {station, source, brief} = node
+  const {station, source, brief, allow} = node
   const slots = new Set(occupied)
   for (const {nodes} of all) {
     for (const other of nodes) {
       if (other.source === source && (other.held || other.state === "done")) return fail("conflict")
-      if (other.station === station && other.held) slots.add(other.source)
+      if (other.station === station && other.held && isAdmin(other.source) === isAdmin(source)) slots.add(other.source)
     }
   }
   if (slots.has(source)) return fail("conflict")
@@ -86,7 +86,7 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
   if (!node.after.every(id => done.has(id))) return fail("blocked")
   if (slots.size >= limit) return fail("full")
   const result = enqueue(db, `dispatch:${attemptKey(orderId, node)}`, "station", station,
-    {orderId, nodeId, source, brief}, now)
+    {orderId, nodeId, source, brief, ...(allow ? {allow} : {})}, now)
   if (result.ok) {
     node.state = "reserved"
     node.held = true

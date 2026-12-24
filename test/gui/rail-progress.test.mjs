@@ -137,3 +137,18 @@ test("a failed order shows its reason at the step where it stopped, with one sta
   assert.deepEqual(badges, [["0/1 done · 1 blocked", "danger"], ["failed, needs you", "danger"], ["demo", "neutral"]])
   host.dispose()
 })
+
+test("an admin order opens only checked issue and milestone links", async () => {
+  const issue = "https://github.com/example/demo/issues/12"
+  const links = [
+    { label: "Issue #12", url: issue },
+    { label: "Script", url: "javascript:alert(1)" },
+    { label: "Elsewhere", url: "https://github.com/example/demo/pull/3" },
+  ]
+  const { host, render } = await open([card({}, progress({ activity: null, facts: ["1 created"], links }))])
+  findByKey(render(), "rail-link-ORD-1::n1-0").props.onPress({})
+  assert.deepEqual(host.openedUrls, [issue])
+  assert.equal(findByKey(render(), "rail-link-ORD-1::n1-1"), null)
+  assert.ok(collectText(render()).includes("1 created"))
+  host.dispose()
+})
