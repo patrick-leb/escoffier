@@ -1017,3 +1017,48 @@ test("pass_escalate accepts structured question and options (putting recommended
   assert.match(notifText, /question tool/)
   assert.match(notifText, /pass_recover/)
 })
+
+test("worker.tick follow-through passes admitWaitingNodes and wakeStations so autonomous retry succeeds without TypeError", async (t) => {
+  const k = await setupKitchen(t, {
+    limit: 1,
+    deps: {
+      enableSupervisors: true,
+      readActivity: async () => ({ state: "idle", lastAt: 0 }),
+    },
+  })
+  k.state.policy.mode = "auto"
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o3", nodes: [{ id: "n1", station: "demo", source: "direct:o3:n1", after: [], brief: "Auto retry me" }] },
+    head,
+  )
+  await k.tick()
+
+  // Report task as failed + seed follow-through right before autonomous retry (2 nudges + supervisor already notified)
+  const { FOLLOW_THROUGH_SPACE } = await import("../../src/host/supervisor.js")
+  const t0 = (await k.pass.read()).tasks.find((t) => t.id === "dispatch:o3:n1")
+  assert.ok(t0?.result?.sessionID)
+  const repRes = await k.invoke(
+    "pass_report",
+    { taskId: t0.id, outcome: "failed", summary: "simulated failure", ref: null },
+    { agent: STATION_AGENT_ID, sessionID: t0.result.sessionID },
+  )
+  assert.equal(repRes.ok, true)
+  await k.pass.apply({
+    type: "put",
+    id: "ft:seed:o3:n1",
+    now: k.now(),
+    space: FOLLOW_THROUGH_SPACE,
+    key: "o3:n1",
+    version: 0,
+    data: { nudges: 2, recovers: 0, supervisorNotified: true, escalated: false, lastActionAt: 0 },
+  })
+  k.clock.t = Math.max(k.clock.t, Date.now()) + 2 * 60 * 60_000
+  await k.tick()
+
+  const snap = await k.pass.read()
+  const ft = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o3:n1")?.data
+  assert.equal(ft.recovers, 1)
+  assert.equal(ft.lastRecoverOk, true)
+  assert.equal(snap.orders.find((o) => o.id === "o3").nodes[0].attempt, 2)
+})
