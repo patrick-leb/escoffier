@@ -1,5 +1,7 @@
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { stationRules } from "./activation.js"
 import { runAdminForge } from "./admin.js"
@@ -23,6 +25,9 @@ import { validateOrderAgainstPolicy } from "./tools.js"
 export const SOUS_ORDER_PREFIX = "sous-"
 export const BOARD_DRIFT_SPACE = "board_drift"
 export const DRIFT_BOARD_STATES = Object.freeze(["MERGED", "PR_OPEN"])
+export const SUBAGENT_ERROR_SPACE = "subagent_error"
+export const TOOL_REFUSAL_SPACE = "tool_refusal"
+export const MONITORED_SUBAGENTS = Object.freeze(["cook-coder", "cook-reviewer", "explore"])
 /** The updater leaves the commit it had to roll back here. */
 export const FAILED_UPDATE_FILE = "failed-update"
 export const STALL_MS = 60 * 60_000
@@ -33,6 +38,10 @@ const RIGHTS_TTL_MS = 10 * 60_000
 // shortcut: an open matching issue older than the newest 500 open issues and pull requests is not seen, use GitHub search if a backlog gets that big.
 const MAX_SIDE_BUG_LIST = 500
 const DRIFT_STATES = new Set(DRIFT_BOARD_STATES)
+const MONITORED_SUBAGENT_SET = new Set(MONITORED_SUBAGENTS)
+const STEP_CAP_RE = /\b(?:maximum|max)\s+steps?\b|\bsteps:\s*(?:maximum|limit|\d+)/i
+const MAX_SENSOR_ROWS = 5_000
+const MAX_SAMPLES = 5
 const NODE_ID = "fix"
 
 const isSousOrder = (orderId) => orderId.startsWith(SOUS_ORDER_PREFIX)
@@ -240,6 +249,583 @@ export async function fileSousSideBugIssue({
   }
 }
 
+function safeToken(value, maxLen = 64) {
+  if (typeof value !== "string") return "unknown"
+  const cleaned = value.trim()
+    .replace(/[^A-Za-z0-9_.:-]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, maxLen)
+  return cleaned.length > 0 ? cleaned : "unknown"
+}
+
+function safeId(value, maxLen = 128) {
+  if (typeof value !== "string") return null
+  const cleaned = value.trim().replace(/[^A-Za-z0-9_.:-]+/g, "-").slice(0, maxLen)
+  return cleaned.length > 0 ? cleaned : null
+}
+
+function safeJsonParse(raw) {
+  if (isPlainObject(raw)) return raw
+  if (typeof raw !== "string") return null
+  try {
+    const parsed = JSON.parse(raw)
+    return isPlainObject(parsed) ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+function dbErrorReason(error) {
+  const msg = String(error?.errstr ?? error?.message ?? error ?? "").toLowerCase()
+  const code = String(error?.code ?? "").toUpperCase()
+  if (code === "ENOENT" || code === "ENOTDIR" || msg.includes("no such file")) return "missing_db"
+  if (code === "SQLITE_BUSY" || code === "SQLITE_LOCKED" || msg.includes("locked") || msg.includes("busy")) return "db_locked"
+  if (code === "SQLITE_CORRUPT" || code === "SQLITE_NOTADB" || msg.includes("not a database") || msg.includes("malformed") || msg.includes("corrupt")) return "db_corrupt"
+  if (msg.includes("no such table") || msg.includes("no such column") || msg.includes("schema")) return "invalid_schema"
+  return "db_unreadable"
+}
+
+function withReadOnlySqlite(file, requiredTables, fn, { expectedUserVersion = null } = {}) {
+  if (typeof file !== "string" || file.trim().length === 0) return { ok: false, reason: "missing_db" }
+  const target = file.trim()
+  let stat
+  try {
+    stat = fs.statSync(target)
+  } catch (error) {
+    return { ok: false, reason: error?.code === "ENOENT" || error?.code === "ENOTDIR" ? "missing_db" : dbErrorReason(error) }
+  }
+  if (!stat.isFile()) return { ok: false, reason: "missing_db" }
+
+  let db = null
+  try {
+    db = new DatabaseSync(target, { readOnly: true })
+    try {
+      db.exec("PRAGMA busy_timeout = 1000")
+    } catch {
+      // Ignore if SQLite rejects busy_timeout here.
+    }
+    if (expectedUserVersion !== null) {
+      const version = db.prepare("PRAGMA user_version").get()?.user_version
+      if (version !== expectedUserVersion) return { ok: false, reason: "invalid_schema" }
+    }
+    const present = new Set(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row?.name),
+    )
+    for (const table of requiredTables) {
+      if (!present.has(table)) return { ok: false, reason: "invalid_schema" }
+    }
+    return { ok: true, value: fn(db) }
+  } catch (error) {
+    return { ok: false, reason: dbErrorReason(error) }
+  } finally {
+    try {
+      db?.close()
+    } catch {
+      // Ignore close errors after read failure.
+    }
+  }
+}
+
+/** Resolve the OpenCode SQLite database path without reading or creating it. */
+export function resolveOpencodeDbPath({ opencodeDbPath, env = process.env, homeDir = os.homedir() } = {}) {
+  if (typeof opencodeDbPath === "string" && opencodeDbPath.trim().length > 0) return opencodeDbPath.trim()
+  if (typeof env?.XDG_DATA_HOME === "string" && env.XDG_DATA_HOME.trim().length > 0) {
+    return path.join(env.XDG_DATA_HOME.trim(), "opencode", "opencode.db")
+  }
+  return path.join(homeDir, ".local", "share", "opencode", "opencode.db")
+}
+
+function classifySubagentMessage(data) {
+  const error = isPlainObject(data?.error) ? data.error : null
+  const errorType = typeof error?.type === "string" ? error.type.trim() : ""
+  const errorTypeLower = errorType.toLowerCase()
+  const errorMessage = typeof error?.message === "string" ? error.message : ""
+  const finish = typeof data?.finish === "string" ? data.finish.trim() : ""
+  const finishLower = finish.toLowerCase()
+  if (
+    errorTypeLower === "aborted" ||
+    errorTypeLower === "message.aborted" ||
+    errorTypeLower.endsWith(".aborted") ||
+    finishLower === "aborted"
+  ) {
+    return null
+  }
+  const rawStatus = Number.isInteger(error?.status)
+    ? error.status
+    : Number.isInteger(error?.data?.statusCode)
+      ? error.data.statusCode
+      : null
+  if (rawStatus !== null && rawStatus >= 400 && rawStatus <= 599) {
+    return {
+      kind: "provider_error",
+      code: errorType ? safeToken(errorType, 64) : `http_${rawStatus}`,
+      status: rawStatus,
+    }
+  }
+  if (errorType === "step_limit" || finishLower === "max_steps" || (errorMessage && STEP_CAP_RE.test(errorMessage))) {
+    return {
+      kind: "step_cap",
+      code: errorType ? safeToken(errorType, 64) : "step_limit",
+      status: null,
+    }
+  }
+  return null
+}
+
+/** Detect recurring provider 4xx/5xx errors and step-cap hits in monitored child subagent sessions. */
+export function detectSubagentErrors({
+  opencodeDbPath,
+  now = Date.now(),
+  windowMs = LOOK_BACK_MS,
+  threshold = 2,
+  maxRows = 500,
+  readRows,
+} = {}) {
+  const win = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : LOOK_BACK_MS
+  const minCount = Number.isInteger(threshold) && threshold >= 1 ? threshold : 2
+  const limit = Number.isInteger(maxRows) && maxRows > 0 ? Math.min(maxRows, MAX_SENSOR_ROWS) : 500
+  const since = now - win
+  const dbPath = resolveOpencodeDbPath({ opencodeDbPath })
+
+  let rows
+  if (typeof readRows === "function") {
+    try {
+      const loaded = readRows({ opencodeDbPath: dbPath, since, limit })
+      if (loaded && !Array.isArray(loaded) && loaded.unavailable) {
+        return { findings: [], unavailable: true, reason: safeToken(loaded.reason ?? "db_unreadable", 48) }
+      }
+      if (!Array.isArray(loaded)) {
+        return { findings: [], unavailable: true, reason: "invalid_schema" }
+      }
+      rows = loaded
+    } catch (error) {
+      return { findings: [], unavailable: true, reason: dbErrorReason(error) }
+    }
+  } else {
+    const res = withReadOnlySqlite(dbPath, ["session_v2", "session_message"], (db) => {
+      const placeholders = MONITORED_SUBAGENTS.map(() => "?").join(", ")
+      return db.prepare(
+        `SELECT m.id AS message_id, m.session_id AS session_id, m.type AS message_type, m.time_created AS time_created, m.data AS data, s.agent AS agent
+         FROM session_message m
+         JOIN session_v2 s ON s.id = m.session_id
+         WHERE s.parent_id IS NOT NULL
+           AND s.agent IN (${placeholders})
+           AND m.time_created >= ?
+         ORDER BY m.time_created DESC
+         LIMIT ?`,
+      ).all(...MONITORED_SUBAGENTS, since, limit)
+    })
+    if (!res.ok) return { findings: [], unavailable: true, reason: res.reason }
+    rows = res.value
+  }
+
+  // Group by (agent, kind, code, status), and per (session_id, groupKey) prefer assistant over idle
+  // so one failed turn emitting both assistant and idle messages counts once.
+  const groups = new Map()
+  for (const row of rows) {
+    if (!row || typeof row.agent !== "string" || !MONITORED_SUBAGENT_SET.has(row.agent)) continue
+    const ts = Number(row.time_created)
+    if (!Number.isFinite(ts) || ts < since) continue
+    const data = safeJsonParse(row.data)
+    if (!data) continue
+    const messageType = String(row.message_type ?? row.type ?? data.type ?? "").trim().toLowerCase()
+    if (messageType !== "assistant" && messageType !== "idle") continue
+    const classified = classifySubagentMessage(data)
+    if (!classified) continue
+    const sessionId = safeId(row.session_id)
+    if (!sessionId) continue
+    const agent = safeToken(row.agent, 32)
+    const groupKey = `${agent}|${classified.kind}|${classified.code}|${classified.status ?? "none"}`
+    const eventId = safeId(row.message_id ?? row.id) ?? `${sessionId}:${ts}`
+
+    let group = groups.get(groupKey)
+    if (!group) {
+      group = { agent, ...classified, sessions: new Map() }
+      groups.set(groupKey, group)
+    }
+    let perSession = group.sessions.get(sessionId)
+    if (!perSession) {
+      perSession = { primary: new Map(), idle: new Map() }
+      group.sessions.set(sessionId, perSession)
+    }
+    const bucket = messageType === "idle" ? perSession.idle : perSession.primary
+    if (!bucket.has(eventId)) bucket.set(eventId, ts)
+  }
+
+  const findings = []
+  for (const group of groups.values()) {
+    let count = 0
+    let firstSeenAt = Infinity
+    let lastSeenAt = -Infinity
+    const sessionIds = []
+    for (const [sessionId, perSession] of group.sessions) {
+      const chosen = perSession.primary.size > 0 ? perSession.primary : perSession.idle
+      if (chosen.size === 0) continue
+      sessionIds.push(sessionId)
+      count += chosen.size
+      for (const ts of chosen.values()) {
+        if (ts < firstSeenAt) firstSeenAt = ts
+        if (ts > lastSeenAt) lastSeenAt = ts
+      }
+    }
+    if (count < minCount) continue
+    const statusPart = group.status !== null ? String(group.status) : "none"
+    const key = `subagent_error:${group.agent}:${group.kind}:${group.code}:${statusPart}`
+    const statusText = group.status !== null ? ` (${group.status})` : ""
+    findings.push({
+      key,
+      agent: group.agent,
+      kind: group.kind,
+      code: group.code,
+      status: group.status,
+      count,
+      sessionCount: sessionIds.length,
+      sampleSessionIds: sessionIds.slice(0, MAX_SAMPLES),
+      windowMs: win,
+      firstSeenAt,
+      lastSeenAt,
+      summary: `Subagent ${group.agent} hit ${group.code}${statusText} ${count}x across ${sessionIds.length} session(s)`,
+    })
+  }
+  findings.sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.count - a.count || a.key.localeCompare(b.key))
+  return { findings, unavailable: false }
+}
+
+function extractRefusalFromToolPart(row, since) {
+  const ts = Number(row?.time_created)
+  if (!Number.isFinite(ts) || ts < since) return null
+  const data = safeJsonParse(row?.data)
+  if (!data) return null
+  const name = typeof data.name === "string" ? data.name.trim() : ""
+  if (!name.startsWith("pass_")) return null
+  const state = isPlainObject(data.state) ? data.state : null
+  if (!state) return null
+
+  const tool = safeToken(name, 64)
+  const callId = safeId(data.callID ?? data.callId ?? row?.part_id ?? row?.id)
+  const rawInputTaskId = typeof state.input?.taskId === "string" && state.input.taskId.trim() ? state.input.taskId.trim() : null
+
+  if (state.status === "error") {
+    const errMsg = typeof state.error === "string"
+      ? state.error
+      : typeof state.error?.message === "string"
+        ? state.error.message
+        : ""
+    const errType = typeof state.error?.type === "string" ? state.error.type.trim() : ""
+    const reason = /Invalid arguments for tool/i.test(errMsg)
+      ? "invalid_arguments"
+      : errType
+        ? safeToken(errType, 64)
+        : "tool_error"
+    return {
+      tool,
+      code: "schema_error",
+      reason,
+      baseReason: reason,
+      source: "opencode.db",
+      at: ts,
+      callId,
+      taskId: rawInputTaskId ? safeId(rawInputTaskId) : null,
+    }
+  }
+
+  if (!Array.isArray(state.content)) return null
+  for (const item of state.content) {
+    if (!item || typeof item.text !== "string") continue
+    const parsed = safeJsonParse(item.text)
+    if (!parsed || parsed.ok !== false || typeof parsed.reason !== "string" || !parsed.reason.trim()) continue
+    const code = typeof parsed.code === "string" && parsed.code.trim() ? safeToken(parsed.code.trim(), 64) : "refused"
+    const baseReason = safeToken(parsed.reason.trim(), 64)
+    let reason = baseReason
+    if (baseReason === "delivery_not_verified" && Array.isArray(parsed.reconcile?.reasons)) {
+      const firstReason = parsed.reconcile.reasons.find((r) => typeof r === "string" && r.trim().length > 0)
+      if (firstReason) reason = `delivery_not_verified:${safeToken(firstReason.trim(), 64)}`
+    }
+    const rawTaskId = typeof parsed.taskId === "string" && parsed.taskId.trim()
+      ? parsed.taskId.trim()
+      : rawInputTaskId
+    return {
+      tool,
+      code,
+      reason,
+      baseReason,
+      source: "opencode.db",
+      at: ts,
+      callId,
+      taskId: rawTaskId ? safeId(rawTaskId) : null,
+    }
+  }
+  return null
+}
+
+function extractRefusalsFromPassRecords(records, since) {
+  const events = []
+  for (const r of records) {
+    if (!r || (r.space !== "notify" && r.space !== "extmerge")) continue
+    const data = safeJsonParse(r.data)
+    if (!data) continue
+    if (r.space === "notify") {
+      if (data.kind !== "node_blocked") continue
+      if (typeof data.reason !== "string" || !data.reason.startsWith("delivery_not_verified")) continue
+      const ts = Number.isFinite(data.at)
+        ? data.at
+        : Number.isFinite(data.createdAt)
+          ? data.createdAt
+          : Number.isFinite(data.updatedAt)
+            ? data.updatedAt
+            : null
+      if (ts === null || ts < since) continue
+      const taskId = typeof data.taskId === "string" && data.taskId.trim() ? safeId(data.taskId.trim()) : null
+      events.push({
+        tool: "pass_report",
+        code: "blocked",
+        reason: safeToken(data.reason.trim(), 96),
+        baseReason: "delivery_not_verified",
+        source: "pass.sqlite",
+        at: ts,
+        callId: null,
+        taskId,
+      })
+    } else if (r.space === "extmerge") {
+      if (data.status !== "escalated") continue
+      if (typeof data.lastReason !== "string" || !data.lastReason.startsWith("delivery_not_verified")) continue
+      const ts = Number.isFinite(data.lastCheckedAt)
+        ? data.lastCheckedAt
+        : Number.isFinite(data.updatedAt)
+          ? data.updatedAt
+          : Number.isFinite(data.at)
+            ? data.at
+            : Number.isFinite(data.createdAt)
+              ? data.createdAt
+              : null
+      if (ts === null || ts < since) continue
+      const rawTaskId = typeof data.taskId === "string" && data.taskId.trim()
+        ? data.taskId.trim()
+        : typeof r.key === "string" && r.key.trim()
+          ? r.key.trim()
+          : null
+      events.push({
+        tool: "pass_report",
+        code: "blocked",
+        reason: safeToken(data.lastReason.trim(), 96),
+        baseReason: "delivery_not_verified",
+        source: "pass.sqlite",
+        at: ts,
+        callId: null,
+        taskId: rawTaskId ? safeId(rawTaskId) : null,
+      })
+    }
+  }
+  return events
+}
+
+/** Detect recurring `pass_*` tool refusals and validation errors across `opencode.db` and `pass.sqlite`. */
+export function detectToolRefusals({
+  opencodeDbPath,
+  passDbPath,
+  snap,
+  now = Date.now(),
+  windowMs = LOOK_BACK_MS,
+  threshold = 2,
+  maxRows = 500,
+} = {}) {
+  const win = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : LOOK_BACK_MS
+  const minCount = Number.isInteger(threshold) && threshold >= 1 ? threshold : 2
+  const limit = Number.isInteger(maxRows) && maxRows > 0 ? Math.min(maxRows, MAX_SENSOR_ROWS) : 500
+  const since = now - win
+  const unavailableSources = []
+  let opencodeUnavailable = false
+  let passUnavailable = false
+
+  const opencodeEvents = []
+  const opencodeRes = withReadOnlySqlite(resolveOpencodeDbPath({ opencodeDbPath }), ["session_part"], (db) => (
+    db.prepare(
+      `SELECT p.id AS part_id, p.session_id AS session_id, p.message_id AS message_id, p.time_created AS time_created, p.data AS data
+       FROM session_part p
+       WHERE p.type = 'tool'
+         AND json_extract(p.data, '$.name') LIKE 'pass\\_%' ESCAPE '\\'
+         AND p.time_created >= ?
+       ORDER BY p.time_created DESC
+       LIMIT ?`,
+    ).all(since, limit)
+  ))
+  if (!opencodeRes.ok) {
+    opencodeUnavailable = true
+    unavailableSources.push("opencode.db")
+  } else {
+    for (const row of opencodeRes.value) {
+      const event = extractRefusalFromToolPart(row, since)
+      if (event) opencodeEvents.push(event)
+    }
+  }
+
+  let passEvents = []
+  if (snap && Array.isArray(snap.records)) {
+    passEvents = extractRefusalsFromPassRecords(snap.records, since)
+  } else if (typeof passDbPath === "string" && passDbPath.trim().length > 0) {
+    const passRes = withReadOnlySqlite(passDbPath, ["records"], (db) => (
+      db.prepare(
+        `SELECT space, key, data
+         FROM records
+         WHERE space IN ('notify', 'extmerge')
+         ORDER BY rowid DESC
+         LIMIT ?`,
+      ).all(limit)
+    ), { expectedUserVersion: 1 })
+    if (!passRes.ok) {
+      passUnavailable = true
+      unavailableSources.push("pass.sqlite")
+    } else {
+      passEvents = extractRefusalsFromPassRecords(passRes.value, since)
+    }
+  } else {
+    passUnavailable = true
+    unavailableSources.push("pass.sqlite")
+  }
+
+  const groups = new Map()
+  // Track delivery_not_verified occurrences by taskId (and unmatched opencode.db pool) to dedupe across sources.
+  const dnvByTask = new Map()
+  const unmatchedDnvByReason = new Map()
+
+  const addToGroup = (event) => {
+    const groupKey = `${event.tool}|${event.code}|${event.reason}`
+    let group = groups.get(groupKey)
+    if (!group) {
+      group = {
+        tool: event.tool,
+        code: event.code,
+        reason: event.reason,
+        count: 0,
+        sources: new Set(),
+        callIds: new Set(),
+        taskIds: new Set(),
+        firstSeenAt: Infinity,
+        lastSeenAt: -Infinity,
+      }
+      groups.set(groupKey, group)
+    }
+    group.count += 1
+    group.sources.add(event.source)
+    if (event.callId) group.callIds.add(event.callId)
+    if (event.taskId) group.taskIds.add(event.taskId)
+    if (event.at < group.firstSeenAt) group.firstSeenAt = event.at
+    if (event.at > group.lastSeenAt) group.lastSeenAt = event.at
+    return group
+  }
+
+  const touchGroup = (group, event) => {
+    group.sources.add(event.source)
+    if (event.taskId) group.taskIds.add(event.taskId)
+    if (event.at < group.firstSeenAt) group.firstSeenAt = event.at
+    if (event.at > group.lastSeenAt) group.lastSeenAt = event.at
+  }
+
+  for (const event of opencodeEvents) {
+    const group = addToGroup(event)
+    if (event.baseReason !== "delivery_not_verified") continue
+    if (event.taskId) {
+      if (!dnvByTask.has(event.taskId)) dnvByTask.set(event.taskId, group)
+    } else {
+      const pool = unmatchedDnvByReason.get(event.reason) ?? []
+      pool.push(group)
+      unmatchedDnvByReason.set(event.reason, pool)
+    }
+  }
+
+  for (const event of passEvents) {
+    if (event.baseReason === "delivery_not_verified" && event.taskId && dnvByTask.has(event.taskId)) {
+      touchGroup(dnvByTask.get(event.taskId), event)
+      continue
+    }
+    if (event.baseReason === "delivery_not_verified") {
+      const pool = unmatchedDnvByReason.get(event.reason)
+      if (pool && pool.length > 0) {
+        const matched = pool.shift()
+        touchGroup(matched, event)
+        if (event.taskId && !dnvByTask.has(event.taskId)) dnvByTask.set(event.taskId, matched)
+        continue
+      }
+    }
+    const group = addToGroup(event)
+    if (event.baseReason === "delivery_not_verified" && event.taskId) {
+      dnvByTask.set(event.taskId, group)
+    }
+  }
+
+  const findings = []
+  for (const group of groups.values()) {
+    if (group.count < minCount) continue
+    const sources = [...group.sources].sort()
+    findings.push({
+      key: `tool_refusal:${group.tool}:${group.code}:${group.reason}`,
+      tool: group.tool,
+      code: group.code,
+      reason: group.reason,
+      count: group.count,
+      sources,
+      sampleCallIds: [...group.callIds].slice(0, MAX_SAMPLES),
+      sampleTaskIds: [...group.taskIds].slice(0, MAX_SAMPLES),
+      windowMs: win,
+      firstSeenAt: group.firstSeenAt,
+      lastSeenAt: group.lastSeenAt,
+      summary: `Tool ${group.tool} refused ${group.count}x (${group.code}: ${group.reason}) from ${sources.join(", ")}`,
+    })
+  }
+  findings.sort((a, b) => b.lastSeenAt - a.lastSeenAt || b.count - a.count || a.key.localeCompare(b.key))
+  return { findings, unavailableSources, opencodeUnavailable, passUnavailable }
+}
+
+async function syncSensorRecords({ pass, snap, at, now, space, findings, canResolve, notifyKind, reasonFor }) {
+  const activeKeys = new Set()
+  for (const finding of findings) {
+    activeKeys.add(finding.key)
+    const existing = snap.records.find((r) => r.space === space && r.key === finding.key)
+    const prev = existing?.data
+    const changed = !prev ||
+      prev.resolved === true ||
+      prev.count !== finding.count ||
+      prev.lastSeenAt !== finding.lastSeenAt ||
+      prev.summary !== finding.summary ||
+      JSON.stringify(prev.sources ?? null) !== JSON.stringify(finding.sources ?? null)
+    if (changed) {
+      const version = existing?.version ?? 0
+      await pass.apply({
+        type: "put",
+        id: `${space}:${sha256Hex(finding.key).slice(0, 16)}:v${version}`,
+        now: at,
+        space,
+        key: finding.key,
+        version,
+        data: { ...finding, resolved: false, detectedAt: prev?.detectedAt ?? at, updatedAt: at },
+      })
+    }
+    if (!snap.records.some((r) => r.space === "notify" && r.key === finding.key)) {
+      await enqueueNotifyEvent({
+        pass,
+        now,
+        eventKey: finding.key,
+        kind: notifyKind,
+        reason: reasonFor(finding),
+      })
+    }
+  }
+  if (!canResolve) return
+  for (const r of snap.records) {
+    if (r.space !== space || r.data?.resolved === true || activeKeys.has(r.key)) continue
+    await pass.apply({
+      type: "put",
+      id: `${space}:${sha256Hex(r.key).slice(0, 16)}:resolved:v${r.version}`,
+      now: at,
+      space,
+      key: r.key,
+      version: r.version,
+      data: { ...r.data, resolved: true, resolvedAt: at, updatedAt: at },
+    })
+  }
+}
+
 /** Failed updates, stalled cooks and orders that went wrong. Reads only. */
 async function findProblems({ ctx, snap, policy, kitchenHome, at, driftedNodes = new Set() }) {
   const updates = []
@@ -405,34 +991,97 @@ export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, de
     await report("sous-chef", error)
   }
 
+  let subagentErrors = { findings: [], unavailable: true, reason: "sensor_error" }
+  try {
+    const dbPath = resolveOpencodeDbPath({ opencodeDbPath: deps.opencodeDbPath })
+    const raw = typeof deps.readSubagentErrors === "function"
+      ? await deps.readSubagentErrors({ opencodeDbPath: dbPath, now: at, windowMs: LOOK_BACK_MS })
+      : detectSubagentErrors({ opencodeDbPath: dbPath, now: at, windowMs: LOOK_BACK_MS })
+    if (raw && Array.isArray(raw.findings)) {
+      subagentErrors = raw
+      await syncSensorRecords({
+        pass,
+        snap,
+        at,
+        now,
+        space: SUBAGENT_ERROR_SPACE,
+        findings: raw.findings,
+        canResolve: !raw.unavailable,
+        notifyKind: "subagent_error",
+        reasonFor: (f) => `${f.agent}_${f.code}${f.status !== null ? `_${f.status}` : ""}`,
+      })
+    }
+  } catch (error) {
+    await report("sous-chef", error)
+  }
+
+  let toolRefusals = { findings: [], unavailableSources: ["opencode.db", "pass.sqlite"], opencodeUnavailable: true, passUnavailable: true }
+  try {
+    const dbPath = resolveOpencodeDbPath({ opencodeDbPath: deps.opencodeDbPath })
+    const passDbPath = deps.passDbPath ?? policy?.dbPath
+    const raw = typeof deps.readToolRefusals === "function"
+      ? await deps.readToolRefusals({ opencodeDbPath: dbPath, passDbPath, snap, now: at, windowMs: LOOK_BACK_MS })
+      : detectToolRefusals({ opencodeDbPath: dbPath, passDbPath, snap, now: at, windowMs: LOOK_BACK_MS })
+    if (raw && Array.isArray(raw.findings)) {
+      toolRefusals = raw
+      await syncSensorRecords({
+        pass,
+        snap,
+        at,
+        now,
+        space: TOOL_REFUSAL_SPACE,
+        findings: raw.findings,
+        canResolve: !raw.opencodeUnavailable && !raw.passUnavailable,
+        notifyKind: "tool_refusal",
+        reasonFor: (f) => `${f.tool}_${f.reason}`,
+      })
+    }
+  } catch (error) {
+    await report("sous-chef", error)
+  }
+
+  const sensors = {
+    subagentErrors: {
+      count: subagentErrors.findings.length,
+      unavailable: Boolean(subagentErrors.unavailable),
+      ...(subagentErrors.unavailable && subagentErrors.reason ? { reason: subagentErrors.reason } : {}),
+    },
+    toolRefusals: {
+      count: toolRefusals.findings.length,
+      opencodeUnavailable: Boolean(toolRefusals.opencodeUnavailable),
+      passUnavailable: Boolean(toolRefusals.passUnavailable),
+      unavailableSources: Array.isArray(toolRefusals.unavailableSources) ? toolRefusals.unavailableSources : [],
+    },
+  }
+
   const fixes = snap.orders.filter((o) => isSousOrder(o.id))
-  if (fixes.some((o) => o.nodes.some((n) => !TERMINAL_OUTCOMES.has(n.state)))) return { ordered: null, reason: "fix_running" }
-  if (fixes.filter((o) => at - o.createdAt < LOOK_BACK_MS).length >= MAX_FIXES_PER_DAY) return { ordered: null, reason: "daily_limit" }
+  if (fixes.some((o) => o.nodes.some((n) => !TERMINAL_OUTCOMES.has(n.state)))) return { ordered: null, reason: "fix_running", sensors }
+  if (fixes.filter((o) => at - o.createdAt < LOOK_BACK_MS).length >= MAX_FIXES_PER_DAY) return { ordered: null, reason: "daily_limit", sensors }
 
   const known = new Set(fixes.map((o) => o.id))
   const orderIdFor = ({ key }) => `${SOUS_ORDER_PREFIX}${sha256Hex(key).slice(0, 12)}`
   const problem = all.find((p) => !isSousOrder(p.task?.payload.orderId ?? "") && !known.has(orderIdFor(p)))
-  if (!problem) return { ordered: null }
+  if (!problem) return { ordered: null, sensors }
 
   const { forgeRepo: repo } = policy.stationsById.get(station) ?? {}
-  if (!repo || stationRules(policy.manifestsById.get(station)).landing !== "merge") return { ordered: null, reason: "station_does_not_merge" }
+  if (!repo || stationRules(policy.manifestsById.get(station)).landing !== "merge") return { ordered: null, reason: "station_does_not_merge", sensors }
   const allowed = typeof deps.adminForge === "function" ? await mayMerge({ state, repo, run: deps.adminForge, at }) : null
-  if (!allowed) return { ordered: null, reason: allowed === false ? "no_merge_rights" : "merge_rights_unknown" }
+  if (!allowed) return { ordered: null, reason: allowed === false ? "no_merge_rights" : "merge_rights_unknown", sensors }
 
   const id = orderIdFor(problem)
   const checked = validateOrderAgainstPolicy({
     id,
     nodes: [{ id: NODE_ID, station, source: `build:${id}:${NODE_ID}`, after: [], brief: buildBrief(problem, policy, repo) }],
   }, policy)
-  if (!checked.ok) return { ordered: null, reason: checked.reason }
+  if (!checked.ok) return { ordered: null, reason: checked.reason, sensors }
 
   const submitted = await pass.apply({ type: "submit", id: `submit:${id}`, now: at, order: checked.order })
-  if (!submitted.ok) return { ordered: null, reason: submitted.code }
+  if (!submitted.ok) return { ordered: null, reason: submitted.code, sensors }
 
   // Landing before origin: an order with an origin and no landing rule is never landed.
   const [node] = checked.order.nodes
   await recordNodeLanding({ pass, now, orderId: id, node, manifest: policy.manifestsById.get(station), reason: "sous-chef" })
   const origin = problem.task ? resolveOrderOrigin(snap, problem.task.payload.orderId, policy.profile) : null
   if (origin) await recordOrderOrigin({ pass, now, orderId: id, sessionID: origin.sessionID, root: origin.root, profile: origin.profile, actor: "sous-chef" })
-  return { ordered: id }
+  return { ordered: id, sensors }
 }

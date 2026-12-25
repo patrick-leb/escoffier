@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
 import { HEAD_AGENT_ID } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
@@ -12,10 +14,16 @@ import {
   FAILED_UPDATE_FILE,
   LOOK_BACK_MS,
   MAX_FIXES_PER_DAY,
+  MONITORED_SUBAGENTS,
   STALL_MS,
+  SUBAGENT_ERROR_SPACE,
+  TOOL_REFUSAL_SPACE,
   UNCERTAIN_MS,
   detectBoardPassDrift,
+  detectSubagentErrors,
+  detectToolRefusals,
   fileSousSideBugIssue,
+  resolveOpencodeDbPath,
 } from "../../src/host/sous-chef.js"
 import { sha256Hex } from "../../src/host/constants.js"
 import { openPass } from "../../src/pass/index.js"
@@ -47,7 +55,10 @@ async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyCo
   ctx.session.synthetic = async (input) => { synthetics.push(input) }
   const cleanup = await start(ctx, {
     pass, service, product, now: () => (clock.t += 10), kitchenHome: sb.kitchenHome,
-    disableTimer: true, disableEventLoop: true, adminForge: github, ...(verifyConsent ? { verifyConsent } : {}), ...extra,
+    disableTimer: true, disableEventLoop: true, adminForge: github,
+    opencodeDbPath: path.join(dir, "unused-opencode.db"),
+    ...(verifyConsent ? { verifyConsent } : {}),
+    ...extra,
   })
   t.after(async () => {
     await cleanup()
@@ -805,4 +816,477 @@ test("fileSousSideBugIssue paginates open issues and deduplicates a match found 
   assert.equal(res.created, false)
   assert.equal(res.deduplicated, true)
   assert.equal(res.number, 50)
+})
+
+function makeTempOpencodeDb(t, { schema = true, populate } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-oc-"))
+  const file = path.join(dir, "opencode.db")
+  const db = new DatabaseSync(file)
+  if (schema) {
+    db.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+    `)
+  }
+  populate?.(db)
+  db.close()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return { dir, file }
+}
+
+function makeTempPassDb(t, { userVersion = 1, schema = true, populate } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-pass-"))
+  const file = path.join(dir, "pass.sqlite")
+  const db = new DatabaseSync(file)
+  db.exec(`PRAGMA user_version = ${userVersion};`)
+  if (schema) {
+    db.exec("CREATE TABLE records (space TEXT, key TEXT, version INTEGER, data TEXT, PRIMARY KEY (space, key));")
+  }
+  populate?.(db)
+  db.close()
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  return { dir, file }
+}
+
+test("resolveOpencodeDbPath prefers explicit path, then XDG_DATA_HOME, then homeDir default", () => {
+  assert.equal(resolveOpencodeDbPath({ opencodeDbPath: " /tmp/custom.db ", env: { XDG_DATA_HOME: "/xdg" }, homeDir: "/home/u" }), "/tmp/custom.db")
+  assert.equal(resolveOpencodeDbPath({ env: { XDG_DATA_HOME: "/xdg/data" }, homeDir: "/home/u" }), path.join("/xdg/data", "opencode", "opencode.db"))
+  assert.equal(resolveOpencodeDbPath({ env: {}, homeDir: "/home/u" }), path.join("/home/u", ".local", "share", "opencode", "opencode.db"))
+  assert.deepEqual(MONITORED_SUBAGENTS, ["cook-coder", "cook-reviewer", "explore"])
+})
+
+test("detectSubagentErrors counts recurring provider 4xx/5xx and step caps while deduping assistant+idle pairs", (t) => {
+  const now = 1_700_000_000_000
+  const recent = now - 60_000
+  const old = now - LOOK_BACK_MS - 60_000
+  const { file } = makeTempOpencodeDb(t, {
+    populate(db) {
+      const insSes = db.prepare("INSERT INTO session_v2 (id, parent_id, agent) VALUES (?, ?, ?)")
+      const insMsg = db.prepare("INSERT INTO session_message (id, session_id, type, time_created, data) VALUES (?, ?, ?, ?, ?)")
+      // Monitored child sessions
+      insSes.run("s-coder-1", "parent-1", "cook-coder")
+      insSes.run("s-coder-2", "parent-1", "cook-coder")
+      insSes.run("s-rev-1", "parent-1", "cook-reviewer")
+      insSes.run("s-exp-1", "parent-1", "explore")
+      // Ignored: root session (no parent_id) and non-monitored agent
+      insSes.run("s-root", null, "cook-coder")
+      insSes.run("s-other", "parent-1", "station-lead")
+
+      // s-coder-1 emits BOTH assistant + idle for ONE failed 400 turn -> must count as 1, NOT 2!
+      const err400 = JSON.stringify({ error: { type: "provider.invalid-request", status: 400, message: "SECRET_BODY sk-123456" } })
+      insMsg.run("m-1a", "s-coder-1", "assistant", recent, err400)
+      insMsg.run("m-1i", "s-coder-1", "idle", recent + 100, err400)
+
+      // s-coder-2 also hits 400 (with assistant + idle) -> total count = 2 across 2 sessions!
+      insMsg.run("m-2a", "s-coder-2", "assistant", recent + 1000, err400)
+      insMsg.run("m-2i", "s-coder-2", "idle", recent + 1100, err400)
+
+      // s-rev-1 hits 502 ONLY once (even with assistant + idle) -> below threshold, ignored!
+      const err502 = JSON.stringify({ error: { type: "provider.unavailable", status: 502, message: "Bad gateway" } })
+      insMsg.run("m-3a", "s-rev-1", "assistant", recent, err502)
+      insMsg.run("m-3i", "s-rev-1", "idle", recent + 50, err502)
+
+      // s-rev-1 hits legacy V1 statusCode 503 twice in distinct turns -> emits!
+      const err503 = JSON.stringify({ error: { type: "provider.error", data: { statusCode: 503 } } })
+      insMsg.run("m-4a", "s-rev-1", "assistant", recent, err503)
+      insMsg.run("m-4b", "s-rev-1", "assistant", recent + 5000, err503)
+
+      // s-exp-1 hits step cap twice (error.type + finish=max_steps) -> emits step_cap!
+      insMsg.run("m-5a", "s-exp-1", "assistant", recent, JSON.stringify({ error: { type: "step_limit", message: "Maximum steps reached" } }))
+      insMsg.run("m-5b", "s-exp-1", "assistant", recent + 2000, JSON.stringify({ finish: "max_steps" }))
+
+      // Noise that MUST be ignored:
+      insMsg.run("m-abort-1", "s-coder-1", "assistant", recent, JSON.stringify({ error: { type: "aborted", status: 499 } }))
+      insMsg.run("m-abort-2", "s-coder-2", "assistant", recent, JSON.stringify({ error: { type: "message.aborted" } }))
+      insMsg.run("m-old-1", "s-coder-1", "assistant", old, JSON.stringify({ error: { type: "provider.timeout", status: 504 } }))
+      insMsg.run("m-old-2", "s-coder-2", "assistant", old, JSON.stringify({ error: { type: "provider.timeout", status: 504 } }))
+      insMsg.run("m-root-1", "s-root", "assistant", recent, JSON.stringify({ error: { type: "provider.timeout", status: 504 } }))
+      insMsg.run("m-root-2", "s-root", "assistant", recent + 1, JSON.stringify({ error: { type: "provider.timeout", status: 504 } }))
+      insMsg.run("m-other-1", "s-other", "assistant", recent, JSON.stringify({ error: { type: "provider.timeout", status: 504 } }))
+      insMsg.run("m-other-2", "s-other", "assistant", recent + 1, JSON.stringify({ error: { type: "provider.timeout", status: 504 } }))
+      insMsg.run("m-user-1", "s-exp-1", "user", recent, JSON.stringify({ error: { message: "steps: 20" } }))
+      insMsg.run("m-prose-1", "s-exp-1", "assistant", recent, JSON.stringify({ error: { message: "Next steps: review the PR" } }))
+      insMsg.run("m-prose-2", "s-exp-1", "assistant", recent + 1, JSON.stringify({ error: { message: "Follow these steps: check logs" } }))
+    },
+  })
+
+  const res = detectSubagentErrors({ opencodeDbPath: file, now })
+  assert.equal(res.unavailable, false)
+  assert.equal(res.findings.length, 3)
+
+  const byKey = new Map(res.findings.map((f) => [f.key, f]))
+  const invalidReq = byKey.get("subagent_error:cook-coder:provider_error:provider.invalid-request:400")
+  assert.ok(invalidReq)
+  assert.equal(invalidReq.count, 2, "assistant+idle pair for one turn must count as 1")
+  assert.equal(invalidReq.sessionCount, 2)
+  assert.deepEqual(invalidReq.sampleSessionIds.sort(), ["s-coder-1", "s-coder-2"])
+  assert.doesNotMatch(JSON.stringify(invalidReq), /SECRET_BODY|sk-123456/)
+
+  const rev503 = byKey.get("subagent_error:cook-reviewer:provider_error:provider.error:503")
+  assert.ok(rev503)
+  assert.equal(rev503.count, 2)
+  assert.equal(rev503.sessionCount, 1)
+
+  const expCap = byKey.get("subagent_error:explore:step_cap:step_limit:none")
+  assert.ok(expCap)
+  assert.equal(expCap.count, 2)
+  assert.equal(expCap.status, null)
+})
+
+test("detectSubagentErrors handles missing, corrupt, directory, locked, and unexpected schema cleanly", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-oc-err-"))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+  // Missing file
+  assert.deepEqual(detectSubagentErrors({ opencodeDbPath: path.join(dir, "nope.db") }), {
+    findings: [],
+    unavailable: true,
+    reason: "missing_db",
+  })
+
+  // Directory instead of file
+  assert.deepEqual(detectSubagentErrors({ opencodeDbPath: dir }), {
+    findings: [],
+    unavailable: true,
+    reason: "missing_db",
+  })
+
+  // Corrupt non-SQLite file
+  const corrupt = path.join(dir, "corrupt.db")
+  fs.writeFileSync(corrupt, "not a real sqlite database")
+  const corruptRes = detectSubagentErrors({ opencodeDbPath: corrupt })
+  assert.equal(corruptRes.unavailable, true)
+  assert.deepEqual(corruptRes.findings, [])
+
+  // Missing tables / unexpected schema
+  const empty = makeTempOpencodeDb(t, { schema: false })
+  assert.deepEqual(detectSubagentErrors({ opencodeDbPath: empty.file }), {
+    findings: [],
+    unavailable: true,
+    reason: "invalid_schema",
+  })
+
+  // Locked error via injected reader
+  const locked = detectSubagentErrors({
+    readRows: () => {
+      throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" })
+    },
+  })
+  assert.deepEqual(locked, { findings: [], unavailable: true, reason: "db_locked" })
+})
+
+test("detectToolRefusals detects pass_* refusals and schema errors, ignores read/grep/shell outputs, and dedupes across sources", (t) => {
+  const now = 1_700_000_000_000
+  const recent = now - 30_000
+  const { file: ocFile } = makeTempOpencodeDb(t, {
+    populate(db) {
+      const ins = db.prepare("INSERT INTO session_part (id, session_id, message_id, type, time_created, data) VALUES (?, ?, ?, ?, ?, ?)")
+
+      // 2x pass_dispatch invalid_proposal_id JSON refusal
+      for (let i = 1; i <= 2; i++) {
+        ins.run(`p-disp-${i}`, "s1", `m-d-${i}`, "tool", recent + i, JSON.stringify({
+          name: "pass_dispatch",
+          callID: `call-disp-${i}`,
+          state: {
+            status: "completed",
+            content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }],
+          },
+        }))
+      }
+
+      // 2x pass_progress schema/validation error (must NOT leak state.input secrets)
+      for (let i = 1; i <= 2; i++) {
+        ins.run(`p-prog-${i}`, "s1", `m-p-${i}`, "tool", recent + i, JSON.stringify({
+          name: "pass_progress",
+          callID: `call-prog-${i}`,
+          state: {
+            status: "error",
+            input: { secret: "SUPER_SECRET_ARG_999" },
+            error: { type: "tool.execution", message: "Invalid arguments for tool pass_progress: expected object" },
+          },
+        }))
+      }
+
+      // 1x pass_report delivery_not_verified with reconcile.reasons (matches pass.sqlite notify for task-shared -> MUST count as 1!)
+      ins.run("p-rep-shared", "s1", "m-r-1", "tool", recent + 10, JSON.stringify({
+        name: "pass_report",
+        callID: "call-rep-1",
+        state: {
+          status: "completed",
+          input: { taskId: "task-shared", summary: "SECRET_SUMMARY" },
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              code: "blocked",
+              reason: "delivery_not_verified",
+              reconcile: { reasons: ["missing-review-evidence"] },
+            }),
+          }],
+        },
+      }))
+
+      // 1x pass_report delivery_not_verified with reconcile.reasons for task-a (matches task-b in pass.sqlite -> count = 2!)
+      ins.run("p-rep-a", "s1", "m-r-2", "tool", recent + 20, JSON.stringify({
+        name: "pass_report",
+        callID: "call-rep-a",
+        state: {
+          status: "completed",
+          input: { taskId: "task-a" },
+          content: [{
+            type: "text",
+            text: JSON.stringify({
+              ok: false,
+              code: "blocked",
+              reason: "delivery_not_verified",
+              reconcile: { reasons: ["ci-failing"] },
+            }),
+          }],
+        },
+      }))
+
+      // Non-pass tools containing refusal strings MUST be ignored completely!
+      for (const toolName of ["read", "grep", "shell", "edit"]) {
+        ins.run(`p-noise-${toolName}-1`, "s1", "m-n-1", "tool", recent, JSON.stringify({
+          name: toolName,
+          callID: `call-${toolName}-1`,
+          state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] },
+        }))
+        ins.run(`p-noise-${toolName}-2`, "s1", "m-n-2", "tool", recent + 1, JSON.stringify({
+          name: toolName,
+          callID: `call-${toolName}-2`,
+          state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "blocked", reason: "delivery_not_verified" }) }] },
+        }))
+      }
+      // Also a tool named passXfoo (underscore wildcard trap in SQL LIKE!) must be ignored
+      ins.run("p-like-trap-1", "s1", "m-l-1", "tool", recent, JSON.stringify({
+        name: "passXfoo",
+        callID: "call-like-1",
+        state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] },
+      }))
+      ins.run("p-like-trap-2", "s1", "m-l-2", "tool", recent + 1, JSON.stringify({
+        name: "passXfoo",
+        callID: "call-like-2",
+        state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] },
+      }))
+    },
+  })
+
+  const { file: passFile } = makeTempPassDb(t, {
+    populate(db) {
+      const ins = db.prepare("INSERT INTO records (space, key, version, data) VALUES (?, ?, ?, ?)")
+      // Same task-shared in notify AND extmerge -> BOTH dedupe into opencode.db event (count stays 1, NOT emitted!)
+      ins.run("notify", "n-shared", 1, JSON.stringify({
+        kind: "node_blocked",
+        reason: "delivery_not_verified:missing-review-evidence",
+        taskId: "task-shared",
+        createdAt: recent + 15,
+      }))
+      ins.run("extmerge", "task-shared", 1, JSON.stringify({
+        status: "escalated",
+        lastReason: "delivery_not_verified",
+        taskId: "task-shared",
+        lastCheckedAt: recent + 25,
+      }))
+      // Distinct task-b with ci-failing -> combines with task-a in opencode.db -> count = 2 across BOTH sources!
+      ins.run("notify", "n-b", 1, JSON.stringify({
+        kind: "node_blocked",
+        reason: "delivery_not_verified:ci-failing",
+        taskId: "task-b",
+        createdAt: recent + 30,
+      }))
+    },
+  })
+
+  const res = detectToolRefusals({ opencodeDbPath: ocFile, passDbPath: passFile, now })
+  assert.equal(res.opencodeUnavailable, false)
+  assert.equal(res.passUnavailable, false)
+  assert.deepEqual(res.unavailableSources, [])
+
+  const byKey = new Map(res.findings.map((f) => [f.key, f]))
+  assert.equal(byKey.has("tool_refusal:pass_report:blocked:delivery_not_verified:missing-review-evidence"), false, "single incident across opencode.db + notify + extmerge must stay at count 1")
+  assert.equal(byKey.get("tool_refusal:pass_dispatch:invalid:invalid_proposal_id")?.count, 2)
+  assert.equal(byKey.get("tool_refusal:pass_progress:schema_error:invalid_arguments")?.count, 2)
+  assert.doesNotMatch(JSON.stringify(res.findings), /SUPER_SECRET_ARG_999|SECRET_SUMMARY|passXfoo/)
+
+  const crossSource = byKey.get("tool_refusal:pass_report:blocked:delivery_not_verified:ci-failing")
+  assert.ok(crossSource)
+  assert.equal(crossSource.count, 2)
+  assert.deepEqual(crossSource.sources, ["opencode.db", "pass.sqlite"])
+  assert.deepEqual(crossSource.sampleTaskIds.sort(), ["task-a", "task-b"])
+})
+
+test("detectToolRefusals handles missing/wrong-version DBs cleanly without blocking the other source", (t) => {
+  const now = 1_700_000_000_000
+  const recent = now - 5_000
+  const badPass = makeTempPassDb(t, { userVersion: 99 })
+  const { file: ocFile } = makeTempOpencodeDb(t, {
+    populate(db) {
+      const ins = db.prepare("INSERT INTO session_part (id, session_id, message_id, type, time_created, data) VALUES (?, ?, ?, ?, ?, ?)")
+      for (let i = 1; i <= 2; i++) {
+        ins.run(`p-${i}`, "s1", `m-${i}`, "tool", recent + i, JSON.stringify({
+          name: "pass_dispatch",
+          callID: `c-${i}`,
+          state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] },
+        }))
+      }
+    },
+  })
+
+  const res = detectToolRefusals({ opencodeDbPath: ocFile, passDbPath: badPass.file, now })
+  assert.equal(res.opencodeUnavailable, false)
+  assert.equal(res.passUnavailable, true)
+  assert.deepEqual(res.unavailableSources, ["pass.sqlite"])
+  assert.equal(res.findings.length, 1)
+  assert.equal(res.findings[0].key, "tool_refusal:pass_dispatch:invalid:invalid_proposal_id")
+
+  const missingOc = detectToolRefusals({
+    opencodeDbPath: path.join(badPass.dir, "missing.db"),
+    snap: {
+      records: [
+        { space: "notify", key: "n1", data: { kind: "node_blocked", reason: "delivery_not_verified:missing-pr", taskId: "t1", createdAt: recent } },
+        { space: "notify", key: "n2", data: { kind: "node_blocked", reason: "delivery_not_verified:missing-pr", taskId: "t2", createdAt: recent + 1 } },
+      ],
+    },
+    now,
+  })
+  assert.equal(missingOc.opencodeUnavailable, true)
+  assert.equal(missingOc.passUnavailable, false)
+  assert.deepEqual(missingOc.unavailableSources, ["opencode.db"])
+  assert.equal(missingOc.findings.length, 1)
+  assert.deepEqual(missingOc.findings[0].sources, ["pass.sqlite"])
+})
+
+test("orderKitchenFixes persists sensor findings idempotently, skips sous-* orders, isolates failures, and avoids false resolution", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-oc-int-"))
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+  const ocFile = path.join(dir, "opencode.db")
+  const seedDb = (withErrors) => {
+    if (fs.existsSync(ocFile)) fs.unlinkSync(ocFile)
+    const db = new DatabaseSync(ocFile)
+    db.exec(`
+      CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT);
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+    `)
+    if (withErrors) {
+      const ts = 1_700_000_000_000 - 10_000
+      db.prepare("INSERT INTO session_v2 (id, parent_id, agent) VALUES (?, ?, ?)").run("ses-a", "parent", "cook-coder")
+      db.prepare("INSERT INTO session_v2 (id, parent_id, agent) VALUES (?, ?, ?)").run("ses-b", "parent", "cook-coder")
+      const err = JSON.stringify({ error: { type: "provider.rate-limit", status: 429 } })
+      db.prepare("INSERT INTO session_message (id, session_id, type, time_created, data) VALUES (?, ?, ?, ?, ?)").run("m1", "ses-a", "assistant", ts, err)
+      db.prepare("INSERT INTO session_message (id, session_id, type, time_created, data) VALUES (?, ?, ?, ?, ?)").run("m2", "ses-b", "assistant", ts + 1, err)
+      for (let i = 1; i <= 2; i++) {
+        db.prepare("INSERT INTO session_part (id, session_id, message_id, type, time_created, data) VALUES (?, ?, ?, ?, ?, ?)").run(
+          `pt-${i}`, "ses-a", `pm-${i}`, "tool", ts + i,
+          JSON.stringify({ name: "pass_dispatch", callID: `pc-${i}`, state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] } }),
+        )
+      }
+    }
+    db.close()
+  }
+  seedDb(true)
+
+  const k = await kitchen(t, { extra: { opencodeDbPath: ocFile } })
+  await k.tick()
+  await k.tick()
+  await k.tick()
+
+  assert.deepEqual(await k.fixes(), [], "sensors must never auto-spawn sous-* coding orders")
+  const snap1 = await k.pass.read()
+  const subRecs = snap1.records.filter((r) => r.space === SUBAGENT_ERROR_SPACE)
+  const toolRecs = snap1.records.filter((r) => r.space === TOOL_REFUSAL_SPACE)
+  assert.equal(subRecs.length, 1)
+  assert.equal(subRecs[0].version, 1, "repeated ticks do not rewrite unchanged subagent_error record")
+  assert.equal(subRecs[0].data.resolved, false)
+  assert.equal(toolRecs.length, 1)
+  assert.equal(toolRecs[0].version, 1, "repeated ticks do not rewrite unchanged tool_refusal record")
+  assert.equal(toolRecs[0].data.resolved, false)
+  assert.equal(snap1.records.filter((r) => r.space === "notify" && r.data?.kind === "subagent_error").length, 1)
+  assert.equal(snap1.records.filter((r) => r.space === "notify" && r.data?.kind === "tool_refusal").length, 1)
+
+  // Missing DB must NOT falsely resolve active sensor findings.
+  fs.unlinkSync(ocFile)
+  await k.tick()
+  const snapMissing = await k.pass.read()
+  assert.equal(snapMissing.records.find((r) => r.space === SUBAGENT_ERROR_SPACE).data.resolved, false)
+  assert.equal(snapMissing.records.find((r) => r.space === TOOL_REFUSAL_SPACE).data.resolved, false)
+
+  // Readable empty DB resolves both active records cleanly once.
+  seedDb(false)
+  await k.tick()
+  await k.tick()
+  const snapResolved = await k.pass.read()
+  const resSub = snapResolved.records.find((r) => r.space === SUBAGENT_ERROR_SPACE)
+  const resTool = snapResolved.records.find((r) => r.space === TOOL_REFUSAL_SPACE)
+  assert.equal(resSub.data.resolved, true)
+  assert.equal(resSub.version, 2)
+  assert.equal(resTool.data.resolved, true)
+  assert.equal(resTool.version, 2)
+})
+
+test("orderKitchenFixes isolates throwing subagent sensor so tool refusal sensor still runs", async (t) => {
+  const k = await kitchen(t, {
+    extra: {
+      readSubagentErrors: () => { throw new Error("boom-subagent") },
+      readToolRefusals: () => ({
+        findings: [{
+          key: "tool_refusal:pass_dispatch:invalid:invalid_proposal_id",
+          tool: "pass_dispatch",
+          code: "invalid",
+          reason: "invalid_proposal_id",
+          count: 2,
+          sources: ["opencode.db"],
+          sampleCallIds: ["c1", "c2"],
+          sampleTaskIds: [],
+          windowMs: LOOK_BACK_MS,
+          firstSeenAt: 1_700_000_000_000 - 1000,
+          lastSeenAt: 1_700_000_000_000,
+          summary: "Tool pass_dispatch refused 2x (invalid: invalid_proposal_id) from opencode.db",
+        }],
+        unavailableSources: [],
+        opencodeUnavailable: false,
+        passUnavailable: false,
+      }),
+    },
+  })
+  await k.tick()
+  const snap = await k.pass.read()
+  assert.equal(snap.records.filter((r) => r.space === TOOL_REFUSAL_SPACE).length, 1)
+  assert.equal(snap.records.filter((r) => r.space === "notify" && r.data?.kind === "tool_refusal").length, 1)
+  assert.ok(snap.records.some((r) => r.space === "problem" && String(r.data?.message ?? "").includes("boom-subagent")))
+})
+
+test("orderKitchenFixes resolves per-node sessionID via nodeBindingKey alongside PR #36 board_drift", async (t) => {
+  const k = await kitchen(t, { extra: { readBoard: () => ({ ok: true, board: { active: {}, history: [] } }) } })
+  let seq = 0
+  const at = () => (k.clock.t += 10)
+  const apply = async (type, args) => {
+    const res = await k.pass.apply({ type, id: `pn:${++seq}`, now: at(), ...args })
+    assert.equal(res.ok, true, `${type}: ${res.code}`)
+    return res.value
+  }
+  await apply("submit", {
+    order: {
+      id: "per-node-ord",
+      nodes: [
+        { id: "n1", station: "shop", source: "direct:per-node-ord:n1", after: [], brief: "First parallel node" },
+        { id: "n2", station: "shop", source: "direct:per-node-ord:n2", after: [], brief: "Second parallel node" },
+      ],
+    },
+  })
+  await apply("reserve", { orderId: "per-node-ord", nodeId: "n1", limit: 9, occupied: [] })
+  const task = await apply("lease", { kind: "station", target: "shop", worker: "w", ttl: 60_000 })
+  const taskId = task.id
+  await apply("settle", { taskId, fence: task.fence, state: "sent", due: null, result: { sessionID: "ses_per_node_1" } })
+  await apply("put", { space: "delivery", key: taskId, version: 0, data: { taskId, stationId: "shop", source: "direct:per-node-ord:n1", outcome: "failed", reportedAt: at() } })
+  await apply("put", { space: "binding", key: "shop:per-node-ord:n1", version: 0, data: { sessionID: "ses_per_node_1" } })
+  await apply("finish", { taskId, state: "failed", result: { outcome: "failed" } })
+
+  await k.tick()
+  const [fix] = await k.fixes()
+  assert.ok(fix)
+  assert.match(fix.nodes[0].brief, new RegExp(taskId))
+  assert.match(fix.nodes[0].brief, /OpenCode session ses_per_node_1/)
 })
