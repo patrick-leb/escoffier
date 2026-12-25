@@ -9,14 +9,30 @@ export const REVIEW_FORMAT = [
 
 const rejected = reason => ({ ok: false, reason })
 
-// Match decisions, not incidental prose such as "the regression test used to fail".
+// Treat each Markdown field or sentence as a potential decision, regardless of
+// its label. A decision word buried in test prose isn't a decision.
 function contradictsPass(line) {
-  const plain = line.replace(/[*`~]/g, "").replace(/(?<!\w)_+|_+(?!\w)/g, "")
-    .replace(/^[\s>#|+-]*(?:\d+[.)]\s*)?(?:\[[ x]\]\s*)?/i, "").trim()
-  const negative = /^(?:FAIL(?:ED)?|REJECT(?:ED)?|BLOCK(?:ED)?|REQUEST[ _-]CHANGES|CHANGES[ _-]REQUESTED|NOT APPROVED)\b/i
-  const decision = /\b(?:decision|recommendation|review outcome|review result)\s*(?:[:=–—-]|\bis\b)\s*(.*)/i.exec(plain)
-  if (decision && negative.test(decision[1])) return true
-  return negative.test(plain) && !/^failed tests?\s*:\s*0\b/i.test(plain)
+  const plain = line.normalize("NFKC").toLowerCase().replace(/[*`~\p{Cf}]/gu, "")
+    .replace(/[’']/g, "").replace(/\s-+\s/g, ":").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim()
+  // Imperatives and explicit refusal phrases can also occur mid-sentence.
+  if (/\b(?:do not|dont|must not|should not|shouldnt|cannot|cant|never|not safe to|not ready to) (?:approve|merge|land|ship|release|accept)\b/.test(plain) ||
+      /\b(?:changes (?:requested|required|needed)|(?:request|requesting|require|requires) changes|not (?:approved|accepted|passed|ready for merge)|(?:criteria|requirements) (?:are )?not (?:met|satisfied))\b/.test(plain))
+    return true
+
+  const fields = plain.split(/[:=|;.!?–—]/)
+  return fields.some((field, i) => {
+    const value = field.replace(/^(?:\d+\)|\[[ x]\])?\s*[^\p{L}\p{N}]*/u, "").trim()
+      .replace(/^(?:the |my )?(?:final |overall |review )?(?:decision|outcome|result|review|pr|criteria|requirements|recommendation) (?:is |are |was )?/, "")
+    if (/^failed tests?$/.test(value) && /^\s*0\b/.test(fields[i + 1] ?? "")) return false
+    if (/^(?:fail(?:ed|ure)?|reject(?:ed)?|block(?:ed)?|declin(?:e|ed)|den(?:y|ied)|no go|veto|unacceptable|unsafe|not ready|not passing)\b/.test(value) &&
+        !/^fail (?:closed|safe|safely)\b/.test(value))
+      return true
+    // Explicit decision fields must positively affirm the PASS, not just avoid
+    // a known rejection keyword. Other fields can contain ordinary prose.
+    const label = fields[i - 1]?.trim()
+    return /\b(?:decision|recommendation|overall (?:result|outcome)|review (?:result|outcome))$/.test(label ?? "") &&
+      !/^(?:pass(?:ed)?|approv(?:e|ed)|accept(?:ed)?|merge|ship|ready to merge|lgtm)\b/.test(value)
+  })
 }
 
 // Read durable V2 sessions, not the parent's transcript, board or a cached PASS.
@@ -68,7 +84,7 @@ export async function reviewerEvidence({ ctx, records, order, node, task, profil
       return rejected("review-not-completed")
     const text = final.content.filter(p => p.type === "text").map(p => p.text).join("").trim()
     if (!/^VERDICT: PASS\r?\n/.test(text) || (text.match(/\bverdict\b/gi) ?? []).length !== 1 ||
-        /\bCHANGES[ _-]REQUESTED\b/i.test(text) || text.split(/\r?\n/).some(contradictsPass))
+        text.split(/\r?\n/).some(contradictsPass))
       return rejected("review-not-unambiguous-pass")
     const sha = /^VERDICT: PASS\r?\nREVIEWED_HEAD: ([a-f0-9]{40}|[a-f0-9]{64})(?:\r?\n|$)/.exec(text)?.[1]
     if (!sha || (text.match(/\breviewed_head\b/gi) ?? []).length !== 1) return rejected("review-full-head-required")

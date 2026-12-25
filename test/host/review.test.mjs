@@ -51,12 +51,26 @@ test("reject contradictory Markdown decisions but allow test descriptions", asyn
   for (const line of [
     "- **FAIL**: acceptance criteria not met.", "Final decision: REJECTED", "* **Decision:** `BLOCKED`",
     "1. __FAILED__: not ready", "### Review outcome — REQUEST_CHANGES", "> - **Reject**", "- _FAIL_: not ready",
+    "**Acceptance Criteria Check:** FAIL", "**Overall result:** FAIL", "Final decision: DO NOT MERGE",
+    "## Arbitrary label: **FAILED**", "| Quality gate | ❌ `BLOCKED` |", "The outcome is rejected.",
+    "Decision: hold for further investigation", "I cannot approve this PR.", "This should not ship.",
+    "I’m requesting changes.", "Acceptance criteria are not met.", "Please don’t merge yet.",
+    "- Release: NO-GO", "Final decision — not ready for merge", "Needs work. DO NOT LAND.",
+    "1) **Rejected**", "- [x] BLOCKED", "**Quality bar** - **FAIL**", "Overall result FAIL",
   ]) {
     final.content[0].text = `${header}\n\n${line}`
     assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-not-unambiguous-pass", line)
   }
-  final.content[0].text = `${header}\n\n- Tests: 20 passed, 0 failed.\nFailed tests: 0\nThe test used to fail on rejected input.`
-  assert.equal((await reviewerEvidence({ ...request, ctx })).ok, true)
+  for (const line of [
+    "- Tests: 20 passed, 0 failed.\nFailed tests: 0\nThe test used to fail on rejected input.",
+    "**Acceptance Criteria Check:** PASS\nOverall result: **Approved**",
+    "The tests cover rejected input, blocked requests and failure recovery. No blockers.",
+    "| Checks | 42 passed | 0 failed |\n- Verified that invalid inputs fail safely.",
+    "The invalid token was rejected. Fail-closed behavior is covered by the tests.",
+  ]) {
+    final.content[0].text = `${header}\n\n${line}`
+    assert.equal((await reviewerEvidence({ ...request, ctx })).ok, true, line)
+  }
 })
 
 test("a newer reviewer on another page revokes PASS; API errors fail closed", async () => {
