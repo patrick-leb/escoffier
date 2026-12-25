@@ -171,6 +171,32 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
   return ok(node)
 }
 
+function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
+  if (rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
+  const all = orders(db)
+  const order = all.find(o => o.id === orderId)
+  const node = order?.nodes.find(n => n.id === nodeId)
+  if (!node) return fail("missing")
+  if (node.state !== "failed" || !node.held || all.some(o => o.nodes.some(other =>
+    other !== node && other.source === node.source && (other.held || other.state === "done")))) return fail("conflict")
+  const oldTaskId = `dispatch:${attemptKey(orderId, node)}`
+  const oldRow = db.prepare("SELECT body FROM tasks WHERE id=?").get(oldTaskId)
+  const oldTask = oldRow && decode(oldRow)
+  if (oldTask) saveTask(db, {...oldTask, state: "superseded", worker: null, until: null})
+  node.attempt = (node.attempt ?? 1) + 1
+  node.state = "reserved"
+  const newTaskId = `dispatch:${attemptKey(orderId, node)}`
+  const {station, source, brief, allow} = node
+  const enq = enqueue(db, newTaskId, "station", station,
+    {orderId, nodeId, source, brief, ...(allow ? {allow} : {})}, now)
+  if (!enq.ok) return enq
+  const activeTask = {...enq.value, state: "sent", fence: 1, attempt: 1,
+    result: {sessionID, sentAt: now, resumedFrom: oldTaskId, reason}}
+  saveTask(db, activeTask)
+  saveOrder(db, touchOrder(order, now))
+  return ok({node, task: activeTask})
+}
+
 function execute(db, c) {
   switch (c.type) {
     case "submit": {
@@ -188,6 +214,7 @@ function execute(db, c) {
     case "release": return admission(db, c)
     case "cancel":
     case "retry": return revise(db, c)
+    case "resume": return resumeNode(db, c)
     case "put": return put(db, c)
     case "enqueue": return enqueue(db, c.taskId, c.kind, c.target, c.payload, c.due)
     case "lease": return lease(db, c)
