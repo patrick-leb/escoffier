@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { reviewHead } from "./helpers.mjs"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -228,8 +229,9 @@ test("a station that lands its own changes needs a go-ahead first and proof afte
         worktreePath: path.join(k.sb.kitchenHome, "worktrees", station, `${orderId}-n1`), state: "PR_OPEN",
         internalReviewVerdict: verdict, headSha: ref.head, counters: {}, errorSignatures: {} } } }))
     }
-    const done = () => ctx.__test.invokeTool("pass_report", { taskId: `dispatch:${orderId}:n1`, outcome: "done", summary: "Done", ref }, { agent: "chef-de-partie", sessionID })
-    return { text, pr, done }
+    await reviewHead(ctx, sessionID, ref.head)
+    const done = (reported = ref) => ctx.__test.invokeTool("pass_report", { taskId: `dispatch:${orderId}:n1`, outcome: "done", summary: "Done", ref: reported }, { agent: "chef-de-partie", sessionID })
+    return { text, pr, done, ref }
   }
 
   const landed = await build("shop", "o1")
@@ -241,8 +243,8 @@ test("a station that lands its own changes needs a go-ahead first and proof afte
   landed.pr()
   assert.equal((await landed.done()).reason, "ready_to_land")
   const merged = { state: "merged", mergeSha: "c".repeat(40), mergeable: false }
-  landed.pr({ ...merged, head: "b".repeat(40) })
-  assert.equal((await landed.done()).reason, "delivery_not_verified", "another commit landed")
+  landed.pr(merged)
+  assert.equal((await landed.done({ ...landed.ref, head: "b".repeat(40) })).reconciliation, "landed-reconciliation", "another commit landed")
   landed.pr({ ...merged, files: ["src/auth/login.js"] })
   assert.equal((await landed.done()).reason, "delivery_not_verified", "sensitive files are not the station's to land")
   landed.pr(merged)

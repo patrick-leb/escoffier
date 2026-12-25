@@ -9,6 +9,7 @@ import {
   STATION_TOOLS,
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
+import { REVIEW_FORMAT } from "./review.js"
 import { guardGeminiContextMessages, guardGeminiHttpRequest } from "./gemini-guard.js"
 import { COOK_AGENTS, SOUS_CHEF_MODEL_AGENT, listAvailableModels, toModelRef, validateModelRef } from "./settings.js"
 
@@ -316,6 +317,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
       const { cooks, [event?.agent]: own } = state.settings?.instructions ?? {}
       const extra = [COOK_AGENTS.includes(event?.agent) && cooks, own].filter(Boolean).join("\n\n")
       if (extra) event.system?.push({ type: "text", text: extra })
+      if (event.agent === "cook-reviewer") event.system?.push({ type: "text", text: REVIEW_FORMAT })
 
       if (!event?.tools || typeof event.tools !== "object") return
       const agentId = event.agent

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { reviewHead } from "./helpers.mjs"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -85,6 +86,8 @@ test("a chat build is dispatched as build, finishes only on a verified PR, and h
     board({ [TICKET]: { ...entry, headSha: "b".repeat(40) } })
     assert.equal((await report("done", REF)).reason, "delivery_not_verified")
     board({ [TICKET]: entry })
+    assert.deepEqual((await report("done", REF)).reconcile.reasons, ["missing-review-evidence"])
+    await reviewHead(ctx, prompt.sessionID, HEAD, now())
     observed = { ...observed, ci: "failed" }
     assert.equal((await report("done", REF)).reason, "delivery_not_verified")
 

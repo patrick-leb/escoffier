@@ -165,6 +165,10 @@ export function classifyNodeLane({
   const board = typeof boardState === "string" ? boardState.toUpperCase() : null
   const pr = prState?.state ?? null
 
+  if (outcome === "landed-reconciliation") {
+    return { lane: "orders", phase: "blocked", stage: "merged, reconcile evidence", blocked: true, activeVerified: false, dismissed: false }
+  }
+
   if (dismissed) {
     return {
       lane: "served",

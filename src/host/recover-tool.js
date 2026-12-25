@@ -6,6 +6,7 @@ import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
 import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, enqueueNotifyEvent } from "./notifications.js"
 import { revalidateBoundRoot } from "./sessions.js"
+import { RECONCILE } from "./review.js"
 
 const IDLE_WAIT_MS = 1_500
 // Pass refuses longer cancel and retry reasons.
@@ -130,7 +131,9 @@ export async function parkAttempt({ ctx, pass, worker, task, marker, profile }) 
   if (current?.state !== task.state) return false
   const { id, now } = marker
   if (pendingQuestion(snap, task.payload, task.id, profile, now)) return false
-  const reason = noRetryReason(current, findRecord(snap, "delivery", task.id)?.data)
+  const delivery = findRecord(snap, "delivery", task.id)?.data
+  if (delivery?.outcome === RECONCILE) return false
+  const reason = noRetryReason(current, delivery)
   if (reason && reason !== marker.data.parkReason) return false
   const commands = [{ ...marker, rev: snap.rev }]
   if (task.state !== "failed") {
@@ -185,6 +188,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (!node) return { ok: false, code: "missing", reason: "node_not_found" }
     const taskId = `dispatch:${attemptKey(orderId, node)}`
     const task = snap.tasks.find((t) => t.id === taskId) ?? null
+    const report = findRecord(snap, "delivery", taskId)?.data
+    if (report?.outcome === RECONCILE) return refuse(RECONCILE, report.summary)
     if (!ACTIONS[action].includes(node.state)) {
       return { ok: false, code: "conflict", reason: `cannot_${action}_${node.state}_node` }
     }
@@ -195,7 +200,6 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (task?.state === "leased" && task.until > now()) {
       return refuse("dispatch_in_progress", "The prompt is being sent right now. Ask again after retryAt.", { retryAt: task.until })
     }
-    const report = findRecord(snap, "delivery", taskId)?.data
     if (IN_FLIGHT.has(task?.state) && (report?.ticket?.status === "pending" || TERMINAL_OUTCOMES.has(report?.outcome))) {
       return refuse("report_already_received", "The station has already reported. Its next tick records the result; check pass_status.")
     }

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { reviewHead } from "./helpers.mjs"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -427,6 +428,7 @@ test("build order emits claim-conflict, deduplicated delivery_not_verified block
   )
 
   const p1 = k.prompts.find((p) => p.metadata.nodeId === "n1")
+  await reviewHead(k.ctx, p1.sessionID, HEAD_SHA, k.now())
   const report1 = (outcome, reportRef = null) => k.invoke("pass_report", {
     taskId: "dispatch:bld-dag:n1",
     outcome,

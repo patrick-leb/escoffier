@@ -130,6 +130,7 @@ export function githubIssue({ forge, repo, issue, issueUrl, ticket, source } = {
 }
 
 function reached({ report, admin, started, state, board, outcome, pr }) {
+  if (outcome === "landed-reconciliation") return { step: CHECK_STEP, stopped: true, note: "Merged — reconciliation required" }
   const finished = state === "done" || state === "held"
   if (report || admin) return { step: finished ? REPORT_STEPS.length : started ? 1 : 0 }
   if (finished) return pr ? { step: BUILD_STEPS.length + 1 } : { step: PR_STEP, note: "Finished, but no pull request is recorded" }
@@ -246,7 +247,7 @@ export function projectProgress({ report, admin = null, build, started, state, q
     facts: [
       ...(github ? ["Admin order: no code changes", ...github.facts] : []),
       claimed && !at.stopped && !delivered ? at.note : null,
-      board?.internalReviewVerdict === "PASS" ? "Internal review passed" : null,
+      board?.internalReviewVerdict === "PASS" ? "Station reports internal review passed" : null,
       board?.internalReviewVerdict === "CHANGES_REQUESTED" ? "Internal review asked for changes" : null,
     ].filter(Boolean),
     title: plainText(board?.title, 120) || null,

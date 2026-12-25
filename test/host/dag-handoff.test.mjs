@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { reviewHead } from "./helpers.mjs"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -294,6 +295,7 @@ test("end-to-end multi-station DAG: merged Baskrel node hands off PR ref, mergeS
     }),
   )
 
+  await reviewHead(baskrelCtx, n1Prompt.sessionID, SHA_B, now())
   const rep = await baskrelCtx.__test.invokeTool(
     "pass_report",
     {
