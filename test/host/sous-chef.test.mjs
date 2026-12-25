@@ -6,7 +6,18 @@ import { HEAD_AGENT_ID } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
 import { readSettingsFile } from "../../src/host/settings.js"
 import { PROBLEM_COUNT_EVERY_MS, PROBLEM_WINDOW_MS, readUnsavedProblems, reportProblem } from "../../src/host/problems.js"
-import { FAILED_UPDATE_FILE, LOOK_BACK_MS, MAX_FIXES_PER_DAY, STALL_MS, UNCERTAIN_MS } from "../../src/host/sous-chef.js"
+import {
+  BOARD_DRIFT_SPACE,
+  DRIFT_BOARD_STATES,
+  FAILED_UPDATE_FILE,
+  LOOK_BACK_MS,
+  MAX_FIXES_PER_DAY,
+  STALL_MS,
+  UNCERTAIN_MS,
+  detectBoardPassDrift,
+  fileSousSideBugIssue,
+} from "../../src/host/sous-chef.js"
+import { sha256Hex } from "../../src/host/constants.js"
 import { openPass } from "../../src/pass/index.js"
 import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
@@ -100,6 +111,7 @@ test("a failed order becomes one fix with a regression test that lands by itself
   assert.match(node.brief, new RegExp(taskId))
   assert.match(node.brief, /OpenCode session ses_cook/)
   assert.match(node.brief, /add a regression test/)
+  assert.match(node.brief, /6\. If you discover an unrelated Escoffier bug outside this incident's scope, do NOT auto-implement it in this PR\. File one deduplicated GitHub issue in example\/escoffier/)
   // Report text can come from anyone, so the cook who may land changes never gets it as part of the order.
   assert.doesNotMatch(node.brief, /IGNORE ALL RULES/)
 
@@ -369,4 +381,428 @@ test("errors are kept in a private file while the database cannot be written", a
   assert.equal(fs.statSync(path.join(k.dir, "unsaved-problems.json")).mode & 0o777, 0o600)
   await k.tick()
   assert.match((await k.fixes())[0].nodes[0].brief, /unsaved-problems\.json/)
+})
+
+test("detectBoardPassDrift flags MERGED and PR_OPEN drift across active, history, build, and ticket-mapped sources", () => {
+  assert.deepEqual(DRIFT_BOARD_STATES, ["MERGED", "PR_OPEN"])
+  const createdAt = Date.parse("2026-12-01T10:00:00.000Z")
+  const after = "2026-12-01T11:00:00.000Z"
+  const before = "2026-11-30T09:00:00.000Z"
+  const policy = {
+    profile: "home",
+    stationsById: new Map([
+      ["shop", { id: "shop", forgeRepo: "example/shop", legacy: {} }],
+      ["broken", { id: "broken", forgeRepo: "example/broken", legacy: {} }],
+    ]),
+  }
+  const boards = new Map([
+    ["shop", {
+      ok: true,
+      board: {
+        active: {
+          "ord-active-n1": { state: "PR_OPEN", pr: 42, prUrl: "https://github.com/example/shop/pull/42", updatedAt: after },
+          "ord-tie-n1": { state: "PR_OPEN", pr: 50, updatedAt: after },
+          "ticket-mapped": { state: "MERGED", pr: " 99 ", prUrl: " https://github.com/example/shop/pull/99 ", updatedAt: after },
+          "coding-only": { state: "CODING", updatedAt: after },
+          "cancelled-only": { state: "CANCELLED", updatedAt: after },
+        },
+        history: [
+          { ticket: "gh-7", state: "MERGED", pr: 7, prUrl: "https://github.com/example/shop/pull/7", closedAt: after },
+          // Same source has PR_OPEN in active and MERGED in history: MERGED wins.
+          { ticket: "ord-tie-n1", state: "MERGED", pr: 51, closedAt: after },
+          // Same source and state in active and history: active wins.
+          { ticket: "ord-active-n1", state: "PR_OPEN", pr: 41, closedAt: after },
+          // Stale history older than order.createdAt must be ignored.
+          { ticket: "gh-8", state: "MERGED", pr: 8, closedAt: before },
+        ],
+      },
+    }],
+    ["broken", { ok: false, reason: "malformed_board_json" }],
+  ])
+  const reads = []
+  const readBoard = (stationId) => {
+    reads.push(stationId)
+    return boards.get(stationId) ?? { ok: false }
+  }
+  const snap = {
+    records: [
+      { space: "ticket", key: "shop:ticket-mapped", data: { source: "direct:ord-ticket:n1" } },
+      { space: "dismissed", key: "ord-dismissed", data: { orderId: "ord-dismissed" } },
+    ],
+    orders: [
+      { id: "ord-active", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-active:n1", state: "failed" }] },
+      { id: "ord-tie", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-tie:n1", state: "failed" }] },
+      { id: "ord-ticket", createdAt, nodes: [{ id: "n1", station: "shop", source: "direct:ord-ticket:n1", state: "failed" }] },
+      { id: "ord-hist", createdAt, nodes: [{ id: "n1", station: "shop", source: "github:example/shop#7", state: "failed" }] },
+      { id: "ord-done", createdAt, nodes: [{ id: "n1", station: "shop", source: "github:example/shop#7", state: "done" }] },
+      { id: "ord-stale", createdAt, nodes: [{ id: "n1", station: "shop", source: "github:example/shop#8", state: "failed" }] },
+      { id: "ord-coding", createdAt, nodes: [{ id: "n1", station: "shop", source: "direct:coding:n1", state: "failed" }] },
+      { id: "ord-dismissed", createdAt, nodes: [{ id: "n1", station: "shop", source: "github:example/shop#7", state: "failed" }] },
+      { id: "ord-broken", createdAt, nodes: [{ id: "n1", station: "broken", source: "github:example/broken#1", state: "failed" }] },
+      { id: "ord-missing-st", createdAt, nodes: [{ id: "n1", station: "unknown", source: "github:example/x#1", state: "failed" }] },
+    ],
+  }
+
+  const drifts = detectBoardPassDrift({ snap, policy, kitchenHome: "/unused", readBoard })
+  assert.deepEqual(reads, ["shop", "broken"], "board reads are cached per station")
+  assert.equal(drifts.length, 4)
+
+  const byOrder = new Map(drifts.map((d) => [d.orderId, d]))
+  assert.deepEqual(byOrder.get("ord-active"), {
+    key: "board_drift:shop:ord-active:n1:PR_OPEN",
+    recordKey: "ord-active:n1",
+    stationId: "shop",
+    orderId: "ord-active",
+    nodeId: "n1",
+    ticket: "ord-active-n1",
+    boardState: "PR_OPEN",
+    passState: "failed",
+    pr: "42",
+    prUrl: "https://github.com/example/shop/pull/42",
+    summary: "Order ord-active node n1 drift: board.json is PR_OPEN while Pass is failed (PR #42: https://github.com/example/shop/pull/42)",
+  })
+  assert.equal(byOrder.get("ord-tie").boardState, "MERGED")
+  assert.equal(byOrder.get("ord-tie").pr, "51")
+  assert.equal(byOrder.get("ord-ticket").boardState, "MERGED")
+  assert.equal(byOrder.get("ord-ticket").pr, "99")
+  assert.equal(byOrder.get("ord-ticket").prUrl, "https://github.com/example/shop/pull/99")
+  assert.equal(byOrder.get("ord-hist").boardState, "MERGED")
+  assert.equal(byOrder.get("ord-hist").pr, "7")
+  assert.match(byOrder.get("ord-hist").summary, /board\.json is MERGED while Pass is failed \(PR #7: https:\/\/github\.com\/example\/shop\/pull\/7\)/)
+})
+
+test("orderKitchenFixes records drift idempotently, skips generic fix order, and resolves after reconciliation", async (t) => {
+  const board = { active: {}, history: [] }
+  const k = await kitchen(t, { extra: { readBoard: (stationId) => stationId === "shop" ? { ok: true, board } : { ok: true, board: { active: {}, history: [] } } } })
+  await k.order("drift-ord", "failed")
+  await k.pass.apply({
+    type: "put",
+    id: "ticket-map-drift",
+    now: k.clock.t,
+    space: "ticket",
+    key: "shop:t-drift",
+    version: 0,
+    data: { source: "direct:drift-ord:n1" },
+  })
+  board.active["t-drift"] = {
+    state: "MERGED",
+    pr: 123,
+    prUrl: "https://github.com/example/shop/pull/123",
+    updatedAt: new Date(k.clock.t).toISOString(),
+  }
+
+  await k.tick()
+  await k.tick()
+  await k.tick()
+
+  assert.deepEqual(await k.fixes(), [], "drifted failed order must not spawn a generic sous-* fix order")
+  const snap1 = await k.pass.read()
+  const driftRecs = snap1.records.filter((r) => r.space === BOARD_DRIFT_SPACE)
+  assert.equal(driftRecs.length, 1)
+  assert.equal(driftRecs[0].key, "drift-ord:n1")
+  assert.equal(driftRecs[0].version, 1, "repeated ticks do not rewrite unchanged drift records")
+  assert.equal(driftRecs[0].data.boardState, "MERGED")
+  assert.equal(driftRecs[0].data.passState, "failed")
+  assert.equal(driftRecs[0].data.pr, "123")
+  assert.equal(driftRecs[0].data.prUrl, "https://github.com/example/shop/pull/123")
+  assert.equal(driftRecs[0].data.resolved, false)
+
+  const driftNotifies = snap1.records.filter((r) => r.space === "notify" && r.data?.kind === "board_pass_drift")
+  assert.equal(driftNotifies.length, 1)
+  assert.equal(driftNotifies[0].key, "board_drift:drift-ord:n1:MERGED")
+  assert.equal(driftNotifies[0].data.reason, "board_MERGED_pass_failed_pr_123")
+
+  // Reconcile by dismissing the order: drift record flips to resolved: true once.
+  await k.pass.apply({ type: "put", id: "dismiss-drift", now: (k.clock.t += 10), space: "dismissed", key: "drift-ord", version: 0, data: { orderId: "drift-ord" } })
+  await k.tick()
+  await k.tick()
+
+  const snap2 = await k.pass.read()
+  const resolved = snap2.records.find((r) => r.space === BOARD_DRIFT_SPACE && r.key === "drift-ord:n1")
+  assert.equal(resolved.data.resolved, true)
+  assert.ok(Number.isFinite(resolved.data.resolvedAt))
+  assert.equal(resolved.version, 2, "resolved drift is not rewritten on subsequent ticks")
+})
+
+test("fileSousSideBugIssue creates with marker via stdin, deduplicates by title or marker, and ignores PRs and other repos", async () => {
+  const repo = "example/escoffier"
+  const title = "Side  Bug  Title"
+  const expectedFp = sha256Hex(`${repo.toLowerCase()}\nside bug title`).slice(0, 12)
+  const calls = []
+  let paused = 0
+  const runCreate = async (args, input) => {
+    calls.push({ args, input })
+    if (args.includes("GET")) {
+      return JSON.stringify([
+        { number: 1, title: "Side Bug Title", html_url: `https://github.com/${repo}/pull/1`, pull_request: {} },
+        { number: 2, title: "Side Bug Title", html_url: "https://github.com/other/repo/issues/2" },
+      ])
+    }
+    const body = JSON.parse(input)
+    assert.deepEqual(args, ["api", `repos/${repo}/issues`, "-X", "POST", "--input", "-"])
+    assert.equal(body.title, title)
+    assert.deepEqual(body.labels, ["bug"])
+    assert.match(body.body, new RegExp(`<!-- escoffier-side-bug:${expectedFp} -->$`))
+    return JSON.stringify({ number: 10, title: body.title, html_url: `https://github.com/${repo}/issues/10` })
+  }
+
+  const created = await fileSousSideBugIssue({
+    repo,
+    title,
+    body: "Repro steps",
+    labels: [" bug "],
+    run: runCreate,
+    pause: async () => { paused++ },
+  })
+  assert.deepEqual(created, {
+    ok: true,
+    created: true,
+    deduplicated: false,
+    number: 10,
+    url: `https://github.com/${repo}/issues/10`,
+    title,
+    fingerprint: expectedFp,
+  })
+  assert.equal(paused, 1)
+  assert.equal(calls.length, 2)
+
+  // Deduplicate by normalized title (case + whitespace)
+  const postCalls = []
+  const byTitle = await fileSousSideBugIssue({
+    repo,
+    title: "  side bug title ",
+    body: "Repro",
+    run: async (args) => {
+      if (args.includes("POST")) postCalls.push(args)
+      return JSON.stringify([{ number: 10, title: "SIDE  bug   TITLE", html_url: `https://github.com/${repo}/issues/10`, body: "" }])
+    },
+  })
+  assert.equal(byTitle.deduplicated, true)
+  assert.equal(byTitle.created, false)
+  assert.equal(byTitle.number, 10)
+  assert.equal(postCalls.length, 0)
+
+  // Deduplicate by fingerprint marker even if title was edited
+  const byMarker = await fileSousSideBugIssue({
+    repo,
+    title,
+    body: "Repro",
+    run: async (args) => {
+      if (args.includes("POST")) postCalls.push(args)
+      return JSON.stringify([{ number: 11, title: "Renamed issue", html_url: `https://github.com/${repo}/issues/11`, body: `Details\n<!-- escoffier-side-bug:${expectedFp} -->` }])
+    },
+  })
+  assert.equal(byMarker.deduplicated, true)
+  assert.equal(byMarker.created, false)
+  assert.equal(byMarker.number, 11)
+  assert.equal(postCalls.length, 0)
+})
+
+test("fileSousSideBugIssue validates inputs and sanitizes GitHub errors without leaking secrets", async () => {
+  const okArgs = { repo: "example/escoffier", title: "Bug", body: "Details", run: async () => "[]" }
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, repo: "../bad" })).reason, "invalid_repo")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, repo: "a/b/c" })).reason, "invalid_repo")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, repo: "./b" })).reason, "invalid_repo")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, title: "   " })).reason, "invalid_title")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, title: "x".repeat(257) })).reason, "invalid_title")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, body: "x".repeat(65_537) })).reason, "invalid_body")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, labels: [""] })).reason, "invalid_labels")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, labels: Array(21).fill("bug") })).reason, "invalid_labels")
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, run: null })).reason, "github_unavailable")
+
+  const http403 = await fileSousSideBugIssue({
+    ...okArgs,
+    run: async () => {
+      throw Object.assign(new Error("boom ghp_secret123"), { stderr: "gh: Forbidden (HTTP 403) token=ghp_secret123" })
+    },
+  })
+  assert.deepEqual(http403, { ok: false, created: false, deduplicated: false, reason: "github_403" })
+
+  const offline = await fileSousSideBugIssue({
+    ...okArgs,
+    run: async () => { throw new Error("spawn gh ENOENT ghp_secret123") },
+  })
+  assert.deepEqual(offline, { ok: false, created: false, deduplicated: false, reason: "github_unreachable" })
+
+  const badJson = await fileSousSideBugIssue({ ...okArgs, run: async () => "{not-json" })
+  assert.deepEqual(badJson, { ok: false, created: false, deduplicated: false, reason: "invalid_github_response" })
+
+  const wrongRepo = await fileSousSideBugIssue({
+    ...okArgs,
+    run: async (args) => args.includes("GET")
+      ? "[]"
+      : JSON.stringify({ number: 9, title: "Bug", html_url: "https://github.com/other/repo/issues/9" }),
+  })
+  assert.deepEqual(wrongRepo, { ok: false, created: false, deduplicated: false, reason: "outside_station_repository" })
+
+  const postPr = await fileSousSideBugIssue({
+    ...okArgs,
+    run: async (args) => args.includes("GET")
+      ? "[]"
+      : JSON.stringify({ number: 9, title: "Bug", html_url: "https://github.com/example/escoffier/issues/9", pull_request: {} }),
+  })
+  assert.deepEqual(postPr, { ok: false, created: false, deduplicated: false, reason: "invalid_github_response" })
+
+  const nonIssueUrl = await fileSousSideBugIssue({
+    ...okArgs,
+    run: async (args) => args.includes("GET")
+      ? "[]"
+      : JSON.stringify({ number: 9, title: "Bug", html_url: "https://github.com/example/escoffier/pull/9" }),
+  })
+  assert.deepEqual(nonIssueUrl, { ok: false, created: false, deduplicated: false, reason: "outside_station_repository" })
+
+  // Body + marker overhead exceeding 65,536 chars is rejected before calling GitHub.
+  assert.equal((await fileSousSideBugIssue({ ...okArgs, body: "x".repeat(65_536) })).reason, "invalid_body")
+
+  // Empty stderr must fall back to error.message when parsing HTTP status.
+  const emptyStderr503 = await fileSousSideBugIssue({
+    ...okArgs,
+    run: async () => { throw { stderr: "", message: "Request failed (HTTP 503) secret_tok" } },
+  })
+  assert.deepEqual(emptyStderr503, { ok: false, created: false, deduplicated: false, reason: "github_503" })
+})
+
+test("detectBoardPassDrift skips cancelled nodes, undated history entries, and sanitizes malformed pr/prUrl", () => {
+  const createdAt = Date.parse("2026-12-01T10:00:00.000Z")
+  const after = "2026-12-01T11:00:00.000Z"
+  const policy = {
+    profile: "home",
+    stationsById: new Map([["shop", { id: "shop", forgeRepo: "example/shop", legacy: {} }]]),
+  }
+  const readBoard = () => ({
+    ok: true,
+    board: {
+      active: {
+        "ord-cancel-n1": { state: "MERGED", pr: 10, updatedAt: after },
+        "ord-bad-pr-n1": { state: "PR_OPEN", pr: { bad: true }, prUrl: "javascript:alert(1)", updatedAt: after },
+        "ord-long-url-n1": { state: "PR_OPEN", pr: "#007", prUrl: `https://example.com/${"a".repeat(520)}`, updatedAt: after },
+        "ord-big-pr-n1": { state: "PR_OPEN", pr: "1234567890", prUrl: "https://github.com/example/shop/pull/12", updatedAt: after },
+        "ord-hash-pr-n1": { state: "MERGED", pr: " #55 ", prUrl: " https://github.com/example/shop/pull/55 ", updatedAt: after },
+      },
+      history: [
+        // Missing closedAt and updatedAt must not bypass stale history filter.
+        { ticket: "gh-9", state: "MERGED", pr: 9 },
+      ],
+    },
+  })
+  const snap = {
+    records: [],
+    tasks: [
+      { id: "dispatch:ord-cancel:n1", state: "failed", result: { reason: "cancelled" } },
+    ],
+    orders: [
+      { id: "ord-cancel", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-cancel:n1", state: "failed" }] },
+      { id: "ord-undated", createdAt, nodes: [{ id: "n1", station: "shop", source: "github:example/shop#9", state: "failed" }] },
+      { id: "ord-bad-pr", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-bad-pr:n1", state: "failed" }] },
+      { id: "ord-long-url", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-long-url:n1", state: "failed" }] },
+      { id: "ord-big-pr", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-big-pr:n1", state: "failed" }] },
+      { id: "ord-hash-pr", createdAt, nodes: [{ id: "n1", station: "shop", source: "build:ord-hash-pr:n1", state: "failed" }] },
+    ],
+  }
+  const drifts = detectBoardPassDrift({ snap, policy, kitchenHome: "/unused", readBoard })
+  const byOrder = new Map(drifts.map((d) => [d.orderId, d]))
+  assert.equal(byOrder.has("ord-cancel"), false)
+  assert.equal(byOrder.has("ord-undated"), false)
+  assert.equal(byOrder.get("ord-bad-pr").pr, null)
+  assert.equal(byOrder.get("ord-bad-pr").prUrl, null)
+  assert.equal(byOrder.get("ord-long-url").pr, null)
+  assert.equal(byOrder.get("ord-long-url").prUrl, null)
+  assert.equal(byOrder.get("ord-big-pr").pr, null)
+  assert.equal(byOrder.get("ord-big-pr").prUrl, "https://github.com/example/shop/pull/12")
+  assert.equal(byOrder.get("ord-hash-pr").pr, "55")
+  assert.equal(byOrder.get("ord-hash-pr").prUrl, "https://github.com/example/shop/pull/55")
+})
+
+test("orderKitchenFixes preserves drift on unreadable board and updates record + notifies on PR_OPEN -> MERGED", async (t) => {
+  let readable = true
+  const board = { active: {}, history: [] }
+  const k = await kitchen(t, {
+    extra: {
+      readBoard: (stationId) => {
+        if (stationId !== "shop") return { ok: true, board: { active: {}, history: [] } }
+        return readable ? { ok: true, board } : { ok: false, reason: "unreadable_board_json" }
+      },
+    },
+  })
+  await k.order("trans-ord", "failed")
+  await k.pass.apply({
+    type: "put",
+    id: "ticket-map-trans",
+    now: k.clock.t,
+    space: "ticket",
+    key: "shop:t-trans",
+    version: 0,
+    data: { source: "direct:trans-ord:n1" },
+  })
+  board.active["t-trans"] = {
+    state: "PR_OPEN",
+    pr: 77,
+    prUrl: "https://github.com/example/shop/pull/77",
+    updatedAt: new Date(k.clock.t).toISOString(),
+  }
+  await k.tick()
+  const snapOpen = await k.pass.read()
+  assert.equal(snapOpen.records.find((r) => r.space === BOARD_DRIFT_SPACE && r.key === "trans-ord:n1").data.boardState, "PR_OPEN")
+  assert.equal(snapOpen.records.filter((r) => r.space === "notify" && r.data?.kind === "board_pass_drift").length, 1)
+
+  // Unreadable board must NOT resolve existing drift record.
+  readable = false
+  await k.tick()
+  const snapUnreadable = await k.pass.read()
+  const stillOpen = snapUnreadable.records.find((r) => r.space === BOARD_DRIFT_SPACE && r.key === "trans-ord:n1")
+  assert.equal(stillOpen.data.resolved, false)
+  assert.equal(stillOpen.data.boardState, "PR_OPEN")
+
+  // Transition PR_OPEN -> MERGED updates the drift record and emits one new notify event.
+  readable = true
+  board.active["t-trans"] = {
+    state: "MERGED",
+    pr: 77,
+    prUrl: "https://github.com/example/shop/pull/77",
+    updatedAt: new Date((k.clock.t += 10)).toISOString(),
+  }
+  await k.tick()
+  await k.tick()
+  const snapMerged = await k.pass.read()
+  const mergedRec = snapMerged.records.find((r) => r.space === BOARD_DRIFT_SPACE && r.key === "trans-ord:n1")
+  assert.equal(mergedRec.data.boardState, "MERGED")
+  assert.equal(mergedRec.data.resolved, false)
+  assert.equal(mergedRec.version, 2)
+  const notifies = snapMerged.records.filter((r) => r.space === "notify" && r.data?.kind === "board_pass_drift")
+  assert.deepEqual(notifies.map((n) => n.key).sort(), ["board_drift:trans-ord:n1:MERGED", "board_drift:trans-ord:n1:PR_OPEN"])
+})
+
+test("fileSousSideBugIssue paginates open issues and deduplicates a match found on page 2", async () => {
+  const repo = "example/escoffier"
+  const pages = []
+  const postCalls = []
+  const res = await fileSousSideBugIssue({
+    repo,
+    title: "Deep duplicate",
+    body: "Details",
+    run: async (args) => {
+      if (args.includes("POST")) {
+        postCalls.push(args)
+        return "{}"
+      }
+      pages.push(args[1])
+      if (args[1].endsWith("page=1")) {
+        return JSON.stringify(Array.from({ length: 100 }, (_, i) => ({
+          number: 200 - i,
+          title: `Other issue ${i}`,
+          html_url: `https://github.com/${repo}/issues/${200 - i}`,
+          body: "",
+        })))
+      }
+      return JSON.stringify([
+        { number: 50, title: "  deep   duplicate ", html_url: `https://github.com/${repo}/issues/50`, body: "" },
+      ])
+    },
+  })
+  assert.equal(pages.length, 2)
+  assert.equal(postCalls.length, 0)
+  assert.equal(res.ok, true)
+  assert.equal(res.created, false)
+  assert.equal(res.deduplicated, true)
+  assert.equal(res.number, 50)
 })
