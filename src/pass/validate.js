@@ -162,7 +162,10 @@ function recordKey(space, name) {
 export function valid(c) {
   const guarded = c.type === "put" && Object.hasOwn(c, "rev")
   if (guarded && !integer(c.rev)) return false
-  if (!exact(c, ["type", "id", "now", ...fields.get(c.type), ...(guarded ? ["rev"] : [])])) return false
+  const conditional = c.type === "submit" && Object.hasOwn(c, "ifTask")
+  if (conditional && (!exact(c.ifTask, ["id", "state"]) || !key(c.ifTask.id) ||
+      !["failed", "sent", "uncertain"].includes(c.ifTask.state))) return false
+  if (!exact(c, ["type", "id", "now", ...fields.get(c.type), ...(guarded ? ["rev"] : []), ...(conditional ? ["ifTask"] : [])])) return false
   switch (c.type) {
     case "submit": return dag(c.order)
     case "reserve": return slug(c.orderId) && slug(c.nodeId) && integer(c.limit) && c.limit > 0 &&

@@ -203,6 +203,40 @@ async function setupKitchen(t, {
   }
 }
 
+test("replacement during asynchronous session validation fences notification sending", async t => {
+  const k = await setupKitchen(t)
+  const head = await k.createHeadSession()
+  const node = { id: "n", station: "demo", source: "direct:old:n", after: [], brief: "Check" }
+  await k.planAndDispatch({ id: "old", nodes: [node] }, head)
+  await k.worker.tick()
+  const result = await k.invoke("pass_report", {
+    taskId: "dispatch:old:n", outcome: "failed", summary: "Failure", ref: null,
+  }, { agent: "chef-de-partie", sessionID: k.prompts[0].sessionID })
+  assert.ok(result.ok)
+  const get = k.ctx.session.get
+  let replacement
+  const apply = k.pass.apply
+  let reservation
+  k.pass.apply = async command => {
+    const response = await apply(command)
+    if (command.space === NOTIFY_SPACE && command.data.status === "sending") reservation = response
+    return response
+  }
+  k.ctx.session.get = async input => {
+    if (input.sessionID === head && !replacement) {
+      replacement = await k.pass.apply({ type: "submit", id: "followup", now: k.now(), order: {
+        id: "new", replaces: ["old"], nodes: [{ ...node, source: "direct:new:n" }],
+      } })
+    }
+    return get(input)
+  }
+  await k.worker.tick()
+  assert.ok(replacement?.ok, JSON.stringify(replacement))
+  assert.deepEqual(reservation, { ok: false, code: "stale" })
+  assert.equal(k.synthetics.length, 0)
+  assert.ok([...await k.notifyRecords()].every(([, data]) => data.status !== "sending"))
+})
+
 test("report-only done and failed deliver to exact originating session without raw summary", async (t) => {
   const k = await setupKitchen(t)
   const headA = await k.createHeadSession({ title: "Head A" })

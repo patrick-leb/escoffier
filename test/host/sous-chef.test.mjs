@@ -88,6 +88,26 @@ async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyCo
   return k
 }
 
+test("replacement between Sous Chef selection and submit fences the fix in Pass", async t => {
+  const k = await kitchen(t)
+  await k.order("old", "failed")
+  const apply = k.pass.apply
+  let interleaved = false
+  k.pass.apply = async command => {
+    if (command.type === "submit" && command.order.id.startsWith(SOUS_ORDER_PREFIX)) {
+      const result = await apply({ type: "submit", id: "followup", now: k.clock.t, order: {
+        id: "new", replaces: ["old"], nodes: [{ id: "n", station: "shop", after: [], source: "direct:new:n", brief: "Follow up" }],
+      } })
+      interleaved = result.ok
+    }
+    return apply(command)
+  }
+  const tick = await k.tick()
+  assert.ok(interleaved)
+  assert.deepEqual(tick.fixes, { ordered: null, reason: "stale" })
+  assert.deepEqual(await k.fixes(), [])
+})
+
 test("a replaced failure never generates a Sous Chef fix", async t => {
   const k = await kitchen(t)
   await k.order("old", "failed")

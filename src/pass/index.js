@@ -131,13 +131,19 @@ function reconcileQuestions(db, profile) {
     .run(`reconcile:${randomUUID()}`, "reconcile", now, createHash("sha256").update(receipt).digest("hex"), receipt).lastInsertRowid
 }
 
-function decisionOrder(db, data) {
-  if (data?.kind === "human_decision") return data.orderId
-  if (data?.proposal?.action === "answer_decision" && typeof data.proposal.payload?.decisionId === "string")
-    return db.prepare("SELECT json_extract(data,'$.orderId') AS id FROM records WHERE space='decision' AND key=?")
-      .get(data.proposal.payload.decisionId)?.id
-  if (["cancel_node", "retry_node", "dismiss_node"].includes(data?.proposal?.action))
-    return data.proposal.payload?.orderId
+function decisionOrders(db, data) {
+  if (data?.kind === "human_decision") return [data.orderId]
+  const {action, payload} = data?.proposal ?? {}
+  if (action === "dispatch_order" && Array.isArray(payload?.order?.replaces)) return payload.order.replaces
+  if (action === "answer_decision" && typeof payload?.decisionId === "string")
+    return [db.prepare("SELECT json_extract(data,'$.orderId') AS id FROM records WHERE space='decision' AND key=?")
+      .get(payload.decisionId)?.id]
+  if (["cancel_node", "retry_node", "dismiss_node"].includes(action)) return [payload?.orderId]
+  return []
+}
+
+function replaced(db, id) {
+  return typeof id === "string" && db.prepare("SELECT json_extract(body,'$.replacedBy') AS successor FROM orders WHERE id=?").get(id)?.successor
 }
 
 function put(db, {space, key, version, data, now, rev}) {
@@ -146,8 +152,9 @@ function put(db, {space, key, version, data, now, rev}) {
   if ((old?.version ?? 0) !== version) return fail("stale")
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
-  const target = space === "decision" ? decisionOrder(db, data) : space === "dismissed" ? key : null
-  if (typeof target === "string" && db.prepare("SELECT json_extract(body,'$.replacedBy') AS successor FROM orders WHERE id=?").get(target)?.successor)
+  if (space === "decision" && decisionOrders(db, data).some(id => replaced(db, id)) ||
+      space === "dismissed" && replaced(db, key) ||
+      space === "notify" && data?.status === "sending" && replaced(db, data.orderId))
     return fail("stale")
   if (space === "decision" && data?.kind === "human_decision") {
     const {profile} = db.prepare("SELECT profile FROM metadata").get()
@@ -341,6 +348,16 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
 function execute(db, c) {
   switch (c.type) {
     case "submit": {
+      // A Sous Chef lookup can outlive the attempt that prompted it. Check
+      // that attempt under the same write lock as the new order.
+      if (c.ifTask) {
+        const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(c.ifTask.id)
+        const task = row && decode(row)
+        if (task?.kind !== "station" || task.state !== c.ifTask.state ||
+            replaced(db, task.payload.orderId) ||
+            db.prepare("SELECT 1 FROM records WHERE space='dismissed' AND key=?").get(task.payload.orderId))
+          return fail("stale")
+      }
       const replaces = c.order.replaces ?? []
       const all = replaces.length ? orders(db) : []
       const error = replacementError(all, replaces)
@@ -366,7 +383,7 @@ function execute(db, c) {
         const {profile} = db.prepare("SELECT profile FROM metadata").get()
         for (const row of pending) {
           const data = JSON.parse(row.data)
-          if (inDecisionProfile(data, profile) && ids.has(decisionOrder(db, data)))
+          if (inDecisionProfile(data, profile) && decisionOrders(db, data).some(id => ids.has(id)))
             supersede(db, {key: row.key, data}, "order_replaced", c.now)
         }
       }

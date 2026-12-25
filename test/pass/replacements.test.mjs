@@ -10,6 +10,31 @@ import { briefing } from "../../src/service/briefing.js"
 const successor = { ...order("new", node("c")).order, replaces: ["o"] }
 const target = { orderId: "o", nodeId: "a" }
 
+test("retirement supersedes all competing dispatch proposals and fences late freezes", async t => {
+  const { pass, run, reject } = await fixture(t)
+  for (const id of ["o", "other"]) {
+    await run("submit", order(id, node(id)))
+    const task = await run("reserve", slot(id, id, 2))
+    await run("lease", worker)
+    await run("settle", settle(task.id, "failed"))
+  }
+  const proposal = (key, replaces) => ({
+    space: "decision", key, version: 0, data: {
+      status: "pending", proposal: { action: "dispatch_order", expiresAt: 100,
+        payload: { order: { ...successor, id: key, replaces } } },
+    },
+  })
+  await run("put", proposal("single", ["o"]))
+  await run("put", proposal("multi", ["other", "o"]))
+  await run("put", proposal("unrelated", ["other"]))
+  await run("submit", { order: successor })
+  const snap = await pass.read()
+  assert.deepEqual(snap.records.map(r => r.data.status), ["superseded", "superseded", "pending"])
+  assert.equal(snap.orders.find(o => o.id === "other").replacedBy, undefined)
+  assert.deepEqual((await projectRail({ pass, now: 10 })).cards.filter(c => c.needsApproval).map(c => c.id), ["unrelated"])
+  await reject("stale", "put", proposal("late", ["other", "o"]))
+})
+
 test("replacement is atomic, preserves held failures and permanently fences old attempts and decisions", async t => {
   const { pass, run, reject } = await fixture(t)
   await run("submit", order("o", node("a"), node("b", ["a"])))

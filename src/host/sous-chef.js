@@ -178,9 +178,10 @@ export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, de
   }, policy)
   if (!checked.ok) return { ordered: null, reason: checked.reason }
 
-  if (problem.task && (await pass.read()).orders.some(o => o.id === problem.task.payload.orderId && o.replacedBy))
-    return { ordered: null, reason: "order_replaced" }
-  const submitted = await pass.apply({ type: "submit", id: `submit:${id}`, now: at, order: checked.order })
+  const submitted = await pass.apply({
+    type: "submit", id: `submit:${id}`, now: at, order: checked.order,
+    ...(problem.task ? { ifTask: { id: problem.task.id, state: problem.task.state } } : {}),
+  })
   if (!submitted.ok) return { ordered: null, reason: submitted.code }
 
   // Landing before origin: an order with an origin and no landing rule is never landed.

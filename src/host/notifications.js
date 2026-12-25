@@ -792,8 +792,10 @@ async function drainNotifications({
       : null
     const attempts = (existing?.data?.attempts ?? 0) + 1
 
+    // Pass fences this reservation against replacement during session validation.
     const sending = await persistNotify(existing, event, {
       status: "sending",
+      orderId: event.orderId ?? null,
       transport,
       messageID,
       sessionID: targetSessionID,

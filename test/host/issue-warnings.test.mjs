@@ -27,6 +27,16 @@ test("local issue evidence is scoped by station and repository, not PR numbers o
   node.station = "other"
   assert.deepEqual(check(), [])
   node.station = station
+  node.source = "github:example/demo#12"
+  node.issue = 17
+  assert.deepEqual(check().map(w => w.issueUrl), ["https://github.com/example/demo/issues/17"])
+  order.nodes[0].source = "github:example/demo#12"
+  order.nodes[0].issue = 17
+  assert.deepEqual(check().map(w => w.issueUrl), [
+    "https://github.com/example/demo/issues/12", "https://github.com/example/demo/issues/17",
+  ])
+  node.source = "github:example/demo#17"
+  assert.deepEqual(check().map(w => w.issueUrl), ["https://github.com/example/demo/issues/17"])
   snap.orders[0].replacedBy = "successor"
   assert.deepEqual(check(), [])
 })
