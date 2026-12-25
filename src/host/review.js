@@ -1,4 +1,5 @@
 import { attemptKey, nodeBindingKey } from "../pass/validate.js"
+import { RECONCILE } from "../pass/failures.js"
 import { STATION_AGENT_ID } from "./constants.js"
 
 export const REVIEW_FORMAT = [
@@ -44,22 +45,28 @@ export async function reviewerEvidence({ ctx, records, order, node, task, profil
     const [child, ...older] = reviews
     const { created, busy, idle } = child.time
     if (!child.id || child.id === parentID || child.fork || child.revert ||
-        child.outcome !== "succeeded" || !Number.isSafeInteger(idle) || idle > now || busy > idle)
+        child.outcome !== "succeeded" || !Number.isSafeInteger(busy) || !Number.isSafeInteger(idle) ||
+        !(created <= busy && busy <= idle && idle <= now))
       return rejected("review-not-completed")
     if (older.some(r => !Number.isSafeInteger(r.time.idle) || r.time.busy > r.time.idle || r.time.idle >= created))
       return rejected("conflicting-review-sessions")
 
     const messages = await ctx.session.context({ sessionID: child.id })
-    const last = messages.at(-1)
-    if (last?.type === "idle" && (last.outcome !== "succeeded" || last.error)) return rejected("review-not-completed")
-    const final = last?.type === "idle" ? messages.at(-2) : last
-    if (!final || final.type === "compaction" || !messages.some(m => m.type === "assistant"))
+    // V2 context can replace earlier steps with a summary, hiding who wrote them.
+    if (messages.some(m => m.type === "compaction") || !messages.some(m => m.type === "assistant"))
       return rejected("review-context-unavailable")
     if (messages.some(m => m.type === "assistant" && m.agent !== "cook-reviewer"))
       return rejected("review-not-independent")
-    if (final?.type !== "assistant" || final.agent !== "cook-reviewer" || final.finish !== "stop" ||
+    // An idle marker ends a turn. A restart can begin another execution
+    // within that turn, so the last step must also follow the latest busy.
+    const last = messages.at(-1)
+    const final = messages.at(-2)
+    const previousIdle = messages.findLast((m, i) => i < messages.length - 1 && m.type === "idle")
+    if (last?.type !== "idle" || last.outcome !== "succeeded" || last.error || last.time?.created !== idle ||
+        (previousIdle && !(previousIdle.time?.created <= busy)) ||
+        final?.type !== "assistant" || final.agent !== "cook-reviewer" || final.finish !== "stop" ||
         final.error || !final.id || !Number.isSafeInteger(final.time?.created) || !Number.isSafeInteger(final.time?.completed) ||
-        !(created <= final.time.created && final.time.created <= final.time.completed && final.time.completed <= idle))
+        !(busy <= final.time.created && final.time.created <= final.time.completed && final.time.completed <= idle))
       return rejected("review-not-completed")
     // Reserve the two field labels; never infer a decision from review prose.
     const lines = final.content.filter(p => p.type === "text").map(p => p.text).join("").trimEnd().split(/\r?\n/)
@@ -78,7 +85,7 @@ export async function reviewerEvidence({ ctx, records, order, node, task, profil
   }
 }
 
-export const RECONCILE = "landed-reconciliation"
+export { RECONCILE }
 
 export async function holdLanded({ pass, now, task, delivery, ref, evidence }) {
   const at = now()

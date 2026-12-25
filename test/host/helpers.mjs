@@ -8,7 +8,7 @@ export async function reviewHead(ctx, parentID, head, at = Date.now()) {
   Object.assign(child, { outcome: "succeeded", time: { created: at, busy: at, idle: at } })
   const final = { id: `msg_${id}`, type: "assistant", agent: child.agent, finish: "stop",
     time: { created: at, completed: at }, content: [{ type: "text", text: `REVIEWED_HEAD: ${head}\nVERDICT: PASS` }] }
-  ctx.__test.sessionHistory.get(id).push(final, { type: "idle", outcome: "succeeded" })
+  ctx.__test.sessionHistory.get(id).push(final, { type: "idle", time: { created: at }, outcome: "succeeded" })
   return { child, final }
 }
 

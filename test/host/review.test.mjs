@@ -71,6 +71,45 @@ test("switching a coder session to reviewer cannot attest to the coder's own dif
   assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-not-independent")
 })
 
+test("a fresh-looking verdict after compaction cannot prove reviewer independence", async () => {
+  const ctx = createFakeCtx({ directory: "/shop" })
+  const { child } = await reviewHead(ctx, parentID, head, 200)
+  ctx.__test.sessionHistory.get(child.id).unshift({
+    type: "compaction", status: "completed", summary: "Earlier activity omitted.",
+  })
+  assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-context-unavailable")
+})
+
+test("only a final step in the latest successful execution can attest", async () => {
+  const ctx = createFakeCtx({ directory: "/shop" })
+  const { child, final } = await reviewHead(ctx, parentID, head, 200)
+  const messages = ctx.__test.sessionHistory.get(child.id)
+  const idle = messages.at(-1)
+  const read = () => reviewerEvidence({ ...request, ctx })
+  Object.assign(child.time, { busy: 300, idle: 400 })
+  idle.time.created = 400
+  assert.equal((await read()).reason, "review-not-completed", "earlier PASS followed by a new execution")
+  final.time = { created: 280, completed: 350 }
+  assert.equal((await read()).ok, false, "step started before execution")
+  final.time = { created: 310, completed: 350 }
+  assert.equal((await read()).ok, true)
+  const previous = { type: "idle", time: { created: 320 }, outcome: "succeeded" }
+  messages.unshift(previous)
+  assert.equal((await read()).ok, false, "previous turn ended after this step began")
+  previous.time.created = 290
+  assert.equal((await read()).ok, true)
+  idle.time.created = 320
+  assert.equal((await read()).ok, false, "idle event before completion")
+  idle.time.created = 400
+  messages.pop()
+  assert.equal((await read()).ok, false, "no terminal marker")
+  messages.push(idle)
+  delete child.time.busy
+  assert.equal((await read()).ok, false, "unknown execution start")
+  child.time.busy = 190
+  assert.equal((await read()).ok, false, "execution before session creation")
+})
+
 test("a newer reviewer on another page revokes PASS; API errors fail closed", async () => {
   const ctx = createFakeCtx({ directory: "/shop" })
   const first = await reviewHead(ctx, parentID, head, 200)
