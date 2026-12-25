@@ -1,4 +1,4 @@
-import { lastReports, parkedAttempts } from "../pass/failures.js"
+import { lastReports, parkedAttempts, ticketIssue } from "../pass/failures.js"
 import { sanitizePlainText } from "../rail/projection.js"
 import { attemptKey, githubIssue, isDismissed } from "../rail/progress.js"
 import { decisionCategory, humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
@@ -42,9 +42,10 @@ export function briefing(snapshot, now) {
       const entry = group(node.station)
       const key = `${id(order.id)}:${id(node.id)}`
       const taskId = `dispatch:${attemptKey(order.id,node)}`
-      const ticket = deliveries.get(taskId)?.ticket
+      const delivery = deliveries.get(taskId)
+      const ticket = delivery?.ticket
       const issue = githubIssue({ source: node.source }) ?? githubIssue({ forge: "github",
-        repo: snapshot.issueRepos?.get(node.station) ?? ticket?.issue?.repo, issue: node.issue })
+        repo: ticketIssue(delivery)?.repo ?? snapshot.issueRepos?.get(node.station), issue: node.issue })
       if (!dismissed && (parked.has(taskId) || ticket)) {
         const report = sanitizePlainText(reports.get(`dispatch:${key}`), 240, "No report recorded")
         const label = parked.has(taskId) ? `Parked ${key} · ${parked.get(taskId)}` :

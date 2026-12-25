@@ -2,6 +2,8 @@
 export const NO_RETRY_REASONS = Object.freeze(["external", "already-explained"])
 export const MAX_AUTO_RECOVERS = 3
 export const ticketReported = data => ["pending", "verified"].includes(data?.ticket?.status)
+// A checkpoint can supersede a refusal, but cannot rebind this dispatch to another issue.
+export const ticketIssue = data => data?.ticket?.issue ?? data?.ticketIssue
 
 // Sous runs before follow-through on each tick. At the retry limit the parking
 // marker may not have been written yet, including on restart.

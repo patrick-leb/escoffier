@@ -1,5 +1,5 @@
 import { attemptKey, backlogJob } from "../pass/validate.js"
-import { terminalResult } from "../pass/failures.js"
+import { terminalResult, ticketIssue } from "../pass/failures.js"
 import { githubIssue } from "../rail/progress.js"
 import { buildExcludedLabels } from "./backlog.js"
 import { isBuildSource } from "./constants.js"
@@ -63,18 +63,20 @@ export async function reportTicket({ pass, policy, settings, order, task, node, 
   const stationId = task.target
   const manifest = policy.manifestsById.get(stationId)
   const current = linkedIssue(node, policy.stationsById.get(stationId), manifest)
-  // Keep the original endpoint on a refused receipt. Never follow a changed registration.
-  const issue = retry ? prior.data.ticket.issue : current
+  // Both worker retries and fresh station corrections must match the first receipt.
+  const original = ticketIssue(prior?.data)
+  const issue = original ?? current
   if (policy.profile !== "home" || !issue || source !== node.source || node.station !== stationId ||
       task.id !== `dispatch:${attemptKey(orderId, node)}` || !TICKET_OUTCOMES.includes(outcome) ||
-      retry && (prior.data.taskId !== task.id || prior.data.stationId !== stationId || prior.data.source !== source))
+      (retry || prior?.data?.ticket) && !original ||
+      original && (prior.data.taskId !== task.id || prior.data.stationId !== stationId || prior.data.source !== source))
     return { ok: false, code: "invalid", reason: "linked_github_issue_required" }
   if (!["none", "preserved"].includes(work) || summary.trim().length < 10)
     return { ok: false, code: "invalid", reason: "declare_work_and_explain_issue_in_summary" }
 
   const job = backlogJob(order)
   const excluded = buildExcludedLabels(manifest, job && settings?.backlog?.[job]?.skipLabels)
-  const check = retry && current?.url !== issue.url
+  const check = !current || current.url !== issue.url || current.repo !== issue.repo || current.number !== issue.number
     ? { ok: false, reason: "linked_github_issue_changed" }
     : await releaseNode({ orderId, nodeId, checkOnly: true, ticketWork: work })
   const observation = check.ok ? await observe(run, current, excluded, manifest.intake?.claimLabel, outcome, summary)

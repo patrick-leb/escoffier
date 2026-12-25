@@ -1,4 +1,4 @@
-import { lastReports, parkedAttempts } from "../pass/failures.js"
+import { lastReports, parkedAttempts, ticketIssue } from "../pass/failures.js"
 import { classifyNodeLane } from "./grouping.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { attemptKey, githubIssue, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
@@ -482,9 +482,10 @@ function nodeProgress(order, node, state, task, news, disposition) {
   const summary = state === "cancelled" ? result?.note : delivery?.summary || recorded
   const parked = !order.replacedBy && news.parked.get(id)
   const lastReport = news.reports.get(id.split("#")[0]) ?? result?.summary
+  const original = ticketIssue(delivery)
+  const pinned = original && githubIssue({ forge: "github", repo: original.repo, issue: original.number ?? node.issue })
   if (disposition) {
-    const link = githubIssue({ source: node.source }) ??
-      githubIssue({ forge: "github", repo: delivery?.ticket?.issue?.repo, issue: node.issue }) ?? issue
+    const link = githubIssue({ source: node.source }) ?? pinned ?? issue
     const reason = sanitizePlainText(lastReport, 300, "No report recorded.")
     return {
       claimed: false, title: sanitizePlainText(board?.title, 120, null), activity: null, pr,
@@ -504,7 +505,7 @@ function nodeProgress(order, node, state, task, news, disposition) {
     summary: parked ? `Parked (${parked}). ${sanitizePlainText(lastReport, 400, "No report recorded.")}` : summary,
     outcome: delivery?.outcome,
     pr,
-    issue,
+    issue: pinned ?? issue,
     ...(prState !== undefined ? { prState } : {}),
     ...(landing !== undefined ? { landing } : {}),
     cook: parseCookSteps(news.reported.get(id)?.steps),

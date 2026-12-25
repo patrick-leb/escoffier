@@ -1,4 +1,4 @@
-import { NO_RETRY_REASONS, parkedAttempts, terminalResult, ticketReported } from "../pass/failures.js"
+import { NO_RETRY_REASONS, parkedAttempts, terminalResult, ticketIssue, ticketReported } from "../pass/failures.js"
 import { linkedIssue, reportTicket, TICKET_OUTCOMES } from "./ticket.js"
 import {
   ABOYEUR_AGENT_ID,
@@ -437,9 +437,10 @@ export async function registerTools({
         )
         const nodeStatus = (order, node) => {
           const id = `dispatch:${attemptKey(order.id, node)}`
-          const ticket = deliveries.get(id)?.ticket
+          const delivery = deliveries.get(id)
+          const ticket = delivery?.ticket
           const state = parked.has(id) && node.state === "failed" ? "parked" : node.state
-          const issue = ticket?.issue ?? (state === "parked" && linkedIssue(node,
+          const issue = ticketIssue(delivery) ?? (state === "parked" && linkedIssue(node,
             policy.stationsById.get(node.station), policy.manifestsById.get(node.station)))
           return { state, ...(issue ? { issueUrl: issue.url } : {}), ...(ticket ? { ticketOutcome: ticket.outcome, verification: ticket.status } : {}) }
         }
@@ -2387,6 +2388,7 @@ export async function registerTools({
             stationId,
             source,
             outcome: verifiedOutcome,
+            ...(ticketIssue(existingData) ? { ticketIssue: ticketIssue(existingData) } : {}),
             ...(existingData?.ref || existingData?.hadPr ? { hadPr: true } : {}),
             summary: safeSummary,
             ...(noRetryReason ? { noRetryReason } : {}),

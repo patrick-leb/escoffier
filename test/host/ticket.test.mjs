@@ -157,7 +157,8 @@ for (const source of [tracker, build]) test(`pending ${source} refuses repositor
   const pending = await k.report()
   const calls = k.calls.length
   const policy = k.cleanup.controller.state.policy
-  policy.stationsById.set("demo", { ...policy.stationsById.get("demo"), forgeRepo: "other/demo" })
+  const original = policy.stationsById.get("demo")
+  policy.stationsById.set("demo", { ...original, forgeRepo: "other/demo" })
   k.now = pending.ticket.retryAt + 1
   await k.worker.tick()
   await k.worker.tick()
@@ -170,7 +171,42 @@ for (const source of [tracker, build]) test(`pending ${source} refuses repositor
   assert.equal(receipt.data.ticket.retryAt, undefined)
   assert.equal(snap.records.filter(r => r.space === "notify" && r.data.kind === "ticket_refused").length, 1)
   assert.equal(snap.tasks.find(t => t.id === taskId).state, "sent")
+  k.down = false
+  const changedUrl = "https://github.com/other/demo/issues/42"
+  k.issue.html_url = changedUrl
+  k.comments[0].html_url = `${changedUrl}#issuecomment-3`
+  assert.equal((await k.report()).reason, "linked_github_issue_changed")
+  assert.deepEqual((await k.pass.read()).records.find(r => r.space === "delivery"), receipt)
+  if (source === build) {
+    assert.ok((await k.report({ outcome: "worktree-ready", work: undefined })).ok)
+    assert.equal((await k.report({ outcome: "resolved-without-change" })).reason, "linked_github_issue_changed")
+  }
   assert.equal(k.calls.length, calls)
+  policy.stationsById.set("demo", original)
+  k.issue.html_url = url
+  k.comments[0].html_url = `${url}#issuecomment-3`
+  assert.equal((await k.report()).finished, true)
+})
+
+test("status, briefing and Rail keep the receipt link across build registration drift", async t => {
+  const k = await kitchen(t)
+  k.down = true
+  const pending = await k.report()
+  const policy = k.cleanup.controller.state.policy
+  policy.stationsById.set("demo", { ...policy.stationsById.get("demo"), forgeRepo: "other/demo" })
+  const evidence = new Map([[taskId, { issue: { url: "https://github.com/other/demo/issues/42", label: "#42" } }]])
+  for (const verification of ["pending", "refused"]) {
+    const status = await k.ctx.__test.invokeTool("pass_status", { orderId: "check" }, head)
+    const { briefing } = await k.ctx.__test.invokeTool("pass_briefing", {}, head)
+    const rail = await projectRail({ pass: k.pass, now: k.now, evidence })
+    assert.equal(status.orders[0].nodes[0].verification, verification)
+    assert.equal(status.orders[0].nodes[0].issueUrl, url)
+    assert.ok(briefing.includes(url), briefing)
+    assert.doesNotMatch(briefing, /other\/demo/)
+    assert.equal(rail.cards[0].nodes[0].progress.links[0].url, url)
+    k.now = pending.ticket.retryAt + 1
+    await k.worker.tick()
+  }
 })
 
 test("replacement preserves parked evidence in History without a checkout", async t => {
