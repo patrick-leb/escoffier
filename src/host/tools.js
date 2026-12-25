@@ -154,8 +154,8 @@ export async function verifyDelivery({
   const review = {
     boardEntry,
     head: ref.head,
-    sharedAudited: Boolean(boardEntry?.sharedAudited),
-    humanApproved: Boolean(boardEntry?.humanApproved),
+    sharedAudited: boardEntry?.sharedAudited === true,
+    humanApproved: boardEntry?.humanApproved === true,
   }
   const check = (station) => product.reconcile({ station, expected: ref, observed, review })
   const landingInfo = computeEffectiveLanding({

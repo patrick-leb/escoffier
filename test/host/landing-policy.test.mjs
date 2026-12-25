@@ -48,6 +48,7 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true, wra
     ".opencode/stations/shop.json",
     createDemoManifest("shop", shop, {
       landing,
+      sharedPaths: ["**/shared/**"],
       maxConcurrentWorktrees: 2,
       approvalGate: {
         requireInternalReviewer: true,
@@ -401,6 +402,37 @@ test("merged delivery after cleanup requires one exact archived review and no ac
   assert.equal(done.reconciliation.action, "external-merge")
   assert.deepEqual(JSON.parse(fs.readFileSync(k.boardPath)).active, {})
 })
+
+for (const [flag, file, reason] of [
+  ["humanApproved", "src/auth/login.js", "sensitive-paths-unapproved"],
+  ["sharedAudited", "src/shared/types.js", "shared-paths-unaudited"],
+]) {
+  test(`archived ${flag} must be literal true for merged delivery`, async (t) => {
+    const k = await setupKitchen(t)
+    const plan = await k.headCall("pass_plan", {
+      product: "Shop", areas: ["main"], orderId: "flags", brief: "Build feature", mode: "build",
+    })
+    assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+    await k.shopWorker.tick()
+    const sessionID = k.shopCtx.__test.prompts.at(-1).sessionID
+    k.setPr({ state: "merged", mergeSha: "c".repeat(40), files: [file] })
+    const report = (value) => {
+      const entry = {
+        ticket: "flags-n1", state: "MERGED", pr: k.ref.number, headSha: k.ref.head,
+        internalReviewVerdict: "PASS", [flag]: value,
+      }
+      fs.mkdirSync(path.dirname(k.boardPath), { recursive: true })
+      fs.writeFileSync(k.boardPath, JSON.stringify({ stationId: "shop", active: {}, history: [entry] }))
+      return k.report("dispatch:flags:n1", sessionID, "done", "Cleaned up")
+    }
+    for (const value of ["false", "true", 1, {}, []]) {
+      const refused = await report(value)
+      assert.equal(refused.reason, "delivery_not_verified", JSON.stringify(refused))
+      assert.deepEqual(refused.reconcile.reasons, [`${reason}:${file}`])
+    }
+    assert.equal((await report(true)).ok, true)
+  })
+}
 
 test("externally merged squash PR requires strict verification and only then unlocks downstream node", async (t) => {
   const k = await setupKitchen(t, { landing: "pull-request" })
