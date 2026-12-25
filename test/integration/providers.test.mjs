@@ -136,6 +136,28 @@ test("paused kitchen declaration resumes into a passive, bounded weekly report o
   assert.ok(!snap.records.some(r => ["candidate", "knowledge", "delivery"].includes(r.space)))
 })
 
+test("documented weekly retro queries separate the last report from newer attempts", t => {
+  const docs = fs.readFileSync(new URL("../../docs/providers.md", import.meta.url), "utf8")
+  const sql = docs.split("## Weekly retro (report only)")[1].split("```sql")[1].split("```")[0]
+  const db = new DatabaseSync(":memory:")
+  t.after(() => db.close())
+  db.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+  const [report, attempt] = sql.trim().split(";").slice(0, 2).map(query => db.prepare(query))
+  function add(due, state, result, target = retro.id) {
+    db.prepare("INSERT INTO tasks VALUES (?,?)").run(String(due), JSON.stringify({ kind: "job", target, due, state, result }))
+  }
+  add(1, "done", { briefing: "older" })
+  add(2, "done", { briefing: "latest" })
+  add(3, "done", {})
+  add(4, "failed", { reason: "job_failed" })
+  assert.equal(JSON.parse(report.get().report).briefing, "latest")
+  assert.equal(attempt.get().reason, "job_failed")
+  add(5, "pending")
+  add(6, "done", { briefing: "unrelated" }, "other")
+  assert.equal(report.get().due, 2)
+  assert.equal(attempt.get().state, "pending")
+})
+
 test("weekly retro cannot fall back to prompting or read without authorization", async t => {
   const { ctx, setup, run, headSessionID } = await fixture(t, "home", [retro.id], { weekly: true })
   const denied = { jobs: { [retro.id]: { handler: retro.id, readEvidence: () => ({

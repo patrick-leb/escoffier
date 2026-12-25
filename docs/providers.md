@@ -132,12 +132,19 @@ The handler uses #41's `collectScorecard` (7 days vs preceding 28) with Home def
 ```
 
 2. Omit project `options.jobs` or include the exact inner job. Do not configure backlog or `dryRun`. Restart the server. Verify paused status, including any pre-existing schedule override. Only after separate operator approval, use `pass_schedule` with `{"jobId":"weekly-retro","action":"resume"}`. Use `pause` to stop. Install a signed verifier before registration if independent approval must be enforced.
-3. Read the latest report locally for Head Chef, for example with `sqlite3 -readonly` on the Home `pass.sqlite`:
+3. Read the latest successful report locally for Head Chef with `sqlite3 -readonly` on the Home `pass.sqlite`. Check the latest attempt separately: a newer pending or failed run means the report may be out of date.
 
 ```sql
-SELECT json_extract(body,'$.result') FROM tasks
+SELECT json_extract(body,'$.due') AS due, json_extract(body,'$.result') AS report FROM tasks
 WHERE json_extract(body,'$.kind')='job' AND json_extract(body,'$.target')='weekly-retro'
-ORDER BY json_extract(body,'$.due') DESC LIMIT 1;
+  AND json_extract(body,'$.state')='done'
+  AND json_type(body,'$.result.briefing')='text' AND length(trim(json_extract(body,'$.result.briefing'))) > 0
+ORDER BY due DESC, rowid DESC LIMIT 1;
+
+SELECT json_extract(body,'$.due') AS due, json_extract(body,'$.state') AS state,
+       json_extract(body,'$.result.reason') AS reason FROM tasks
+WHERE json_extract(body,'$.kind')='job' AND json_extract(body,'$.target')='weekly-retro'
+ORDER BY due DESC, rowid DESC LIMIT 1;
 ```
 
 Only normal scheduler bookkeeping and the sanitized task result persist. No session, Slack, build, order, issue, PR, merge, file, prompt or knowledge action follows. A selected issue draft needs a separate consented admin filing outside this job.
