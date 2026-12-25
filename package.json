@@ -27,7 +27,8 @@
   "scripts": {
     "test": "node --test test/*/*.test.mjs",
     "test:host": "node --test test/host/*.test.mjs",
-    "test:integration": "node --test test/integration/*.test.mjs"
+    "test:integration": "node --test test/integration/*.test.mjs",
+    "telemetry:digest": "node src/telemetry/cli.js"
   },
   "dependencies": {
     "@opencode/plugin": "2.5.1"
