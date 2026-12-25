@@ -1,4 +1,5 @@
 import { classifyNodeLane } from "./grouping.js"
+import { inDecisionProfile } from "../pass/decisions.js"
 import { attemptKey, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
 import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
@@ -156,7 +157,7 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
     const data = record.data
     if (data.kind !== "human_decision" || data.status !== "pending") continue
     if (isPendingDecisionExpired(data, now)) continue
-    if (profile !== null && typeof data.profile === "string" && data.profile !== profile) continue
+    if (profile !== null && !inDecisionProfile(data, profile)) continue
 
     const id = typeof record.key === "string" && SAFE_DECISION_ID_RE.test(record.key) ? record.key : null
     if (!id) continue

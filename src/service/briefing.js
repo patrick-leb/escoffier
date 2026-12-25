@@ -1,4 +1,5 @@
 import { isDismissed } from "../rail/progress.js"
+import { humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
 
 const id = text => typeof text === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(text) ? text : "unknown"
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown"
@@ -54,8 +55,11 @@ export function briefing(snapshot, now) {
   }
   for (const {space,key,data} of records) {
     if (space === "decision") {
-      // A pending proposal past its expiry can no longer be approved.
-      if (data?.status === "pending" && !(data.proposal?.expiresAt <= now)) lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
+      if (data?.status !== "pending") continue
+      if (data.kind === "human_decision") {
+        if (humanQuestionExpired(data, now) || snapshot.profile && !inDecisionProfile(data, snapshot.profile)) continue
+      } else if (data.proposal?.expiresAt <= now) continue
+      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
     } else if (space === "schedule" || space === "health") {
       const stale = time(data?.lastSuccess) === "unknown" || data.lastSuccess > now ||
         data.lastAttempt > data.lastSuccess || data.error || data.lastError ||

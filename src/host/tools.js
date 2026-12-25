@@ -39,6 +39,7 @@ import { createKnowledgeTool } from "./knowledge.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
+import { inDecisionProfile } from "../pass/decisions.js"
 import { matchesRepo } from "./providers.js"
 import { bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
@@ -468,7 +469,8 @@ export async function registerTools({
 
         const nowMs = now()
         const pendingDecisions = snap.records
-          .filter((r) => r.space === "decision" && r.data?.status === "pending" && !isPendingDecisionExpired(r.data, nowMs))
+          .filter((r) => r.space === "decision" && r.data?.status === "pending" && !isPendingDecisionExpired(r.data, nowMs) &&
+            (r.data.kind !== "human_decision" || inDecisionProfile(r.data, policy.profile)))
           .map((r) => ({
             id: r.key,
             action: r.data.proposal?.action ?? r.data.kind ?? "unknown",
@@ -987,7 +989,7 @@ export async function registerTools({
 
         const snap = await pass.read()
         const text = service?.briefing
-          ? service.briefing(snap, now())
+          ? service.briefing({ ...snap, profile: state.policy.profile }, now())
           : `Escoffier (${state.policy.profile}) rev=${snap.rev} orders=${snap.orders.length} tasks=${snap.tasks.length}`
 
         const notes = []

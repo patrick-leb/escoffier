@@ -1,4 +1,5 @@
 import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
+import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "../pass/decisions.js"
 import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
@@ -159,9 +160,18 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (!rec || !isPlainObject(rec.data)) return { ok: false, code: "missing", reason: "decision_not_found" }
     const data = rec.data
     if (data.kind !== "human_decision") return { ok: false, code: "conflict", reason: "decision_not_human_decision" }
+    if (!inDecisionProfile(data, state.policy.profile)) return { ok: false, code: "denied", reason: "profile_mismatch" }
+    const stale = { ok: false, code: "conflict", reason: "decision_superseded", nextAction: "Check pass_status for the current question." }
+    if (data.status === "superseded") return stale
     if (data.status !== "pending") return { ok: false, code: "conflict", reason: "decision_already_settled", status: data.status }
-    const profile = data.proposal?.profile ?? data.origin?.profile ?? null
-    if (profile && profile !== state.policy.profile) return { ok: false, code: "denied", reason: "profile_mismatch" }
+    if (humanQuestionExpired(data, now())) return { ok: false, code: "conflict", reason: "decision_expired" }
+    const node = decisionNode(snap.orders, data)
+    if (node) {
+      const taskId = `dispatch:${attemptKey(data.orderId, node)}`
+      const task = snap.tasks.find(t => t.id === taskId)
+      if ((data.taskId != null && data.taskId !== taskId) || (data.stationId != null && data.stationId !== node.station) ||
+          obsoleteReason(data, node, task, findRecord(snap, "dismissed", data.orderId)?.data)) return stale
+    }
     return { ok: true, record: rec }
   }
 
@@ -177,6 +187,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     const at = now()
     const res = await pass.apply({
       type: "put", id: `dismiss:${proposalId}`, now: at, space: "dismissed", key: orderId,
+      rev: snap.rev,
       version: findRecord(snap, "dismissed", orderId)?.version ?? 0,
       data: { orderId, taskIds: failedTaskIds(order), reason, dismissedAt: at },
     })
