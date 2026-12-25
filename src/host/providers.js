@@ -2,6 +2,7 @@ import { runDriftJob } from "../product/drift-job.js"
 import { createGitHubBacklogBinding, runBacklogJob } from "./backlog.js"
 import { HEAD_AGENT_ID, digestObject, sha256Hex } from "./constants.js"
 import { revalidateBoundRoot } from "./sessions.js"
+import { runWeeklyRetro } from "./weekly-retro.js"
 
 function requireScope(ok) {
   if (!ok) throw new Error("Provider scope or evidence unavailable")
@@ -173,6 +174,15 @@ export function bindProviders({ ctx, state, providers, backlogGh }) {
   const { policy } = state
   for (const { job, stations } of policy.localJobs) {
     if (job.kind !== "deterministic" || !stations.every(id => policy.activeLocalStationIds.has(id))) continue
+    // Never let a backlog setting or a prompting handler take over this report.
+    if (job.id === "weekly-retro") {
+      const binding = Object.hasOwn(providers?.jobs ?? {}, job.id) && providers.jobs[job.id]
+      if (policy.profile === "home" && stations.length === 1 && stations[0] === "kitchen" &&
+          binding?.handler === job.id && typeof binding.readEvidence === "function") {
+        handlers[job.id] = args => runWeeklyRetro(args, binding.readEvidence)
+      }
+      continue
+    }
     if (!Object.hasOwn(providers?.jobs ?? {}, job.id)) {
       if (policy.profile !== "home" || !backlogGh || !Object.hasOwn(state.settings?.backlog ?? {}, job.id)) continue
       handlers[job.id] = async args => {
