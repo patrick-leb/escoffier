@@ -269,3 +269,48 @@ test("resume reopens a held failed node onto a new active sent task and allows f
   await run("release", {orderId: "unheld", nodeId: "b"})
   await reject("conflict", "resume", await resumeArgs({orderId: "unheld", nodeId: "b"}))
 })
+
+test("nodeBindingKey isolates parallel nodes on the same station and shares sequential chains", async t => {
+  const {nodeBindingKey, orderHasParallelOnStation} = await import("../../src/pass/validate.js")
+  const {run, pass} = await fixture(t)
+  const single = {id: "o1", nodes: [{id: "n1", station: "demo", after: []}]}
+  const seq = {id: "o2", nodes: [{id: "n1", station: "demo", after: []}, {id: "n2", station: "demo", after: ["n1"]}]}
+  const crossSeq = {
+    id: "o3",
+    nodes: [
+      {id: "n1", station: "demo", after: []},
+      {id: "mid", station: "web", after: ["n1"]},
+      {id: "n2", station: "demo", after: ["mid"]},
+    ],
+  }
+  const parallel = {id: "o4", nodes: [{id: "n1", station: "demo", after: []}, {id: "n2", station: "demo", after: []}]}
+  const diamond = {
+    id: "o5",
+    nodes: [
+      {id: "a", station: "demo", after: []},
+      {id: "b", station: "demo", after: ["a"]},
+      {id: "c", station: "demo", after: ["a"]},
+      {id: "d", station: "demo", after: ["b", "c"]},
+    ],
+  }
+  assert.equal(orderHasParallelOnStation(single, "demo"), false)
+  assert.equal(nodeBindingKey(single, single.nodes[0]), "demo:o1")
+  assert.equal(orderHasParallelOnStation(seq, "demo"), false)
+  assert.equal(nodeBindingKey(seq, seq.nodes[1]), "demo:o2")
+  assert.equal(orderHasParallelOnStation(crossSeq, "demo"), false)
+  assert.equal(nodeBindingKey(crossSeq, crossSeq.nodes[2]), "demo:o3")
+  assert.equal(orderHasParallelOnStation(parallel, "demo"), true)
+  assert.equal(nodeBindingKey(parallel, parallel.nodes[0]), "demo:o4:n1")
+  assert.equal(nodeBindingKey(parallel, parallel.nodes[1]), "demo:o4:n2")
+  assert.equal(orderHasParallelOnStation(diamond, "demo"), true)
+  assert.equal(nodeBindingKey(diamond, diamond.nodes[1]), "demo:o5:b")
+
+  // 3-part binding key is accepted by Pass and updated by cancel(rebind: true).
+  await run("submit", order("par", node("n1"), node("n2")))
+  await run("put", {space: "binding", key: "demo:par:n1", version: 0, data: {status: "ready", sessionID: "s1"}})
+  await run("put", {space: "binding", key: "demo:par:n2", version: 0, data: {status: "ready", sessionID: "s2"}})
+  await run("cancel", {orderId: "par", nodeId: "n1", rev: (await pass.read()).rev, rebind: true, reason: "rebind n1"})
+  const snap = await pass.read()
+  assert.equal(snap.records.find(r => r.space === "binding" && r.key === "demo:par:n1").data.status, "unbound")
+  assert.equal(snap.records.find(r => r.space === "binding" && r.key === "demo:par:n2").data.status, "ready")
+})

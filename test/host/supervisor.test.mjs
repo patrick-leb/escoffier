@@ -1476,3 +1476,56 @@ test("followThroughTick escalates external-blocker failed reports without auto-r
   assert.equal(sshDecision.reason, "external_blocker")
   assert.equal(snap.orders.find((o) => o.id === "o-ext").nodes.find((n) => n.id === "n-ssh").attempt ?? 1, 1)
 })
+
+test("parallel node with 3-part binding escalates via pass_escalate and receives answer only in its own session", async (t) => {
+  const k = await setupKitchen(t, { limit: 2 })
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    {
+      id: "o-par",
+      nodes: [
+        { id: "n1", station: "demo", source: "direct:o-par:n1", after: [], brief: "Parallel one" },
+        { id: "n2", station: "demo", source: "direct:o-par:n2", after: [], brief: "Parallel two" },
+      ],
+    },
+    head,
+  )
+  await k.tick()
+  const snap0 = await k.pass.read()
+  const b1 = snap0.records.find((r) => r.space === "binding" && r.key === "demo:o-par:n1")?.data
+  const b2 = snap0.records.find((r) => r.space === "binding" && r.key === "demo:o-par:n2")?.data
+  assert.ok(b1?.sessionID && b2?.sessionID && b1.sessionID !== b2.sessionID)
+
+  const { createEscalateTool } = await import("../../src/host/supervisor.js")
+  const escTool = createEscalateTool({ pass: k.pass, state: k.state, now: k.now })
+
+  // Caller bound to demo:o-par:n1 cannot escalate on behalf of n2.
+  const denied = JSON.parse(
+    (await escTool.execute({ orderId: "o-par", nodeId: "n2", reason: "wrong_node" }, { agent: STATION_AGENT_ID, sessionID: b1.sessionID })).content,
+  )
+  assert.equal(denied.ok, false)
+  assert.equal(denied.reason, "station_binding_mismatch")
+
+  // Valid escalation infers nodeId from 3-part binding key.
+  const esc = JSON.parse(
+    (await escTool.execute({ reason: "need_choice", question: "Pick A or B?" }, { agent: STATION_AGENT_ID, sessionID: b1.sessionID })).content,
+  )
+  assert.equal(esc.ok, true)
+  const decRec = (await k.pass.read()).records.find((r) => r.space === "decision" && r.key === esc.decisionId)
+  assert.equal(decRec.data.orderId, "o-par")
+  assert.equal(decRec.data.nodeId, "n1")
+
+  const ans = await k.invoke(
+    "pass_recover",
+    { action: "answer", decisionId: esc.decisionId, answer: "Go with A" },
+    { agent: HEAD_AGENT_ID, sessionID: head },
+  )
+  assert.equal(ans.ok, true)
+  await drainHeadNotifications({ ctx: k.ctx, pass: k.pass, state: k.state, now: k.now })
+
+  const snapAfter = await k.pass.read()
+  const orderNotif = snapAfter.records.find((r) => r.space === NOTIFY_SPACE && r.key === `order:decision:${esc.decisionId}:answered`)
+  assert.equal(orderNotif.data.status, "delivered")
+  assert.equal(orderNotif.data.sessionID, b1.sessionID)
+  assert.notEqual(orderNotif.data.sessionID, b2.sessionID)
+})

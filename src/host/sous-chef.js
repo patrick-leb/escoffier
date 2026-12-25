@@ -1,6 +1,6 @@
 import fs from "node:fs"
 import path from "node:path"
-import { bindingKey } from "../pass/validate.js"
+import { bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { stationRules } from "./activation.js"
 import { TERMINAL_OUTCOMES, sha256Hex } from "./constants.js"
 import { recordNodeLanding } from "./landing.js"
@@ -65,7 +65,12 @@ async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
     if (!order || record("dismissed", order.id)) return
     // An order also changes when its slot is freed, so the time of the report comes first.
     const quietFor = at - (record("delivery", task.id)?.reportedAt ?? order.updatedAt)
-    const problem = { key: `task:${task.id}`, task, sessionID: record("binding", bindingKey(task.target, order.id))?.sessionID }
+    const node = order.nodes.find((n) => n.id === task.payload?.nodeId)
+    const problem = {
+      key: `task:${task.id}`,
+      task,
+      sessionID: record("binding", node ? nodeBindingKey(order, node) : bindingKey(task.target, order.id))?.sessionID,
+    }
 
     if (task.state === "sent" && task.result?.sessionID) {
       const activity = await readSessionActivity({

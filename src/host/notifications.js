@@ -12,7 +12,7 @@ import {
   sha256Hex,
   supervisorBindingKey,
 } from "./constants.js"
-import { bindingKey } from "../pass/validate.js"
+import { bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { safeRealpath } from "./policy.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
@@ -650,7 +650,11 @@ async function drainNotifications({
       processed++
       expectedRoot = stationReg.root
       expectedAgent = STATION_AGENT_ID
-      const key = isOrder ? bindingKey(stationId, event.orderId) : supervisorBindingKey(stationId)
+      const order = event.orderId ? snap.orders.find((o) => o.id === event.orderId) : null
+      const node = order && event.nodeId ? order.nodes.find((n) => n.id === event.nodeId) : null
+      const key = isOrder
+        ? (order && node ? nodeBindingKey(order, node) : bindingKey(stationId, event.orderId))
+        : supervisorBindingKey(stationId)
       const bindRec = findRecord(snap, "binding", key)
       const bindData = bindRec?.data
       if (!bindData || bindData.status !== "ready" || !bindData.sessionID) {

@@ -23,8 +23,44 @@ export const attemptKey = (orderId, {id, attempt}) => `${orderId}:${id}${attempt
 // Admin orders have no worktree, so they never share slots with the work that does.
 export const isAdmin = source => typeof source === "string" && source.startsWith("admin:")
 
-// Each order gets its own station session, so no order carries the history of another one.
-export const bindingKey = (station, orderId) => `${station}:${orderId}`
+// Sequential steps of an order share `station:orderId`; parallel branches on the same station
+// isolate into `station:orderId:nodeId` so independent cooks never share one bloated context window.
+export const bindingKey = (station, orderId, nodeId = null) =>
+  nodeId ? `${station}:${orderId}:${nodeId}` : `${station}:${orderId}`
+
+export function orderHasParallelOnStation(order, station) {
+  const nodes = Array.isArray(order?.nodes) ? order.nodes : []
+  const sameStation = nodes.filter(n => n.station === station)
+  if (sameStation.length <= 1) return false
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  const ancestorsOf = new Map()
+  const getAncestors = (id) => {
+    if (ancestorsOf.has(id)) return ancestorsOf.get(id)
+    const set = new Set()
+    ancestorsOf.set(id, set)
+    const n = byId.get(id)
+    for (const parent of n?.after ?? []) {
+      set.add(parent)
+      for (const grand of getAncestors(parent)) set.add(grand)
+    }
+    return set
+  }
+  for (let i = 0; i < sameStation.length; i++) {
+    for (let j = i + 1; j < sameStation.length; j++) {
+      const a = sameStation[i].id
+      const b = sameStation[j].id
+      if (!getAncestors(a).has(b) && !getAncestors(b).has(a)) return true
+    }
+  }
+  return false
+}
+
+export function nodeBindingKey(order, node) {
+  if (!order || !node) return null
+  return orderHasParallelOnStation(order, node.station)
+    ? bindingKey(node.station, order.id, node.id)
+    : bindingKey(node.station, order.id)
+}
 
 const fields = new Map([
   ["submit", ["order"]],
@@ -93,8 +129,9 @@ function dag(order) {
 function recordKey(space, name) {
   const parts = name.split(":")
   const pair = parts.length === 2 && parts.every(slug)
+  const triple = parts.length === 3 && parts.every(slug)
   if (space === "ticket") return pair
-  if (space === "binding") return slug(name) || pair
+  if (space === "binding") return slug(name) || pair || triple
   return space !== "schedule" || slug(name)
 }
 

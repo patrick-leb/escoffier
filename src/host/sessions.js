@@ -2,7 +2,7 @@ import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, bu
 import { stationRules } from "./activation.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
-import { attemptKey, bindingKey } from "../pass/validate.js"
+import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
 
 function findRecord(snapshot, space, key) {
   return snapshot.records.find((r) => r.space === space && r.key === key) ?? null
@@ -91,7 +91,10 @@ export async function verifyStationCaller({ ctx, pass, state, taskId, context })
   if (!state.policy.activeLocalStationIds.has(stationId) || stationReg.root !== state.policy.canonicalDir) {
     return refuse("denied", "station_not_local_to_location")
   }
-  const binding = findRecord(snap, "binding", bindingKey(stationId, task.payload?.orderId))?.data
+  const order = snap.orders.find((o) => o.id === task.payload?.orderId)
+  const orderNode = order?.nodes.find((n) => n.id === task.payload?.nodeId)
+  const bKey = order && orderNode ? nodeBindingKey(order, orderNode) : bindingKey(stationId, task.payload?.orderId)
+  const binding = findRecord(snap, "binding", bKey)?.data
   if (
     binding?.status !== "ready" ||
     binding.profile !== state.policy.profile ||
@@ -107,7 +110,6 @@ export async function verifyStationCaller({ ctx, pass, state, taskId, context })
 
   if (task.state === "pending") return refuse("conflict", "dispatch_not_admitted")
   if (!["leased", "sent", "uncertain"].includes(task.state)) return refuse("conflict", "dispatch_already_terminal")
-  const order = snap.orders.find((o) => o.id === task.payload?.orderId)
   const node = order?.nodes.find((n) => n.id === task.payload?.nodeId)
   if (
     node?.station !== stationId || node.state !== "reserved" || !node.held ||
@@ -328,7 +330,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
       ? []
       : [`- This project does not require CI. Never wait for it: run the project's own checks in the worktree, fix what fails, and say in the pull request what you ran.`]),
     `- Before you start, post your plan with pass_progress({ taskId: "${task.id}", steps: [{ text, status }] }): up to 12 short plain-English steps specific to this order, not generic phases.`,
-    `- Send the whole list again whenever a step starts or finishes. The Executive Chef follows it live; it does not replace pass_report.`,
+    `- Send the whole list again whenever a step starts or finishes, batching pass_progress alongside other tool calls (such as subagent dispatch or pass_report) rather than spending standalone turns. Delegate codebase reads to line cooks so this session stays thin. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.`,
     `- If blocked on a human decision, call pass_escalate with a short plain-English question (no worktree paths, branches, or SHAs) and 3 options: your recommended choice first (recommended: true) plus 2 alternatives with short label and 1-line description.`,
@@ -349,12 +351,19 @@ export async function submitQueuedStationPrompt({
   profile,
   workerId,
 }) {
+  const initialSnap = await pass.read()
+  const initialOrder = initialSnap.orders.find((o) => o.id === task.payload.orderId)
+  const initialNode = initialOrder?.nodes.find((n) => n.id === task.payload.nodeId)
+  const resolvedBindingKey =
+    initialOrder && initialNode
+      ? nodeBindingKey(initialOrder, initialNode)
+      : bindingKey(stationReg.id, task.payload.orderId)
   const bound = await ensureBoundRoot({
     ctx,
     pass,
     now,
-    bindingKey: bindingKey(stationReg.id, task.payload.orderId),
-    title: `escoffier:${stationReg.id}:${task.payload.orderId}`,
+    bindingKey: resolvedBindingKey,
+    title: `escoffier:${resolvedBindingKey}`,
     expectedRoot: stationReg.root,
     expectedAgent: STATION_AGENT_ID,
     profile,
@@ -530,7 +539,10 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
     })
   }
 
-  const binding = findRecord(snap, "binding", bindingKey(stationReg.id, task.payload.orderId))
+  const recOrder = snap.orders.find((o) => o.id === task.payload.orderId)
+  const recNode = recOrder?.nodes.find((n) => n.id === task.payload.nodeId)
+  const recBindingKey = recOrder && recNode ? nodeBindingKey(recOrder, recNode) : bindingKey(stationReg.id, task.payload.orderId)
+  const binding = findRecord(snap, "binding", recBindingKey)
   if (!binding?.data?.sessionID) {
     // Missing binding is not authoritative proof of non-admission; remain uncertain for inspection
     return { ok: false, code: "blocked", reason: "reconcile_blocked:missing_station_binding" }

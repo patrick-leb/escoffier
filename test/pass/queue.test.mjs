@@ -29,7 +29,7 @@ test("CAS, canonical replay before body and state checks, reads without events a
     await run("put", {...record, version: 0})
     await reject("conflict", "put", {...record, version: 1})
   }
-  for (const [space, key] of [["ticket", "demo:../a"], ["ticket", "a:b:c"], ["binding", "x:y:z"],
+  for (const [space, key] of [["ticket", "demo:../a"], ["ticket", "a:b:c"], ["binding", "w:x:y:z"], ["binding", "x:y:../z"],
     ["schedule", "x.y"], ["../a", "x"], ["", "x"], ["health", ""]]) {
     await reject("invalid", "put", {...put, id: "bad", space, key})
   }

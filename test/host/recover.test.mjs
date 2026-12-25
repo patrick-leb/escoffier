@@ -310,27 +310,25 @@ test("a worktree or unreadable board keeps the slot, and nothing is deleted", as
   assert.equal((await k.recover("retry")).ok, true)
 })
 
-test("refuses when the cook cannot be stopped, is shared, or cannot be read", async (t) => {
+test("parallel nodes on the same station get isolated per-node sessions and recover independently", async (t) => {
   const k = await kitchen(t, { limit: 2 })
   await k.pass.apply({ type: "submit", id: "submit:o1", now: k.now(), order: { id: "o1", nodes: ["n1", "n2"].map((id) => (
     { id, station: "demo", source: `direct:o1:${id}`, after: [], brief: "Look" })) } })
   await k.tick()
-  const { sessionID } = k.prompts[0]
-  assert.equal(k.prompts[1].sessionID, sessionID)
-  k.ctx.__test.running.add(sessionID)
-  assert.equal((await k.recover("cancel")).reason, "station_session_shared")
-  assert.deepEqual(k.ctx.__test.interrupts, [])
+  const [s1, s2] = k.prompts.map((p) => p.sessionID)
+  assert.notEqual(s1, s2, "parallel nodes on the same station must not share one session")
+  const snap = await k.pass.read()
+  assert.equal(snap.records.find((r) => r.space === "binding" && r.key === "demo:o1:n1")?.data.sessionID, s1)
+  assert.equal(snap.records.find((r) => r.space === "binding" && r.key === "demo:o1:n2")?.data.sessionID, s2)
+  assert.equal((await k.report("dispatch:o1:n2", s1, "done")).reason, "unbound_or_foreign_station_session")
 
-  // Idle, but the prompt may still wait in the queue and start on the next wake.
-  k.ctx.__test.running.clear()
-  const history = k.ctx.__test.sessionHistory.get(sessionID)
-  k.ctx.__test.sessionHistory.set(sessionID, [])
-  assert.equal((await k.recover("cancel")).reason, "station_session_shared")
-  k.ctx.__test.sessionHistory.set(sessionID, history)
-  assert.equal((await k.recover("cancel")).ok, true)
-  assert.equal(binding(await k.pass.read()).sessionID, sessionID, "the other step keeps its session")
+  // Cancelling n1 stops only s1 while n2 keeps running in s2.
+  k.ctx.__test.running.add(s1).add(s2)
+  assert.equal((await k.recover("cancel", "o1", "n1")).ok, true)
+  assert.deepEqual(k.ctx.__test.interrupts, [s1])
+  assert.equal((await k.state("o1", "dispatch:o1:n2")).task.state, "sent")
 
-  k.ctx.__test.running.add(sessionID)
+  // Unreadable session or uninterruptible cook still refuses recovery cleanly.
   const interrupt = k.ctx.session.interrupt
   k.ctx.session.interrupt = async () => ({ interrupted: false })
   assert.equal((await k.recover("retry", "o1", "n2")).reason, "cook_still_running")
@@ -338,6 +336,38 @@ test("refuses when the cook cannot be stopped, is shared, or cannot be read", as
   k.ctx.session.get = async () => { throw new Error("database is locked") }
   assert.equal((await k.recover("retry", "o1", "n2")).reason, "station_evidence_unreadable")
   assert.equal((await k.state("o1", "dispatch:o1:n2")).task.state, "sent")
+})
+
+test("refuses when two in-flight tasks share the same session", async (t) => {
+  const k = await kitchen(t, { limit: 2 })
+  await k.pass.apply({ type: "submit", id: "submit:o1", now: k.now(), order: { id: "o1", nodes: [
+    { id: "n1", station: "demo", source: "direct:o1:n1", after: [], brief: "One" },
+    { id: "n2", station: "demo", source: "direct:o1:n2", after: ["n1"], brief: "Two" },
+  ] } })
+  await k.tick()
+  const { sessionID } = k.prompts[0]
+  // Simulate a second in-flight task bound to the same sessionID (defensive guard).
+  await k.pass.apply({
+    type: "submit",
+    id: "submit:o2",
+    now: k.now(),
+    order: { id: "o2", nodes: [{ id: "n1", station: "demo", source: "direct:o2:n1", after: [], brief: "Shared" }] },
+  })
+  await k.pass.apply({ type: "reserve", id: "res:o2", now: k.now(), orderId: "o2", nodeId: "n1", limit: 2, occupied: [] })
+  const leased = await k.pass.apply({ type: "lease", id: "lease:o2", now: k.now(), kind: "station", target: "demo", worker: "w", ttl: 60_000 })
+  await k.pass.apply({ type: "settle", id: "sent:o2", now: k.now(), taskId: leased.value.id, fence: leased.value.fence, state: "sent", due: null, result: { sessionID, sentAt: k.now() } })
+
+  k.ctx.__test.running.add(sessionID)
+  assert.equal((await k.recover("cancel", "o1", "n1")).reason, "station_session_shared")
+  assert.deepEqual(k.ctx.__test.interrupts, [])
+
+  // Idle, but prompt may still wait in queue and start on next wake.
+  k.ctx.__test.running.clear()
+  const history = k.ctx.__test.sessionHistory.get(sessionID)
+  k.ctx.__test.sessionHistory.set(sessionID, [])
+  assert.equal((await k.recover("cancel", "o1", "n1")).reason, "station_session_shared")
+  k.ctx.__test.sessionHistory.set(sessionID, history)
+  assert.equal((await k.recover("cancel", "o1", "n1")).ok, true)
 })
 
 test("a dispatch sent while the cook is being stopped makes the change fail", async (t) => {
