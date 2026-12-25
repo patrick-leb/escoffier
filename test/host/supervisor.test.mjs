@@ -459,6 +459,112 @@ test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervis
   assert.equal(MAX_AUTO_RECOVERS, 3)
 })
 
+async function dismissedKitchen(t, { legacy = false } = {}) {
+  const k = await setupKitchen(t)
+  const head = { agent: HEAD_AGENT_ID, sessionID: await k.createHeadSession() }
+  const ids = ["n1", "n2"]
+  await k.planAndDispatch({
+    id: "o1",
+    nodes: ids.map(id => ({ id, station: "demo", source: `direct:o1:${id}`, after: [], brief: "Test" })),
+  }, head.sessionID)
+  await k.tick()
+  const fail = async (taskId, summary = "Test timed out") => {
+    const task = (await k.pass.read()).tasks.find(x => x.id === taskId)
+    assert.equal(task.state, "sent")
+    const result = await k.invoke("pass_report", { taskId, outcome: "failed", summary, ref: null },
+      { agent: STATION_AGENT_ID, sessionID: task.result.sessionID })
+    assert.ok(result.ok, JSON.stringify(result))
+  }
+  const recover = async action => {
+    const result = await k.invoke("pass_recover", { orderId: "o1", nodeId: "n1", action, reason: "test" }, head)
+    assert.ok(result.ok, JSON.stringify(result))
+  }
+  const taskIds = ids.map(id => `dispatch:o1:${id}`)
+  for (const id of taskIds) await fail(id)
+  await k.tick()
+  const storedIds = legacy ? taskIds.map(id => `${id}:1`) : taskIds
+  if (legacy) {
+    const put = await k.pass.apply({ type: "put", id: "legacy", now: k.now(), space: "dismissed",
+      key: "o1", version: 0, data: { taskIds: storedIds } })
+    assert.ok(put.ok, JSON.stringify(put))
+  } else {
+    await recover("dismiss")
+  }
+  const step = async (retryState) => {
+    const snap = await k.pass.read()
+    assert.deepEqual(snap.records.find(r => r.space === "dismissed" && r.key === "o1").data.taskIds, storedIds)
+    const state = id => snap.tasks.find(task => task.id === id)?.state
+    assert.equal(state(taskIds[0]), retryState ? "superseded" : "failed")
+    assert.equal(state(taskIds[1]), "failed")
+    assert.equal(state("dispatch:o1:n1#2"), retryState)
+    return followThroughTick({ ...k, deps: {}, readActivity: async () => ({ lastAt: 0 }) })
+  }
+  return { ...k, step, fail, retry: async () => { await recover("retry"); await k.tick() } }
+}
+
+test("follow-through leaves dismissed failures quiet without a later attempt", async t => {
+  const k = await dismissedKitchen(t)
+  const before = await k.pass.read()
+  assert.deepEqual((await k.step()).actions, [])
+  assert.deepEqual(await k.pass.read(), before)
+})
+
+test("follow-through keeps dismissals without usable task IDs quiet", async t => {
+  const k = await dismissedKitchen(t)
+  await k.retry()
+  let version = 1
+  for (const data of [{ orderId: "o1" }, { taskIds: [] }, { taskIds: ["unknown"] }]) {
+    const put = await k.pass.apply({ type: "put", id: `legacy:${version}`, now: k.now(), space: "dismissed",
+      key: "o1", version: version++, data })
+    assert.ok(put.ok, JSON.stringify(put))
+    const result = await followThroughTick({ ...k, deps: {}, readActivity: async () => ({ lastAt: 0 }) })
+    assert.deepEqual(result.actions, [])
+  }
+})
+
+test("follow-through notifies the supervisor about an uncertain retry after the quiet period", async t => {
+  const k = await dismissedKitchen(t)
+  k.ctx.session.prompt = async () => { throw new Error("Ambiguous send") }
+  await k.retry()
+  assert.deepEqual((await k.step("uncertain")).actions, [])
+  k.clock.t += 60 * 60_000
+  assert.deepEqual((await k.step("uncertain")).actions, [{ orderId: "o1", nodeId: "n1", step: "notify_supervisor" }])
+})
+
+test("follow-through nudges a stalled retry but not its dismissed sibling", async t => {
+  const k = await dismissedKitchen(t)
+  await k.retry()
+  assert.deepEqual((await k.step("sent")).actions, [{ orderId: "o1", nodeId: "n1", step: "nudge", count: 1 }])
+  const follow = (await k.pass.read()).records.find(r => r.space === FOLLOW_THROUGH_SPACE)
+  assert.equal(follow.data.lastTaskId, "dispatch:o1:n1#2")
+})
+
+for (const [step, summary, legacy] of [
+  ["recover", "Test timed out", false],
+  ["escalate", "ssh: No route to host", true],
+]) {
+  test(`follow-through can ${step} a failed retry alongside a dismissed sibling${legacy ? " (legacy taskIds)" : ""}`, async t => {
+    const k = await dismissedKitchen(t, { legacy })
+    await k.retry()
+    await k.fail("dispatch:o1:n1#2", summary)
+    await k.tick()
+    const first = await k.step("failed")
+    assert.deepEqual((await k.step("failed")).actions, [], "retry respects the supervisor cooldown")
+    k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1
+    const second = await k.step("failed")
+    assert.deepEqual([...first.actions, ...second.actions].map(a => [a.nodeId, a.step]),
+      [["n1", "notify_supervisor"], ["n1", step]])
+    const snap = await k.pass.read()
+    if (step === "recover") {
+      assert.equal(snap.orders[0].nodes.find(n => n.id === "n1").attempt, 3)
+    } else {
+      const decision = snap.records.find(r => r.space === "decision" && r.data.kind === "human_decision")
+      assert.equal(decision.data.taskId, "dispatch:o1:n1#2")
+      assert.equal(decision.data.status, "pending")
+    }
+  })
+}
+
 test("a late answer cannot reopen attempt 9; manual replacement and dismissal clear all decision views", async t => {
   const k = await setupKitchen(t)
   const head = { agent: HEAD_AGENT_ID, sessionID: await k.createHeadSession() }

@@ -61,6 +61,8 @@ Some faults repair themselves. If a worker stops while it creates a station sess
 
 When station supervisors are enabled in `auto` mode without a custom `verifyConsent` verifier, autonomous follow-through runs cheapest-first with cooldowns: up to **2** idle cook nudges, a notification to the persistent `supervisor:<stationId>` session, up to **3** guarded `pass_recover` retries, and finally a pending `human_decision` escalation (`pass_escalate`). It never sets `humanApproved`. When `verifyConsent` is installed or mode is not `auto`, follow-through fails closed to escalate-only. Resolve pending `human_decision` records via `pass_recover` with `action: "answer"`, `decisionId`, and `answer`. Host-owned worktree cleanup checks cleanliness via `evaluateCleanup`, allows deleting pure disposable ignored directories such as `node_modules`, holds on `.env*` or sensitive paths, and never invokes `git worktree remove --force`.
 
+Dismissal stops supervisor follow-through for the failed attempts it records. If you retry one node, the supervisor can follow up on that new attempt while the other dismissed failures stay quiet.
+
 For the rest, ask Head Chef to cancel or retry the node, with a reason. It calls [`pass_recover`](tools.md#cancel-or-retry-a-stuck-node). If it cannot prove that this is safe, it refuses:
 
 | Reason | What to do |
