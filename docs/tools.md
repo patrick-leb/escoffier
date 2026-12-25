@@ -190,6 +190,8 @@ Head Chef adds these only when you asked for that kind of change. They are part 
 - **`dismiss`** works on a `failed` node and hides its whole order from the live board and from briefings. Nothing is deleted: the order, its reason and its reports stay in `pass_status` and in the board's **History**. It is refused while other work in the order is active or a slot is still held. A retry brings the order back.
 - **`answer`** resolves a pending `human_decision` record in Pass (`space: "decision"`). Pass `action: "answer"`, `decisionId`, and `answer` (exact keys only; Head Chef only). It settles the decision via `advancesDecision` and notifies the station supervisor without forwarding raw answer text.
 
+Only one question stays open per node. A replacement, retry, resume, cancellation, completion or dismissal of the failed attempt marks the previous question `superseded`. Pass keeps the record for audit; this is not an answer or approval. Check `pass_status` for the current question before answering. A failed attempt can still need an answer, as can an unverified merge while a completed node holds its slot.
+
 It follows the same rule as dispatch: no separate prompt by default, and independent consent when `verifyConsent` is installed. Before a cancel or retry changes the node, it interrupts the old cook and its subagents and checks that they are idle. It never deletes a worktree. A cancelled node keeps its slot until the [verified release](recovery.md#no-free-slots); a retry is refused while earlier work may still exist. See [each refusal and what to do](recovery.md#cancel-or-retry-a-stuck-order).
 
 ## Manage a schedule

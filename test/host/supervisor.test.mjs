@@ -26,6 +26,7 @@ import {
   SUPERVISOR_TOKEN_CAP,
   checkExternalMerges,
   createEscalateTool,
+  escalateDecision,
   ensureSupervisorBinding,
   evaluateFollowThrough,
   followThroughTick,
@@ -35,6 +36,7 @@ import {
   recordSupervisorTelemetry,
 } from "../../src/host/supervisor.js"
 import { openPass } from "../../src/pass/index.js"
+import { projectRail } from "../../src/rail/projection.js"
 import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
 import {
@@ -454,6 +456,69 @@ test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervis
   assert.equal(r8.nudged + r8.notified + r8.recovered + r8.escalated, 0)
   assert.equal(MAX_IDLE_NUDGES, 2)
   assert.equal(MAX_AUTO_RECOVERS, 3)
+})
+
+test("a late answer cannot reopen attempt 9; manual replacement and dismissal clear all decision views", async t => {
+  const k = await setupKitchen(t)
+  const head = { agent: HEAD_AGENT_ID, sessionID: await k.createHeadSession() }
+  const target = { orderId: "stuck", nodeId: "branch" }
+  const ask = reason => escalateDecision({ ...k, ...target, stationId: "demo", reason })
+  const answer = decisionId => k.invoke("pass_recover", { action: "answer", decisionId, answer: "retry" }, head)
+  const checkViews = async ids => {
+    const status = await k.invoke("pass_status", {}, head)
+    const { briefing } = await k.invoke("pass_briefing", {}, head)
+    const rail = await projectRail({ pass: k.pass, now: k.now(), profile: "home", stations: [{ id: "demo", capacity: 1 }] })
+    assert.deepEqual(status.pendingDecisions.map(d => d.id), ids)
+    assert.deepEqual((rail.decisions ?? []).map(d => d.id), ids)
+    assert.deepEqual([...briefing.matchAll(/Decision (esc-\S+)/g)].map(m => m[1]), ids)
+  }
+  const run = async (type, fields) => {
+    const res = await k.pass.apply({ type, id: `cmd:${k.now()}`, now: k.now(), ...fields })
+    assert.ok(res.ok, `${type}: ${res.code}`)
+    return res.value
+  }
+  await run("submit", { order: { id: "stuck", nodes: [
+    { id: "branch", station: "demo", after: [], brief: "test", source: "direct:stuck:branch" },
+  ] } })
+  let first, second
+  for (let attempt = 1; attempt <= 9; attempt++) {
+    if (attempt > 1) await run("retry", { ...target, rev: (await k.pass.read()).rev, reason: "retry", rebind: false })
+    const task = await run("reserve", { ...target, occupied: [], limit: 1 })
+    await run("lease", { kind: "station", target: "demo", worker: "w", ttl: 1000 })
+    await run("settle", { taskId: task.id, fence: 1, state: "failed", result: null, due: null })
+    await run("release", target)
+    if (attempt === 4) first = (await ask("max_auto_recovers_exceeded")).decisionId
+    if (attempt === 8) {
+      second = (await ask("max_auto_recovers_exceeded")).decisionId
+      assert.notEqual(first, second)
+      await checkViews([second])
+      const before = await k.pass.read()
+      assert.equal((await answer(first)).reason, "decision_superseded")
+      assert.deepEqual(await k.pass.read(), before, "no consent, answer, notification or retry")
+    }
+  }
+  await checkViews([])
+  const manual = await ask("conflict")
+  assert.equal((await ask("conflict")).decisionId, manual.decisionId)
+  const apply = k.pass.apply
+  let latest
+  k.pass.apply = async command => {
+    if (command.id.startsWith("decision:answer-retry:")) {
+      k.pass.apply = apply
+      latest = await ask("updated conflict")
+    }
+    return apply(command)
+  }
+  assert.equal((await answer(manual.decisionId)).reason, "decision_answer_conflict")
+  assert.equal((await k.pass.read()).records.some(r => r.data?.kind === "human_decision_answered"), false)
+  await checkViews([latest.decisionId])
+  assert.equal((await answer(manual.decisionId)).reason, "decision_superseded")
+  const dismissed = await k.invoke("pass_recover", { ...target, action: "dismiss", reason: "stop" }, head)
+  assert.ok(dismissed.ok, JSON.stringify(dismissed))
+  await checkViews([])
+  assert.equal((await answer(latest.decisionId)).reason, "decision_superseded")
+  assert.equal((await ask("late")).ok, false)
+  assert.equal((await k.pass.read()).orders[0].nodes[0].attempt, 9)
 })
 
 test("strict verifyConsent forces escalate-only follow-through and never bypasses consent", async (t) => {

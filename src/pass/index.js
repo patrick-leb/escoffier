@@ -1,7 +1,8 @@
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
+import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
 import { attemptKey, bindingKey, envelope, isAdmin, nodeBindingKey, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
@@ -24,17 +25,116 @@ function snapshot(db) {
 function advancesDecision(previous, next) {
   if (previous?.status !== "pending" || !next?.status) return false
   if (previous.formId != null && previous.formId !== next.formId) return false
-  const isHumanAnswer = previous.kind === "human_decision" && next.status !== "pending"
+  if (previous.kind === "human_decision" && next.status === "superseded") return false // lifecycle only
+  const isHumanAnswer = previous.kind === "human_decision" && next.status === "consumed"
   const frozen = ({status, formId, consumedAt, settledAt, answer, ...rest}) =>
     JSON.stringify(isHumanAnswer ? rest : {...rest, answer})
   return frozen(previous) === frozen(next)
 }
 
-function put(db, {space, key, version, data}) {
+function humanDecisions(db, profile, orderId = null, nodeId = null) {
+  const scope = orderId === null ? "" : `AND json_extract(data,'$.status')='pending'
+    AND json_extract(data,'$.orderId')=? AND json_extract(data,'$.nodeId')=?`
+  return db.prepare(`SELECT key,data FROM records WHERE space='decision'
+    AND json_extract(data,'$.kind')='human_decision' ${scope} ORDER BY rowid DESC`)
+    .all(...(orderId === null ? [] : [orderId, nodeId]))
+    .map(row => ({key: row.key, data: JSON.parse(row.data)}))
+    .filter(({data}) => inDecisionProfile(data, profile))
+}
+
+function supersede(db, {key, data}, reason, now) {
+  db.prepare("UPDATE records SET version=version+1,data=? WHERE space='decision' AND key=?")
+    .run(JSON.stringify({...data, status: "superseded", settledAt: now, supersededReason: reason}), key)
+}
+
+function closeQuestions(db, orderId, node, reason, now) {
+  const {profile} = db.prepare("SELECT profile FROM metadata").get()
+  for (const record of humanDecisions(db, profile, orderId, node.id)) {
+    if (record.data.stationId == null || record.data.stationId === node.station)
+      supersede(db, record, reason, now)
+  }
+}
+
+function staleQuestionReason(db, data, node) {
+  const id = `dispatch:${attemptKey(data.orderId, node)}`
+  const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(id)
+  const dismissal = db.prepare("SELECT data FROM records WHERE space='dismissed' AND key=?").get(data.orderId)
+  const marker = dismissal && JSON.parse(dismissal.data)
+  return obsoleteReason(data, node, row && decode(row), marker)
+}
+
+// Legacy manual questions may have no taskId. The creation receipt and a
+// subsequent terminal station receipt can prove ordering without trusting
+// timestamps (or treating every done-but-held question as stale).
+function predatesTerminal(db, {key, data}, node) {
+  const done = node.state === "done" && node.held
+  if (!done && !(data.taskId == null && node.attempt > 1)) return false
+  const creation = db.prepare(`SELECT rev FROM events WHERE id=? AND type='put'
+    AND json_extract(receipt,'$.key')=?`).get(`decision:escalate:${key}`, key)
+  if (!creation) return false
+  const attempt = done ? node.attempt : node.attempt - 1
+  const taskId = `dispatch:${attemptKey(data.orderId, {id: node.id, attempt})}`
+  return db.prepare(`SELECT 1 FROM events WHERE rev>? AND type IN ('settle','finish','resolve')
+    AND json_extract(receipt,'$.id')=? AND json_extract(receipt,'$.state')=? LIMIT 1`)
+    .get(creation.rev, taskId, done ? "done" : "failed")
+}
+
+// Records are inserted once, then updated in place. A later question (even
+// one already answered) supersedes an earlier one, independent of clock skew.
+function reconcileQuestions(db, profile) {
+  const records = humanDecisions(db, profile)
+  if (!records.some(r => r.data.status === "pending")) return null
+  const all = orders(db)
+  const seen = new Set()
+  const closed = []
+  const now = Date.now()
+  for (const record of records) {
+    const {data, key} = record
+    const node = decisionNode(all, data)
+    if (!node || data.stationId != null && data.stationId !== node.station) continue
+    const current = data.taskId == null || data.taskId === `dispatch:${attemptKey(data.orderId, node)}`
+    if (data.status === "pending") {
+      const reason = staleQuestionReason(db, data, node)
+      if (reason || current && (seen.has(node) || predatesTerminal(db, record, node))) {
+        supersede(db, record, reason ?? (seen.has(node) ? "replaced" : "later_transition"), now)
+        closed.push(key)
+        continue
+      }
+    }
+    if (current && ["pending", "consumed"].includes(data.status)) seen.add(node)
+  }
+  if (!closed.length) return null
+  const receipt = JSON.stringify(closed)
+  return db.prepare("INSERT INTO events(id,type,now,digest,receipt) VALUES (?,?,?,?,?)")
+    .run(`reconcile:${randomUUID()}`, "reconcile", now, createHash("sha256").update(receipt).digest("hex"), receipt).lastInsertRowid
+}
+
+function put(db, {space, key, version, data, now, rev}) {
+  if (rev != null && rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
   const old = db.prepare("SELECT version,data FROM records WHERE space=? AND key=?").get(space, key)
   if ((old?.version ?? 0) !== version) return fail("stale")
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
+  if (space === "decision" && data?.kind === "human_decision") {
+    const {profile} = db.prepare("SELECT profile FROM metadata").get()
+    if (!inDecisionProfile(data, profile)) return fail("conflict")
+    if (old && data.status === "consumed" && humanQuestionExpired(data, now)) return fail("stale")
+    const node = decisionNode(orders(db), data)
+    if (node) {
+      if (data.stationId != null && data.stationId !== node.station ||
+          data.taskId != null && data.taskId !== `dispatch:${attemptKey(data.orderId, node)}` ||
+          staleQuestionReason(db, data, node)) return fail("stale")
+      if (!old && data.status === "pending") closeQuestions(db, data.orderId, node, "replaced", now)
+    }
+  }
+  if (space === "dismissed" && Array.isArray(data?.taskIds)) {
+    if (data.orderId != null && data.orderId !== key) return fail("conflict")
+    const order = orders(db).find(o => o.id === key)
+    for (const node of order?.nodes ?? []) {
+      if (node.state === "failed" && data.taskIds.includes(`dispatch:${attemptKey(key, node)}`))
+        closeQuestions(db, key, node, "dismissed", now)
+    }
+  }
   db.prepare(`INSERT INTO records VALUES (?,?,?,?)
     ON CONFLICT(space,key) DO UPDATE SET version=excluded.version,data=excluded.data`)
     .run(space, key, version + 1, JSON.stringify(data))
@@ -72,6 +172,7 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
   if (!node) return fail("missing")
   if (type === "release") {
     if (!terminal(node.state) || !node.held) return fail("conflict")
+    if (node.state === "done") closeQuestions(db, orderId, node, "released", now)
     node.held = false
     saveOrder(db, touchOrder(order, now))
     return ok(node)
@@ -134,6 +235,7 @@ function transition(db, c) {
     const node = order.nodes.find(n => n.id === nodeId)
     if (!node?.held || node.state !== "reserved") throw new Error("Broken dispatch reservation")
     node.state = c.state
+    if (c.state === "done") closeQuestions(db, orderId, node, "completed", c.now)
     saveOrder(db, touchOrder(order, c.now))
   } else if (task.kind === "station") {
     touchOrderById(db, task.payload?.orderId, c.now)
@@ -166,6 +268,7 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
     node.state = "waiting"
     node.attempt = (node.attempt ?? 1) + 1
   }
+  closeQuestions(db, orderId, node, type, now)
   if (rebind) put(db, {space: "binding", key: bKey, version: old.version,
     data: {...JSON.parse(old.data), status: "unbound", sessionID: null}})
   saveOrder(db, touchOrder(order, now))
@@ -191,6 +294,7 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
   const enq = enqueue(db, newTaskId, "station", station,
     {orderId, nodeId, source, brief, ...(allow ? {allow} : {})}, now)
   if (!enq.ok) return enq
+  closeQuestions(db, orderId, node, "resume", now)
   const activeTask = {...enq.value, state: "sent", fence: 1, attempt: 1,
     result: {sessionID, sentAt: now, resumedFrom: oldTaskId, reason}}
   saveTask(db, activeTask)
@@ -279,6 +383,16 @@ const isTransientBusy = error =>
 
 export async function openPass({file, profile, onWrite = null}) {
   const db = connect(file, profile)
+  let reconciled
+  try {
+    reconciled = transaction(db, true, () => {
+      verify(db, profile)
+      return reconcileQuestions(db, profile)
+    })
+  } catch (error) {
+    db.close()
+    throw error
+  }
   let closed = false
   let lastRev = (() => {
     try { return db.prepare("SELECT max(rev) AS rev FROM events").get()?.rev ?? 0 } catch { return 0 }
@@ -342,6 +456,7 @@ export async function openPass({file, profile, onWrite = null}) {
       throw error
     }
   }
+  if (reconciled !== null) emitWrite(null, {rev: Number(reconciled), external: true})
   return {
     async read() { return run(false, () => snapshot(db)) },
     async apply(input) {

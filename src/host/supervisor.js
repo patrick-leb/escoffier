@@ -1,4 +1,5 @@
 import { attemptKey, bindingKey } from "../pass/validate.js"
+import { decisionNode, dispatchTarget, inDecisionProfile } from "../pass/decisions.js"
 import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
   HEAD_AGENT_ID,
@@ -391,6 +392,7 @@ export async function escalateDecision({
   question = null,
   options = null,
   actor = "supervisor",
+  snapshot = null,
 }) {
   if (!pass || !state?.policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
   const safeReason = clampString(reason, MAX_REASON_LEN)
@@ -400,8 +402,35 @@ export async function escalateDecision({
   const safeSummary = clampString(summary ?? safeReason, MAX_ESC_SUMMARY_LEN)
   const safeQuestion = clampString(question ?? "", MAX_ESCALATE_QUESTION_LEN) || safeSummary || safeReason
 
-  const id = `esc-${sha256Hex(`${stationId ?? ""}:${orderId ?? ""}:${nodeId ?? ""}:${taskId ?? ""}:${safeReason}:${safeSummary}`).slice(0, 16)}`
-  const snap = await pass.read()
+  const snap = snapshot ?? await pass.read()
+  const target = dispatchTarget(taskId)
+  if (target) {
+    orderId ??= target.orderId
+    nodeId ??= target.nodeId
+    if (target.orderId !== orderId || target.nodeId !== nodeId)
+      return { ok: false, code: "stale", reason: "decision_attempt_changed" }
+  }
+  const node = decisionNode(snap.orders, { orderId, nodeId })
+  if (node) {
+    taskId ??= `dispatch:${attemptKey(orderId, node)}`
+    if (taskId !== `dispatch:${attemptKey(orderId, node)}` || (stationId && stationId !== node.station)) {
+      return { ok: false, code: "stale", reason: "decision_attempt_changed" }
+    }
+    if (node.state === "done" && !(node.held && safeReason === "external_merge_unverified")) {
+      return { ok: false, code: "stale", reason: "decision_node_completed" }
+    }
+  }
+  const fingerprint = JSON.stringify([stationId, orderId, nodeId, taskId, safeReason, safeSummary, safeQuestion, normOpts.options])
+  const base = `esc-${sha256Hex(fingerprint).slice(0, 16)}`
+  let id = base
+  for (let generation = 1; ; generation++) {
+    const previous = findRecord(snap, "decision", id)
+    if (!previous) break
+    if (previous.data?.kind !== "human_decision" || !inDecisionProfile(previous.data, state.policy.profile))
+      return { ok: false, code: "conflict", reason: "escalate_store_failed" }
+    if (previous.data.status === "pending") return { ok: true, existing: true, decisionId: id, record: previous }
+    id = `${base}-${generation}`
+  }
   const resolvedOrigin = orderId ? resolveOrderOrigin(snap, orderId, state.policy.profile) : null
   const ts = now()
 
@@ -451,6 +480,7 @@ export async function escalateDecision({
     type: "put",
     id: `decision:escalate:${id}`,
     now: ts,
+    rev: snap.rev,
     space: "decision",
     key: id,
     version: 0,
@@ -458,7 +488,12 @@ export async function escalateDecision({
   })
   if (res.ok) return { ok: true, existing: false, decisionId: id, record: res.value }
   if (res.code === "conflict" || res.code === "stale") {
-    return { ok: true, existing: true, decisionId: id, record: findRecord(await pass.read(), "decision", id) }
+    const record = findRecord(await pass.read(), "decision", id)
+    if (record?.data?.kind === "human_decision" && record.data.status === "pending" &&
+        inDecisionProfile(record.data, state.policy.profile)) {
+      return { ok: true, existing: true, decisionId: id, record }
+    }
+    return { ok: false, code: res.code, reason: "decision_changed" }
   }
   return { ok: false, code: res.code, reason: "escalate_store_failed" }
 }
@@ -568,11 +603,12 @@ export function createEscalateTool({ pass, state, now }) {
       let stationId = input.stationId ?? null
       let orderId = input.orderId ?? null
       let nodeId = input.nodeId ?? null
+      let snapshot = null
       if (context.agent === HEAD_AGENT_ID) {
         if (!state.policy.isHeadLocation) return content({ ok: false, code: "denied", reason: "head_location_required" })
       } else {
-        const snap = await pass.read()
-        const verified = verifyEscalateStationCaller(snap, state.policy, context, input)
+        snapshot = await pass.read()
+        const verified = verifyEscalateStationCaller(snapshot, state.policy, context, input)
         if (!verified.ok) return content(verified)
         stationId = verified.stationId
         orderId = verified.orderId
@@ -584,6 +620,7 @@ export function createEscalateTool({ pass, state, now }) {
           pass,
           state,
           now,
+          snapshot,
           orderId,
           nodeId,
           taskId: typeof input.taskId === "string" ? input.taskId : null,
@@ -1153,7 +1190,7 @@ export async function checkExternalMerges({
         }
       } else if (observedState === "merged" && !verification.ok) {
         // Never release an unverified merge; escalate to the Executive Chef.
-        await escalateDecision({
+        const escalation = await escalateDecision({
           pass,
           state,
           now,
@@ -1164,6 +1201,7 @@ export async function checkExternalMerges({
           reason: "external_merge_unverified",
           summary: `PR #${ref.number} on ${ref.repo} merged without passing verification (${verification.reason ?? "unknown"}).`,
         })
+        if (!escalation.ok) continue
         await pass.apply({
           type: "put",
           id: `extmerge:${taskId}:escalated:${version}:${ts}`,
