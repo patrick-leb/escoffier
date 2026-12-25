@@ -10,7 +10,7 @@ import {
 } from "./constants.js"
 import { jiraPrompt } from "../service/intake.js"
 import { guardGeminiContextMessages, guardGeminiHttpRequest } from "./gemini-guard.js"
-import { COOK_AGENTS, listAvailableModels, validateModelRef } from "./settings.js"
+import { COOK_AGENTS, SOUS_CHEF_MODEL_AGENT, listAvailableModels, toModelRef, validateModelRef } from "./settings.js"
 
 const HEAD_SYSTEM_PROMPT = [
   "You are Head Chef, the conversational coordinator for Escoffier.",
@@ -228,15 +228,9 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     const configuredModels = state.settings?.models ?? {}
     const applyConfiguredModel = (agentId, agent) => {
       if (invalidPersistedModels.has(agentId)) return
-      const rawRef = configuredModels[agentId]
-      if (typeof rawRef !== "string") return
-      const parsed = validateModelRef(rawRef)
-      if (!parsed.ok) return
-      agent.model = {
-        providerID: parsed.providerID,
-        id: parsed.modelID,
-        ...(parsed.variant ? { variant: parsed.variant } : {}),
-      }
+      const model = toModelRef(configuredModels[agentId])
+      if (!model) return
+      agent.model = model
     }
 
     if (canRegisterHead) {
@@ -264,7 +258,7 @@ export async function registerAndVerifyAgents(ctx, state, verifyJiraScope) {
     }
 
     for (const agentId of Object.keys(configuredModels)) {
-      if (agentId === HEAD_AGENT_ID || agentId === ABOYEUR_AGENT_ID) continue
+      if (agentId === HEAD_AGENT_ID || agentId === ABOYEUR_AGENT_ID || agentId === SOUS_CHEF_MODEL_AGENT) continue
       if (invalidPersistedModels.has(agentId)) continue
       // OpenCode loads agent files after this runs, so a cook is not listed yet. Its file is merged on top.
       editor.update(agentId, (agent) => {

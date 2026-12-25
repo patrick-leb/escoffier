@@ -18,7 +18,8 @@ import {
 } from "./sessions.js"
 import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, drainHeadNotifications } from "./notifications.js"
 import { reportProblem } from "./problems.js"
-import { STALL_MS, UNCERTAIN_MS, orderKitchenFixes } from "./sous-chef.js"
+import { STALL_MS, UNCERTAIN_MS, SOUS_ORDER_PREFIX, orderKitchenFixes } from "./sous-chef.js"
+import { SOUS_CHEF_MODEL_AGENT, toModelRef } from "./settings.js"
 import {
   checkExternalMerges,
   ensureSupervisorBinding,
@@ -403,6 +404,11 @@ export function createWorker({
         if (!leaseRes.ok || !leaseRes.value) break
 
         const task = leaseRes.value
+        const isSousTask = typeof task.payload?.orderId === "string" && task.payload.orderId.startsWith(SOUS_ORDER_PREFIX)
+        const rawSousModel = isSousTask && !state?.invalidPersistedModels?.has(SOUS_CHEF_MODEL_AGENT)
+          ? state?.settings?.models?.[SOUS_CHEF_MODEL_AGENT]
+          : null
+        const modelOverride = toModelRef(rawSousModel)
         const sendRes = await submitQueuedStationPrompt({
           ctx,
           pass,
@@ -412,11 +418,12 @@ export function createWorker({
           manifest: policy.manifestsById.get(stationId),
           profile: policy.profile,
           workerId,
+          modelOverride,
         })
         dispatched.push({ taskId: task.id, stationId, ...sendRes })
         if (!sendRes.ok) {
           // Nothing was sent at these stages, so the dispatch can safely wait and try again.
-          if (["binding", "fence", "ticket"].includes(sendRes.stage)) await requeueUnsent(task, sendRes.reason)
+          if (["binding", "fence", "ticket", "model"].includes(sendRes.stage)) await requeueUnsent(task, sendRes.reason)
           break
         }
       }
