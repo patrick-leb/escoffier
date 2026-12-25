@@ -8,12 +8,16 @@ export const REVIEW_FORMAT = [
 ].join("\n")
 
 const rejected = reason => ({ ok: false, reason })
+const affirmative = /^(?:pass(?:ed)?|approv(?:e|ed)|accept(?:ed)?|merge|ship|ready to merge|lgtm)\b/
 
 // Treat each Markdown field or sentence as a potential decision, regardless of
 // its label. A decision word buried in test prose isn't a decision.
 function contradictsPass(line) {
   const plain = line.normalize("NFKC").toLowerCase().replace(/[*`~\p{Cf}]/gu, "")
     .replace(/[’']/g, "").replace(/\s-+\s/g, ":").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim()
+    // Canonicalize passive decisions before checking each request and its negation.
+    .replace(/\bchanges? (?:is|are|was|were|(?:has|have|had) been|(?:will|would|may|might|must|should|could) be) (not )?(?:still |being )?(requested|required|needed)\b/g,
+      (_, not, action) => `${not ? "no " : ""}changes ${action}`)
   // Negate only the matching phrase: "no changes needed" must not hide a
   // later change request or refusal on the same line.
   if (/\b(?:do not|dont|must not|should not|shouldnt|cannot|cant|never|not safe to|not ready to) (?:approve|merge|land|ship|release|accept)\b/.test(plain) ||
@@ -21,20 +25,22 @@ function contradictsPass(line) {
       /\b(?:(?:request|requesting|require|requires) changes|not (?:approved|accepted|passed|ready for merge)|(?:criteria|requirements) (?:are )?not (?:met|satisfied))\b/.test(plain))
     return true
 
-  const fields = plain.split(/[:=|;.!?–—]/)
+  const fields = plain.split(/([:=|;.!?–—])/).map(field => field.trim())
   return fields.some((field, i) => {
+    if (i % 2) return false // Keep separators to distinguish labels from separate sentences.
     const value = field.replace(/^(?:\d+\)|\[[ x]\])?\s*[^\p{L}\p{N}]*/u, "").trim()
       .replace(/^(?:the |my )?(?:final |overall |review )?(?:decision|outcome|result|review|pr|criteria|requirements|recommendation) (?:is |are |was )?/, "")
-    if (/^failed tests?$/.test(value) && /^\s*0\b/.test(fields[i + 1] ?? "")) return false
-    if (/^(?:fail(?:ed|ure)?|reject(?:ed)?|block(?:ed)?|declin(?:e|ed)|den(?:y|ied)|no go|veto|unacceptable|unsafe|not ready|not passing)\b/.test(value) &&
-        !/^fail (?:closed|safe|safely)\b/.test(value))
-      return true
-    // Explicit decision fields must positively affirm the PASS, not just avoid
-    // a known rejection keyword. Other fields can contain ordinary prose.
-    if (/^no changes (?:requested|required|needed)$/.test(value)) return false
-    const label = fields[i - 1]?.trim()
-    return /\b(?:decision|recommendation|overall (?:result|outcome)|review (?:result|outcome))$/.test(label ?? "") &&
-      !/^(?:pass(?:ed)?|approv(?:e|ed)|accept(?:ed)?|merge|ship|ready to merge|lgtm)\b/.test(value)
+    // Explicit decision fields must positively affirm the PASS.
+    if (/\b(?:decision|recommendation|overall (?:result|outcome)|review (?:result|outcome))$/.test(fields[i - 2] ?? ""))
+      return !affirmative.test(value) && !/^no changes (?:requested|required|needed)$/.test(value)
+    const next = fields[i + 2] ?? ""
+    if (/^failed tests?$/.test(value) && /^0\b/.test(next)) return false
+    // In "Failure handling: PASS" the first field names the check. A standalone
+    // negative decision ("FAIL: ...") still counts, even if another field passes.
+    if (/[:=|–—]/.test(fields[i + 1] ?? "") && affirmative.test(next) &&
+        /^(?:failure|failed|rejected|blocked|denied) /.test(value)) return false
+    return /^(?:fail(?:ed|ure)?|reject(?:ed)?|block(?:ed)?|declin(?:e|ed)|den(?:y|ied)|no go|veto|unacceptable|unsafe|not ready|not passing)\b/.test(value) &&
+      !/^fail (?:closed|safe|safely)\b/.test(value)
   })
 }
 

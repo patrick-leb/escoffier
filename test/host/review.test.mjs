@@ -57,6 +57,10 @@ test("reject contradictory Markdown decisions but allow test descriptions", asyn
     "I’m requesting changes.", "Acceptance criteria are not met.", "Please don’t merge yet.",
     "- Release: NO-GO", "Final decision — not ready for merge", "Needs work. DO NOT LAND.",
     "1) **Rejected**", "- [x] BLOCKED", "**Quality bar** - **FAIL**", "Overall result FAIL",
+    "Changes are required before merge.", "Changes have been requested.", "Changes will be needed.",
+    "A change is still needed.", "Changes are being requested.",
+    "Failure handling: FAIL. No changes required.", "Failure handling: PASS. Changes are required.",
+    "FAIL: PASS", "Rejected by reviewer. PASS", "Final decision: rejected by reviewer: PASS",
   ]) {
     final.content[0].text = `${header}\n\n${line}`
     assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-not-unambiguous-pass", line)
@@ -67,6 +71,8 @@ test("reject contradictory Markdown decisions but allow test descriptions", asyn
     "The tests cover rejected input, blocked requests and failure recovery. No blockers.",
     "| Checks | 42 passed | 0 failed |\n- Verified that invalid inputs fail safely.",
     "The invalid token was rejected. Fail-closed behavior is covered by the tests.",
+    "Failure handling: PASS. No changes required.", "**Rejected inputs:** PASS", "| Blocked requests | Passed |",
+    "No changes are needed.", "Changes are not required.", "Final decision: No changes have been requested.",
   ]) {
     final.content[0].text = `${header}\n\n${line}`
     assert.equal((await reviewerEvidence({ ...request, ctx })).ok, true, line)
@@ -86,6 +92,8 @@ test("no changes required, needed or requested negates only that phrase", async 
     }
     for (const text of [
       conflict, `${clear} ${conflict}`, `${conflict} ${clear}`, `${clear} I request changes.`,
+      `No changes are ${word}. Changes are ${word} before merge.`,
+      `Changes are not ${word} here, but changes are ${word} elsewhere.`,
       `${clear} **Overall result:** FAIL`, `${clear}\nFinal decision: DO NOT MERGE`,
     ]) {
       final.content[0].text = `${header}\n\n${text}`
