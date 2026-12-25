@@ -1880,6 +1880,53 @@ test("parking preserves unsafe holds and never falls back to a prompt", async t 
   assert.equal((await k.pass.read()).orders[0].nodes[0].held, false)
 })
 
+for (const timing of ["during activity", "after reservation"]) {
+  for (const change of ["question", "early report", "failure", "replacement"]) {
+    test(`idle nudge stops on ${change} ${timing}`, async t => {
+      const k = await setupKitchen(t)
+      const head = await k.createHeadSession()
+      const target = { orderId: "race", nodeId: "n1", stationId: "demo", taskId: "dispatch:race:n1" }
+      await k.planAndDispatch({ id: "race", nodes: [
+        { id: "n1", station: "demo", source: "direct:race:n1", after: [], brief: "Test" },
+      ] }, head)
+      await k.tick()
+      let injected = 0
+      const inject = async () => {
+        injected++
+        const { taskId } = target
+        if (change === "question") {
+          assert.ok((await escalateDecision({ ...k, ...target, reason: "security review", category: "security" })).ok)
+        } else if (change === "early report") {
+          assert.ok((await k.pass.apply({ type: "put", id: "early", now: k.now(), space: "delivery", key: taskId,
+            version: 0, data: { ...target, outcome: "done", source: "direct:race:n1" } })).ok)
+        } else {
+          assert.ok((await k.pass.apply({ type: "finish", id: "failed", now: k.now(), taskId,
+            state: "failed", result: { outcome: "failed" } })).ok)
+          if (change === "replacement") {
+            assert.ok((await k.pass.apply({ type: "submit", id: "replace", now: k.now(), order: {
+              id: "next", replaces: ["race"], nodes: [{ id: "n1", station: "demo", source: "direct:next:n1", after: [], brief: "Next" }],
+            } })).ok)
+          }
+        }
+      }
+      const pass = { ...k.pass, apply: async cmd => {
+        const result = await k.pass.apply(cmd)
+        if (timing === "after reservation" && cmd.space === FOLLOW_THROUGH_SPACE && result.ok) await inject()
+        return result
+      } }
+      const result = await followThroughTick({ ...k, pass, deps: {}, readActivity: async () => {
+        if (timing === "during activity") await inject()
+        return { lastAt: 0 }
+      } })
+      assert.equal(injected, 1)
+      assert.equal(result.nudged, 0)
+      assert.equal(k.synthetics.some(s => s.metadata.escoffierNudgeId), false)
+      const marker = (await k.pass.read()).records.find(r => r.space === FOLLOW_THROUGH_SPACE)
+      assert.equal(marker?.data.nudges, timing === "during activity" ? undefined : 1)
+    })
+  }
+}
+
 for (const race of ["question before cancel", "report before cancel", "question before park", "question after release", "report after release"]) {
   test(`autonomous follow-through respects a ${race}`, async t => {
     const k = await setupKitchen(t)

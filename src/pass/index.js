@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
-import { isSaveAssignment } from "./failures.js"
+import { isSaveAssignment, noRetryReason } from "./failures.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
 import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoff, valid } from "./validate.js"
 
@@ -391,7 +391,10 @@ function execute(db, c) {
       if (c.ifTask) {
         const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(c.ifTask.id)
         const task = row && decode(row)
+        // An early report can arrive before the uncertain dispatch is settled.
+        const delivery = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(c.ifTask.id)
         if (task?.kind !== "station" || task.state !== c.ifTask.state ||
+            noRetryReason(task, delivery && JSON.parse(delivery.data)) ||
             replaced(db, task.payload.orderId) ||
             db.prepare("SELECT 1 FROM records WHERE space='dismissed' AND key=?").get(task.payload.orderId))
           return fail("stale")

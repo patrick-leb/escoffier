@@ -5,6 +5,7 @@ import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
   HEAD_AGENT_ID,
   STATION_AGENT_ID,
+  TERMINAL_OUTCOMES,
   clampString,
   hasOnlyAllowedKeys,
   isBuildSource,
@@ -697,7 +698,7 @@ export function nextFollowThroughDeadline(snap, at, profile = null) {
   return Number.isFinite(earliest) ? earliest : null
 }
 
-async function saveFollowRecord(pass, existing, key, data, now) {
+async function saveFollowRecord(pass, existing, key, data, now, rev) {
   const ts = now()
   const version = existing?.version ?? 0
   const res = await pass.apply({
@@ -705,11 +706,24 @@ async function saveFollowRecord(pass, existing, key, data, now) {
     id: `follow:${key}:v${version}:${ts}`,
     now: ts,
     space: FOLLOW_THROUGH_SPACE,
+    ...(rev != null ? { rev } : {}),
     key,
     version,
     data: { ...data, updatedAt: ts },
   })
   return res.ok ? res.value : null
+}
+
+function canNudge(snap, task, profile, at) {
+  const { orderId, nodeId } = task.payload
+  const order = snap.orders.find(o => o.id === orderId)
+  const node = order?.nodes.find(n => n.id === nodeId)
+  const current = snap.tasks.find(t => t.id === task.id)
+  return node?.state === "reserved" && !order.replacedBy && task.id === `dispatch:${attemptKey(orderId, node)}` &&
+    current?.state === "sent" && current.result?.sessionID === task.result.sessionID &&
+    !dismissalCovers(findRecord(snap, "dismissed", orderId), node) &&
+    !pendingQuestion(snap, task.payload, task.id, profile, at) &&
+    !TERMINAL_OUTCOMES.has(findRecord(snap, "delivery", task.id)?.data?.outcome)
 }
 
 async function sendCookNudge({ ctx, task, sessionID, nudgeNumber }) {
@@ -810,9 +824,14 @@ export async function followThroughTick({
     // Recovery must not replace a real open question or resume its cook.
     if (pendingQuestion(snap, task.payload, task.id, state.policy.profile, at)) continue
 
+    let inspected = snap
     if (task.state === "sent") {
       const sessionID = task.result?.sessionID
       if (!sessionID) continue
+      // Earlier nodes may have written during this tick. Fence this activity
+      // lookup against the revision immediately preceding it.
+      inspected = await pass.read()
+      if (!canNudge(inspected, task, state.policy.profile, at)) continue
       const activity = typeof readActivity === "function"
         ? await readActivity({ ctx, sessionID, task })
         : await readSessionActivity({ ctx, sessionID, since: 0, processStartedAt: 0, timeoutMs: 2_000 })
@@ -823,33 +842,15 @@ export async function followThroughTick({
     }
 
     const followKey = `${orderId}:${nodeId}`
-    let existing = findRecord(snap, FOLLOW_THROUGH_SPACE, followKey)
+    let existing = findRecord(inspected, FOLLOW_THROUGH_SPACE, followKey)
     // Only a manual retry can restart an attempt after parking or legacy escalation.
     const stopped = existing?.data?.parkReason || existing?.data?.parkPending || existing?.data?.escalated === true
     if (stopped && existing.data.lastTaskId && existing.data.lastTaskId !== task.id) {
-      const reset = await saveFollowRecord(
-        pass,
-        existing,
-        followKey,
-        {
-          orderId,
-          nodeId,
-          stationId: task.target,
-          lastTaskId: task.id,
-          nudges: 0,
-          supervisorNotified: false,
-          recovers: 0,
-          escalated: false,
-          decisionId: null,
-          nextActionAt: null,
-        },
-        now,
-      )
-      if (!reset) continue
-      existing = reset
+      // Fold the reset into the next reservation without advancing its fence.
+      existing = { version: existing.version, data: null }
     }
 
-    const delivery = findRecord(snap, "delivery", task.id)
+    const delivery = findRecord(inspected, "delivery", task.id)
     const exhausted = task.state === "failed" && existing?.data?.recovers >= MAX_AUTO_RECOVERS
     if (!exhausted && !noRetryReason(task, delivery?.data) && existing?.data?.nextActionAt > at) {
       stats.skipped++
@@ -889,8 +890,12 @@ export async function followThroughTick({
         followKey,
         { ...baseData, lastTaskId: task.id, nudges: plan.nextNudges, lastNudgeAt: at, nextActionAt },
         now,
+        inspected.rev,
       )
       if (!reserved) continue
+      const latest = await pass.read()
+      if (findRecord(latest, FOLLOW_THROUGH_SPACE, followKey)?.version !== reserved.version ||
+          !canNudge(latest, task, state.policy.profile, now())) continue
       let nudged = false
       try {
         nudged = await sendCookNudge({ ctx, task, sessionID: task.result.sessionID, nudgeNumber: plan.nextNudges })
