@@ -63,20 +63,42 @@ function staleQuestionReason(db, data, node) {
   return obsoleteReason(data, node, row && decode(row), marker)
 }
 
-// Legacy manual questions may have no taskId. The creation receipt and a
-// subsequent terminal station receipt can prove ordering without trusting
-// timestamps (or treating every done-but-held question as stale).
-function predatesTerminal(db, {key, data}, node) {
+// Compare ledger revisions, not clocks. Batches store the ordered results
+// of their commands (including report/finish and answer/resume).
+function predatesTransition(db, {key, data}, node) {
   const done = node.state === "done" && node.held
-  if (!done && !(data.taskId == null && node.attempt > 1)) return false
+  const tasklessRetry = data.taskId == null && node.attempt > 1
+  if (!done && !tasklessRetry) return false
   const creation = db.prepare(`SELECT rev FROM events WHERE id=? AND type='put'
-    AND json_extract(receipt,'$.key')=?`).get(`decision:escalate:${key}`, key)
+    AND json_extract(receipt,'$.space')='decision' AND json_extract(receipt,'$.key')=?`)
+    .get(`decision:escalate:${key}`, key)
   if (!creation) return false
-  const attempt = done ? node.attempt : node.attempt - 1
-  const taskId = `dispatch:${attemptKey(data.orderId, {id: node.id, attempt})}`
-  return db.prepare(`SELECT 1 FROM events WHERE rev>? AND type IN ('settle','finish','resolve')
-    AND json_extract(receipt,'$.id')=? AND json_extract(receipt,'$.state')=? LIMIT 1`)
-    .get(creation.rev, taskId, done ? "done" : "failed")
+  const current = `dispatch:${attemptKey(data.orderId, node)}`
+  const prior = `dispatch:${attemptKey(data.orderId, {id: node.id, attempt: node.attempt - 1})}`
+  const events = db.prepare(`SELECT type,receipt FROM events WHERE rev>? AND
+    type IN ('settle','finish','resolve','retry','reserve','resume','batch') ORDER BY rev`)
+  let retried = false
+  for (const event of events.iterate(creation.rev)) {
+    const receipt = JSON.parse(event.receipt)
+    for (const result of event.type === "batch" ? receipt : [receipt]) {
+      // Retry receipts lack orderId. Require the matching dispatch too;
+      // reservation alone could follow a question asked while waiting.
+      if (tasklessRetry && result?.state === "waiting" && result.id === node.id &&
+          result.station === node.station && result.source === node.source && result.attempt === node.attempt)
+        retried = true
+      const task = result?.task ?? result
+      if (task?.kind !== "station" || task.target !== node.station ||
+          task.payload?.orderId !== data.orderId || task.payload?.nodeId !== node.id) continue
+      if (done && task.id === current && task.state === "done") return true
+      if (!tasklessRetry) continue
+      if (task.id === prior && task.state === "failed") return true
+      if (task.id === current && (
+        retried && task.state === "pending" && task.fence === 0 ||
+        result.task && task.state === "sent" && task.result?.resumedFrom === prior
+      )) return true
+    }
+  }
+  return false
 }
 
 // Records are inserted once, then updated in place. A later question (even
@@ -95,7 +117,7 @@ function reconcileQuestions(db, profile) {
     const current = data.taskId == null || data.taskId === `dispatch:${attemptKey(data.orderId, node)}`
     if (data.status === "pending") {
       const reason = staleQuestionReason(db, data, node)
-      if (reason || current && (seen.has(node) || predatesTerminal(db, record, node))) {
+      if (reason || current && (seen.has(node) || predatesTransition(db, record, node))) {
         supersede(db, record, reason ?? (seen.has(node) ? "replaced" : "later_transition"), now)
         closed.push(key)
         continue
