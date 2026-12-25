@@ -2,11 +2,13 @@ import { randomUUID } from "node:crypto"
 import {
   DEFAULT_LEASE_TTL_MS,
   JIRA_SOURCE_RE,
+  PROGRAM_SPACE,
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
   clampString,
   isAdminSource,
   isDirectSource,
+  isPlainObject,
   serverWide,
   sha256Hex,
 } from "./constants.js"
@@ -18,6 +20,7 @@ import {
   submitQueuedStationPrompt,
 } from "./sessions.js"
 import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, drainHeadNotifications, enqueueNotifyEvent } from "./notifications.js"
+import { TERMINAL_PROGRAM_STATUSES, advancePrograms } from "./programs.js"
 import { reportProblem } from "./problems.js"
 import { failedCookIdle } from "./recover-tool.js"
 import { STALL_MS, UNCERTAIN_MS, SOUS_ORDER_PREFIX, orderKitchenFixes } from "./sous-chef.js"
@@ -47,6 +50,42 @@ function findRecord(snapshot, space, key) {
 
 const unfinishedRetirement = rec => rec?.space === "board-retire" &&
   (rec.data?.state === "preparing" || rec.data?.state === "pending")
+
+async function advanceAndNotifyPrograms({ pass, policy, now, readManifest }) {
+  const beforeSnap = await pass.read()
+  const beforeById = new Map()
+  for (const r of beforeSnap.records) {
+    if (r.space === PROGRAM_SPACE && isPlainObject(r.data)) {
+      beforeById.set(r.key, { status: r.data.status, stageIndex: r.data.currentStageIndex })
+    }
+  }
+
+  const res = await advancePrograms({ pass, policy, now, readManifest })
+  if (!res?.ok) return res
+
+  const afterSnap = await pass.read()
+  for (const rec of afterSnap.records) {
+    if (rec.space !== PROGRAM_SPACE || !isPlainObject(rec.data)) continue
+    if (rec.data.profile != null && rec.data.profile !== policy.profile) continue
+    const prev = beforeById.get(rec.key)
+    if (prev?.status === rec.data.status) continue
+
+    const stageIdx = Math.min(rec.data.currentStageIndex ?? 0, Math.max(0, (rec.data.stages?.length ?? 1) - 1))
+    const stage = rec.data.stages?.[stageIdx] ?? null
+    const stationId = stage?.station ?? stage?.stations?.[0] ?? null
+    await enqueueNotifyEvent({
+      pass,
+      now,
+      eventKey: `program:${rec.key}:v${rec.version}:${rec.data.status}`,
+      orderId: `program:${rec.key}`,
+      stationId,
+      kind: `program_${rec.data.status}`,
+      reason: rec.data.error ?? stage?.id ?? rec.data.status,
+      orderComplete: TERMINAL_PROGRAM_STATUSES.has(rec.data.status),
+    }).catch(() => {})
+  }
+  return res
+}
 
 function getOrderNode(snapshot, orderId, nodeId) {
   const order = snapshot.orders.find((o) => o.id === orderId)
@@ -2040,6 +2079,9 @@ export function createWorker({
           })
         }
       }
+      const programs = policy.isHeadLocation === true
+        ? await step("programs", () => advanceAndNotifyPrograms({ pass, policy, now, readManifest: deps.readManifest }))
+        : null
       const admission = await step("admit", admitWaitingNodes)
       const dispatches = await step("dispatch", pumpStationDispatches)
       if (deps.enableSupervisors === true) {
@@ -2065,7 +2107,7 @@ export function createWorker({
         const fallbackAt = stepFailed || !finalSnap ? at + ERROR_RETRY_MS : null
         scheduleNextDeadline(finalSnap, policy, at, fallbackAt)
       }
-      return { recovery, releases, fixes, admission, dispatches, notifications, schedules, jobs }
+      return { recovery, releases, fixes, programs, admission, dispatches, notifications, schedules, jobs }
     })()
 
     try {

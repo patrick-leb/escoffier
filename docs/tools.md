@@ -257,4 +257,12 @@ The host builds every GitHub request itself, reads each item back, and answers w
 
 All fields are required. Use the assigned `jobId`, exact `runId` (1–160 ASCII letters, digits, colon, underscore or hyphen), at most 100 unique items from the approved site, a `revision` of 1–128 ASCII letters, digits or `_.:+-`, and boolean eligibility. A verified report records candidate decisions and releases the run lock, **not Jira claims**. Do not infer assignment from a candidate action called `reserve`.
 
+## Manage multi-stage programs
+
+**`pass_program`** lets Head Chef inspect, plan, start, and cancel declarative multi-stage programs (`space: "program"`). Closed input fields: `action` (`"blueprints"`, `"status"`, `"plan"`, `"start"`, `"cancel"`), `programId`, `blueprint`, `station`, `stations`, `title`, `stages`, `proposalId`, and `reason`.
+
+- **`blueprints` and `status`:** Read-only without consent. `blueprints` lists built-in templates (`brownfield-migration`, `multi-repo-epic`); `status` returns active and completed programs (filterable by `programId`).
+- **`plan`:** Validates a `blueprint` or custom `stages` array against policy and stores a pending `start_program` proposal in `space: "decision"` with a canonical digest.
+- **`start` and `cancel`:** Follow the same consent rule as `pass_dispatch` (permissive by default, or verified consent when `verifyConsent` is installed). `start` consumes the proposal, records the program, and wakes HQ; `cancel` marks an active or `waiting_human` program `cancelled` and supersedes its pending decisions.
+
 **Next:** [Check agent isolation](safety.md) · [Review configuration defaults](configuration.md#project-options)

@@ -21,6 +21,14 @@ import { createWorker, wakeScope } from "./worker.js"
 
 export { consentMessage, createSignedConsentVerifier } from "./approval.js"
 export { createGitHubBacklogBinding, preflightBacklogJob } from "./backlog.js"
+export {
+  advancePrograms,
+  expandProgramBlueprint,
+  listProgramBlueprints,
+  readConfinedStageManifest,
+  summarizeProgramPlan,
+  validateProgramSpec,
+} from "./programs.js"
 
 // Read-only by construction: the evidence reader refuses any command outside its allowlist.
 async function runForge(cmd, args) {

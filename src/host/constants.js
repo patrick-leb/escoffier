@@ -57,6 +57,7 @@ export const HEAD_TOOLS = Object.freeze([
   "pass_settings",
   "pass_recover",
   "pass_knowledge",
+  "pass_program",
 ])
 
 export const STATION_TOOLS = Object.freeze(["pass_report", "pass_progress", "pass_admin", "pass_escalate"])

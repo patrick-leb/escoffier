@@ -1,5 +1,6 @@
 import {
   ABOYEUR_AGENT_ID,
+  COMPOSITE_ID_RE,
   HEAD_AGENT_ID,
   GITHUB_SOURCE_RE,
   JIRA_SOURCE_RE,
@@ -7,6 +8,7 @@ import {
   MAX_INTAKE_ITEMS,
   MAX_REVISION_LEN,
   MAX_SUMMARY_LEN,
+  PROGRAM_SPACE,
   STATION_AGENT_ID,
   SUMMARY_PREVIEW_LEN,
   TERMINAL_OUTCOMES,
@@ -36,6 +38,13 @@ import { createRecoverTool } from "./recover-tool.js"
 import { createProgressTool } from "./progress-tool.js"
 import { createEscalateTool } from "./supervisor.js"
 import { createKnowledgeTool } from "./knowledge.js"
+import {
+  TERMINAL_PROGRAM_STATUSES,
+  expandProgramBlueprint,
+  listProgramBlueprints,
+  summarizeProgramPlan,
+  validateProgramSpec,
+} from "./programs.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
@@ -1269,10 +1278,493 @@ export async function registerTools({
     editor.add(createRegisterProjectTool({ ctx, state, now, kitchenHome, deps }))
 
     // pass_recover (Head Chef ONLY; ends or restarts one stuck node, or answers human decisions)
-    editor.add(createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }))
+    const recoverTool = createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller })
+    const origRecoverExecute = recoverTool.execute
+    recoverTool.execute = async (input, context) => {
+      if (
+        input?.action === "answer" &&
+        typeof input?.decisionId === "string" &&
+        input.decisionId.startsWith("prg:")
+      ) {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+        const answer = clampString(input?.answer, 1_000)
+        if (!hasExactKeys(input, ["action", "decisionId", "answer"]) || !COMPOSITE_ID_RE.test(input.decisionId) || !answer) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_recover_args" })
+        }
+        const snap = await pass.read()
+        const rec = findRecord(snap, "decision", input.decisionId)
+        if (!rec || !isPlainObject(rec.data)) {
+          return jsonContent({ ok: false, code: "missing", reason: "decision_not_found" })
+        }
+        if (rec.data.kind !== "human_decision") {
+          return jsonContent({ ok: false, code: "conflict", reason: "decision_not_human_decision" })
+        }
+        if (rec.data.profile !== state.policy.profile) {
+          return jsonContent({ ok: false, code: "denied", reason: "profile_mismatch" })
+        }
+        if (rec.data.status === "superseded") {
+          return jsonContent({ ok: false, code: "conflict", reason: "decision_superseded" })
+        }
+        if (rec.data.status !== "pending") {
+          return jsonContent({ ok: false, code: "conflict", reason: "decision_already_settled", status: rec.data.status })
+        }
+        const proposalId = `prop-ans-${now()}-${++proposalSeq}`
+        const targetStation = rec.data.stationId
+        const frozen = await freezeProposal({
+          pass,
+          now,
+          proposalId,
+          profile: state.policy.profile,
+          actor: context.agent,
+          sessionID: context.sessionID,
+          action: "answer_decision",
+          targets: typeof targetStation === "string" && targetStation ? [targetStation] : [state.policy.profile],
+          payload: { action: "answer", decisionId: input.decisionId, answer },
+          policyRev: state.policy.policyRev,
+          summary: `Answer human_decision ${input.decisionId}: ${answer}`,
+          ttlMs: deps.consentTtlMs,
+        })
+        if (!frozen.ok) return jsonContent(frozen)
+        const toolSource =
+          context?.messageID && context?.id
+            ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
+            : null
+        const consent = await requestAndVerifyConsent({
+          ctx,
+          pass,
+          state,
+          now,
+          proposalId: frozen.proposalId,
+          sessionID: context.sessionID,
+          actor: context.agent,
+          currentPolicyRev: state.policy.policyRev,
+          source: toolSource,
+          verifyConsent: deps.verifyConsent ?? null,
+          signal: context.signal,
+        })
+        if (!consent.ok) return jsonContent({ ok: false, code: consent.code, reason: consent.reason })
+
+        const freshSnap = await pass.read()
+        const cur = findRecord(freshSnap, "decision", input.decisionId)
+        if (!cur || cur.data?.status !== "pending") {
+          return jsonContent({ ok: false, code: "conflict", reason: "decision_answer_conflict" })
+        }
+        const ts = now()
+        const putRes = await pass.apply({
+          type: "put",
+          id: `decision:answer:${frozen.proposalId}`,
+          now: ts,
+          space: "decision",
+          key: input.decisionId,
+          version: cur.version,
+          data: {
+            ...cur.data,
+            answer,
+            status: "consumed",
+            consumedAt: ts,
+            settledAt: ts,
+          },
+        })
+        if (!putRes.ok) {
+          return jsonContent({ ok: false, code: putRes.code, reason: "decision_answer_conflict" })
+        }
+        void worker?.wake?.().catch?.(() => {})
+        return jsonContent({
+          ok: true,
+          action: "answer",
+          decisionId: input.decisionId,
+          status: "consumed",
+          answer,
+          consumedAt: ts,
+          settledAt: ts,
+        })
+      }
+      return origRecoverExecute(input, context)
+    }
+    editor.add(recoverTool)
 
     // pass_knowledge (Head Chef ONLY; list/correct/forget capped per-station knowledge)
     editor.add(createKnowledgeTool({ pass, state, now, assertHeadCaller }))
+
+    // pass_program (Head Chef ONLY; multi-stage programs across stations)
+    editor.add({
+      name: "pass_program",
+      description:
+        "Manage multi-stage declarative programs across stations: list blueprints, inspect status, plan a proposal, start a planned program, or cancel an active program.",
+      input: {
+        type: "object",
+        properties: {
+          action: { type: "string", enum: ["blueprints", "status", "plan", "start", "cancel"] },
+          programId: { type: "string" },
+          blueprint: { type: "string" },
+          station: { type: "string" },
+          stations: { type: "array", items: { type: "string" } },
+          title: { type: "string" },
+          stages: { type: "array", items: { type: "object", additionalProperties: true } },
+          proposalId: { type: "string" },
+          reason: { type: "string" },
+        },
+        required: ["action"],
+        additionalProperties: false,
+      },
+      options: { permission: "pass_program", codemode: false },
+      execute: async (input, context) => {
+        const auth = assertHeadCaller(context, state)
+        if (!auth.ok) return jsonContent(auth)
+
+        const policy = state.policy
+        const action = input?.action
+        const toolSource =
+          context?.messageID && context?.id
+            ? { type: "tool", messageID: String(context.messageID), id: String(context.id) }
+            : null
+
+        if (action === "blueprints") {
+          return jsonContent({ ok: true, blueprints: listProgramBlueprints() })
+        }
+
+        if (action === "status") {
+          if (input?.programId !== undefined && !isSafeId(input.programId)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_program_id" })
+          }
+          const snap = await pass.read()
+          const allPrograms = snap.records
+            .filter(
+              (r) =>
+                r.space === PROGRAM_SPACE &&
+                isPlainObject(r.data) &&
+                (r.data.profile == null || r.data.profile === policy.profile),
+            )
+            .map((r) => ({
+              id: r.key,
+              title: r.data.title ?? r.key,
+              blueprintId: r.data.blueprintId ?? null,
+              status: r.data.status,
+              currentStageIndex: r.data.currentStageIndex ?? 0,
+              stageCount: Array.isArray(r.data.stages) ? r.data.stages.length : 0,
+              stages: r.data.stages ?? [],
+              stageState: r.data.stageState ?? {},
+              error: r.data.error ?? null,
+              cancelReason: r.data.cancelReason ?? null,
+              createdAt: r.data.createdAt ?? null,
+              updatedAt: r.data.updatedAt ?? null,
+              completedAt: r.data.completedAt ?? null,
+            }))
+          if (input?.programId) {
+            const match = allPrograms.find((p) => p.id === input.programId)
+            if (!match) return jsonContent({ ok: false, code: "missing", reason: "program_not_found" })
+            return jsonContent({ ok: true, program: match, programs: [match] })
+          }
+          return jsonContent({ ok: true, programs: allPrograms })
+        }
+
+        if (action === "plan") {
+          const programId = input?.programId ?? `prg-${now()}-${++proposalSeq}`
+          if (!isSafeId(programId)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_program_id" })
+          }
+
+          let spec = null
+          if (typeof input?.blueprint === "string") {
+            const defaultStation =
+              input.station ??
+              (Array.isArray(input.stations) && input.stations.length > 0
+                ? input.stations[0]
+                : policy.stationsById.size === 1
+                  ? [...policy.stationsById.keys()][0]
+                  : null)
+            const expanded = expandProgramBlueprint({
+              blueprintId: input.blueprint,
+              programId,
+              stationId: defaultStation,
+              stations: input.stations,
+              title: input.title,
+            })
+            if (!expanded.ok) {
+              return jsonContent({ ok: false, code: "invalid", reason: expanded.reason })
+            }
+            spec = expanded.spec
+          } else if (Array.isArray(input?.stages)) {
+            spec = {
+              id: programId,
+              title: typeof input.title === "string" && input.title.trim() ? input.title.trim() : programId,
+              stages: input.stages,
+            }
+          } else {
+            return jsonContent({ ok: false, code: "invalid", reason: "missing_blueprint_or_stages" })
+          }
+
+          const check = validateProgramSpec({ spec, policy })
+          if (!check.ok) {
+            return jsonContent({ ok: false, code: "invalid", ...check })
+          }
+
+          const snap = await pass.read()
+          const existing = findRecord(snap, PROGRAM_SPACE, spec.id)
+          if (existing && isPlainObject(existing.data) && !TERMINAL_PROGRAM_STATUSES.has(existing.data.status)) {
+            return jsonContent({ ok: false, code: "conflict", reason: "program_already_exists", status: existing.data.status })
+          }
+
+          const targets = [
+            ...new Set(
+              spec.stages.flatMap((s) => (s.station ? [s.station] : Array.isArray(s.stations) ? s.stations : [])),
+            ),
+          ]
+          const summary = summarizeProgramPlan(spec)
+          const proposalId = `prop-prog-${spec.id}-${now()}-${++proposalSeq}`
+          const frozen = await freezeProposal({
+            pass,
+            now,
+            proposalId,
+            profile: policy.profile,
+            actor: context.agent,
+            sessionID: context.sessionID,
+            action: "start_program",
+            targets,
+            payload: { spec },
+            policyRev: policy.policyRev,
+            summary,
+            ttlMs: deps.consentTtlMs,
+          })
+          if (!frozen.ok) return jsonContent(frozen)
+
+          return jsonContent({
+            ok: true,
+            proposalId: frozen.proposalId,
+            digest: frozen.digest,
+            programId: spec.id,
+            summary,
+            stages: spec.stages.map((s) => ({
+              id: s.id,
+              kind: s.kind,
+              ...(s.station ? { station: s.station } : {}),
+              ...(s.stations ? { stations: s.stations } : {}),
+            })),
+            expiresAt: frozen.proposal.expiresAt,
+            nextAction: `Present program plan and digest to Executive Chef, then call pass_program({ action: "start", proposalId: "${frozen.proposalId}" }).`,
+          })
+        }
+
+        if (action === "start") {
+          const proposalId = input?.proposalId
+          if (!isSafeProposalId(proposalId)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_proposal_id" })
+          }
+
+          const consent = await requestAndVerifyConsent({
+            ctx,
+            pass,
+            state,
+            now,
+            proposalId,
+            sessionID: context.sessionID,
+            actor: context.agent,
+            currentPolicyRev: policy.policyRev,
+            source: toolSource,
+            verifyConsent: deps.verifyConsent ?? null,
+            signal: context.signal,
+          })
+          if (!consent.ok) {
+            return jsonContent({ ok: false, code: consent.code, reason: consent.reason })
+          }
+
+          if (consent.proposal.action !== "start_program" || !consent.proposal.payload?.spec) {
+            return jsonContent({ ok: false, code: "invalid", reason: "proposal_action_mismatch" })
+          }
+
+          const spec = consent.proposal.payload.spec
+          const check = validateProgramSpec({ spec, policy })
+          if (!check.ok) {
+            return jsonContent({ ok: false, code: "invalid", ...check })
+          }
+
+          const snap = await pass.read()
+          const existing = findRecord(snap, PROGRAM_SPACE, spec.id)
+          if (existing && isPlainObject(existing.data) && !TERMINAL_PROGRAM_STATUSES.has(existing.data.status)) {
+            return jsonContent({ ok: false, code: "conflict", reason: "program_already_exists", status: existing.data.status })
+          }
+
+          const ts = now()
+          const putRes = await pass.apply({
+            type: "put",
+            id: `program:start:${spec.id}:${ts}`,
+            now: ts,
+            space: PROGRAM_SPACE,
+            key: spec.id,
+            version: existing?.version ?? 0,
+            data: {
+              id: spec.id,
+              title: spec.title ?? spec.id,
+              blueprintId: spec.blueprintId ?? null,
+              profile: policy.profile,
+              status: "running",
+              currentStageIndex: 0,
+              stages: spec.stages,
+              stageState: {},
+              originSessionID: context.sessionID,
+              originActor: context.agent,
+              originRoot: policy.canonicalDir,
+              proposalId,
+              createdAt: ts,
+              updatedAt: ts,
+            },
+          })
+          if (!putRes.ok) {
+            return jsonContent({ ok: false, code: putRes.code, reason: "program_start_failed" })
+          }
+
+          await recordOrderOrigin({
+            pass,
+            now,
+            orderId: `program:${spec.id}`,
+            sessionID: context.sessionID,
+            root: policy.canonicalDir,
+            profile: policy.profile,
+            actor: context.agent,
+            proposalId,
+          }).catch(() => {})
+
+          void worker?.wake?.().catch?.(() => {})
+          return jsonContent({
+            ok: true,
+            programId: spec.id,
+            proposalId,
+            digest: consent.digest,
+            status: "running",
+            stageCount: spec.stages.length,
+            nextAction: `Program started; check progress with pass_program({ action: "status", programId: "${spec.id}" }).`,
+          })
+        }
+
+        if (action === "cancel") {
+          const programId = input?.programId
+          if (!isSafeId(programId)) {
+            return jsonContent({ ok: false, code: "invalid", reason: "invalid_program_id" })
+          }
+          const reason =
+            typeof input?.reason === "string" && input.reason.trim()
+              ? clampString(input.reason.trim(), 1_000)
+              : "cancelled_by_head"
+
+          const snap = await pass.read()
+          const existing = findRecord(snap, PROGRAM_SPACE, programId)
+          if (!existing || !isPlainObject(existing.data) || (existing.data.profile != null && existing.data.profile !== policy.profile)) {
+            return jsonContent({ ok: false, code: "missing", reason: "program_not_found" })
+          }
+          if (TERMINAL_PROGRAM_STATUSES.has(existing.data.status)) {
+            return jsonContent({ ok: false, code: "conflict", reason: "program_already_terminal", status: existing.data.status })
+          }
+
+          const proposalId = `prop-prog-cancel-${programId}-${now()}-${++proposalSeq}`
+          const frozen = await freezeProposal({
+            pass,
+            now,
+            proposalId,
+            profile: policy.profile,
+            actor: context.agent,
+            sessionID: context.sessionID,
+            action: "cancel_program",
+            targets: [programId],
+            payload: { programId, reason },
+            policyRev: policy.policyRev,
+            summary: `Cancel program ${programId}: ${reason}`,
+            ttlMs: deps.consentTtlMs,
+          })
+          if (!frozen.ok) return jsonContent(frozen)
+
+          const consent = await requestAndVerifyConsent({
+            ctx,
+            pass,
+            state,
+            now,
+            proposalId: frozen.proposalId,
+            sessionID: context.sessionID,
+            actor: context.agent,
+            currentPolicyRev: policy.policyRev,
+            source: toolSource,
+            verifyConsent: deps.verifyConsent ?? null,
+            signal: context.signal,
+          })
+          if (!consent.ok) {
+            return jsonContent({ ok: false, code: consent.code, reason: consent.reason })
+          }
+
+          const freshSnap = await pass.read()
+          const current = findRecord(freshSnap, PROGRAM_SPACE, programId)
+          if (!current || !isPlainObject(current.data)) {
+            return jsonContent({ ok: false, code: "missing", reason: "program_not_found" })
+          }
+          if (TERMINAL_PROGRAM_STATUSES.has(current.data.status)) {
+            return jsonContent({ ok: false, code: "conflict", reason: "program_already_terminal", status: current.data.status })
+          }
+
+          const ts = now()
+          const putRes = await pass.apply({
+            type: "put",
+            id: `program:cancel:${programId}:${ts}`,
+            now: ts,
+            space: PROGRAM_SPACE,
+            key: programId,
+            version: current.version,
+            data: {
+              ...current.data,
+              status: "cancelled",
+              cancelReason: reason,
+              cancelledAt: ts,
+              updatedAt: ts,
+            },
+          })
+          if (!putRes.ok) {
+            return jsonContent({ ok: false, code: putRes.code, reason: "program_cancel_failed" })
+          }
+
+          // Mark any pending human_decision records for this program as superseded
+          for (const rec of freshSnap.records) {
+            if (
+              rec.space === "decision" &&
+              rec.data?.kind === "human_decision" &&
+              rec.data?.programId === programId &&
+              rec.data?.status === "pending"
+            ) {
+              await pass.apply({
+                type: "put",
+                id: `program:cancel-dec:${rec.key}:${ts}`,
+                now: ts,
+                space: "decision",
+                key: rec.key,
+                version: rec.version,
+                data: {
+                  ...rec.data,
+                  status: "superseded",
+                  supersededReason: "program_cancelled",
+                  settledAt: ts,
+                },
+              }).catch(() => {})
+            }
+          }
+
+          await enqueueNotifyEvent({
+            pass,
+            now,
+            eventKey: `program:${programId}:v${putRes.value.version}:cancelled`,
+            orderId: `program:${programId}`,
+            kind: "program_cancelled",
+            reason,
+            orderComplete: true,
+          }).catch(() => {})
+
+          return jsonContent({
+            ok: true,
+            programId,
+            status: "cancelled",
+            cancelReason: reason,
+          })
+        }
+
+        return jsonContent({ ok: false, code: "invalid", reason: "unknown_program_action" })
+      },
+    })
 
     // pass_escalate (bound station/supervisor or Head Chef; opens pending human_decision)
     editor.add(createEscalateTool({ pass, state, now }))
