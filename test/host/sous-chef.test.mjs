@@ -1512,7 +1512,14 @@ test("real exclusive locks and rowid-shadowing schemas fail closed for both sens
   const opts = { opencodeDbPath: file }
   assert.equal(detectSubagentErrors(opts).reason, "db_locked")
   assert.equal(detectToolRefusals(opts).opencodeUnavailable, true)
-  db.exec("ROLLBACK; ALTER TABLE session_message ADD COLUMN _rowid_ TEXT; ALTER TABLE session_part ADD COLUMN _rowid_ TEXT")
+  // Newer SQLite rejects rowid aliases in ALTER TABLE ADD COLUMN.
+  db.exec(`
+    ROLLBACK;
+    DROP TABLE session_message;
+    DROP TABLE session_part;
+    CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT, _rowid_ TEXT);
+    CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, type TEXT, time_created INTEGER, data TEXT, _rowid_ TEXT);
+  `)
   assert.equal(detectSubagentErrors(opts).reason, "invalid_schema")
   assert.equal(detectToolRefusals(opts).opencodeUnavailable, true)
 })
