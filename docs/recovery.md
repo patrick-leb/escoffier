@@ -130,6 +130,8 @@ If a pull request (including a squash merge where `mergeSha !== head`) was merge
 3. From the bound `chef-de-partie` session, call `pass_report` with `outcome: "done"` and the exact `{ forge, repo, number, base, head }` ref. An exact repeat of an already-accepted checkpoint or terminal report returns `{ ok: true, idempotent: true }`; any mismatched field is refused with `conflict`.
 4. After `pass_report` accepts `done`, run `worktree.mjs cleanup --final-state MERGED` (set `OPENCODE_KITCHEN_HOME` if using a non-default kitchen home). The next worker tick releases the slot once positive absence checks pass.
 
+If cleanup already archived the ticket, retry step 3 without recreating the active entry. The host checks [archived review evidence](tools.md#let-a-station-land-its-own-changes) only after the forge confirms the merge. Missing or ambiguous evidence still blocks delivery.
+
 Do not fabricate approvals or bypass verification: missing review, stale `headSha`, red CI (when required), unapproved sensitive paths, truncated forge evidence (`complete: false`), missing `mergeSha`, or `ESCALATED`/`CANCELLED` board state still refuse with `delivery_not_verified` and keep downstream `after` nodes waiting.
 
 Orders dispatched before write-once landing binding (`space: "landing"`) have no bound record and fail closed to `pull-request`, so `pass_report(done)` never returns `ready_to_land` for them.
