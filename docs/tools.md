@@ -200,7 +200,7 @@ It follows the same rule as dispatch: no separate prompt by default, and indepen
 
 ## Manage kitchen settings
 
-**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `instructions` (extra standing instructions of up to 8,000 characters, added after the built-in prompt of `cooks`, `cook-coder`, `cook-fixer`, `cook-reviewer`, `chef-de-partie` or `explore`; `null` removes them; Head cannot be changed), `policy` (`mode`, `memory`), `rail`, `compaction`, `sousChef` ([station that repairs the kitchen](sous-chef.md), or `null`), `backlog` ([pick up tickets on a schedule](backlog-scheduler.md#turn-it-on)), `catalog`, `jobs`, `station` (`{id, patch}`, see [station rules](#give-a-station-its-own-rules)) and `activate` ([turn stations on](#turn-a-station-on)). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent. Model, instruction and backlog changes also reach every project already loaded in this server, without a restart.
+**`pass_settings`** accepts `{"action":"get"}` (read-only, no consent required) or `{"action":"apply","changes":{...}}` (no separate prompt by default; verified consent when `verifyConsent` is installed). Supported `changes` scopes: `models` (validated `providerID/modelID[#variant]` overrides stored in owner-only `settings.json`), `instructions` (extra standing instructions of up to 8,000 characters, added after the built-in prompt of `cooks`, `cook-coder`, `cook-fixer`, `cook-reviewer`, `chef-de-partie` or `explore`; `null` removes them; Head cannot be changed), `policy` (`mode`, `memory`), `rail`, `compaction`, `sousChef` ([station that repairs the kitchen](sous-chef.md), or `null`), `backlog` ([pick up tickets on a schedule](backlog-scheduler.md#turn-it-on), including `maxConcurrent` 1–16 capped by `maxConcurrentWorktrees`), `catalog`, `jobs`, `station` (`{id, patch}`, see [station rules](#give-a-station-its-own-rules)) and `activate` ([turn stations on](#turn-a-station-on)). Writes are atomic (`0600`) and reload `state.policy` so `policyRev` stays coherent. Model, instruction and backlog changes also reach every project already loaded in this server, without a restart.
 
 ## Report to the station or Head
 
@@ -229,7 +229,7 @@ For an admin order, `outcome` is `done` or `failed` and `ref` is `null`. The evi
 | `withdraw` | `true` drops a receipt that was a mistake, such as a wrong number. Only with its number or title, and only if nothing exists on GitHub for it or this order wrote nothing to it. It stays listed as withdrawn. |
 | `state` | `open` or `closed`; needs a `number` and `allow: ["close"]` |
 | `milestone` | Issues: the exact title of a milestone, `null` to remove it |
-| `labels`, `assignees`, `blockedBy` | Issues: the whole list. `blockedBy` holds issue numbers in the same repository. |
+| `labels`, `assignees`, `blockedBy` | Issues: the whole list. `blockedBy` accepts same-repo issue numbers (`42`) or cross-repo references (`"owner/repo#42"`) for registered sibling stations. |
 | `dueOn` | Milestones: `YYYY-MM-DD`, or `null` |
 
 The host builds every GitHub request itself, reads each item back, and answers with `counts` and `items`. An empty list shows the receipts so far. There is no field for a repository, a URL or a command.
@@ -259,10 +259,14 @@ All fields are required. Use the assigned `jobId`, exact `runId` (1–160 ASCII 
 
 ## Manage multi-stage programs
 
-**`pass_program`** lets Head Chef inspect, plan, start, and cancel declarative multi-stage programs (`space: "program"`). Closed input fields: `action` (`"blueprints"`, `"status"`, `"plan"`, `"start"`, `"cancel"`), `programId`, `blueprint`, `station`, `stations`, `title`, `stages`, `proposalId`, and `reason`.
+**`pass_program`** lets Head Chef inspect, plan, start, and cancel declarative [multi-stage programs](programs.md) (`space: "program"`). Closed input fields: `action` (`"blueprints"`, `"status"`, `"plan"`, `"start"`, `"cancel"`), `programId`, `blueprint`, `station`, `stations`, `title`, `stages`, `proposalId`, and `reason`.
 
 - **`blueprints` and `status`:** Read-only without consent. `blueprints` lists built-in templates (`brownfield-migration`, `multi-repo-epic`); `status` returns active and completed programs (filterable by `programId`).
-- **`plan`:** Validates a `blueprint` or custom `stages` array against policy and stores a pending `start_program` proposal in `space: "decision"` with a canonical digest.
+- **`plan`:** Validates a `blueprint` or custom `stages` array against policy (confined stage manifests, registered stations, and profile rules) and stores a pending `start_program` proposal in `space: "decision"` with a canonical digest.
 - **`start` and `cancel`:** Follow the same consent rule as `pass_dispatch` (permissive by default, or verified consent when `verifyConsent` is installed). `start` consumes the proposal, records the program, and wakes HQ; `cancel` marks an active or `waiting_human` program `cancelled` and supersedes its pending decisions.
+
+```json
+{"action":"plan","programId":"mig-1","blueprint":"brownfield-migration","station":"harbor-lights"}
+```
 
 **Next:** [Check agent isolation](safety.md) · [Review configuration defaults](configuration.md#project-options)
