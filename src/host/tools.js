@@ -154,7 +154,7 @@ export async function verifyDelivery({
   const evidence = {
     review: proof,
     // A stale reported head blocks delivery, not recognition that this PR has landed.
-    landed: observed.state === "merged" && Boolean(observed.mergeSha) &&
+    landed: observed.state === "merged" &&
       FORGE_REF_KEYS.every(k => k === "head" || observed[k] === ref[k]),
     observedHead: observed.head,
     observedState: observed.state,
@@ -164,7 +164,7 @@ export async function verifyDelivery({
     ...(observed.state === "merged"
       ? {
           mergeSha: observed.mergeSha,
-          mergeKind: observed.mergeSha === observed.head ? "fast-forward" : "merge-or-squash",
+          mergeKind: !observed.mergeSha ? null : observed.mergeSha === observed.head ? "fast-forward" : "merge-or-squash",
         }
       : {}),
   }
@@ -2284,7 +2284,9 @@ export async function registerTools({
             })
             evidence = verification.evidence
             const reconciled = verification.reconciled
-            if (existingData?.outcome === RECONCILE && (!evidence?.landed || evidence.mergeSha !== existingData.evidence.mergeSha)) {
+            // A missing receipt can arrive later. Never switch heads or replace a known receipt.
+            if (existingData?.outcome === RECONCILE && (!evidence?.landed || evidence.observedHead !== existingData.ref.head ||
+                (existingData.evidence.mergeSha != null && evidence.mergeSha !== existingData.evidence.mergeSha))) {
               return jsonContent({ ok: false, code: "blocked", reason: RECONCILE, nextAction: existingData.summary })
             }
             if (!verification.ok) {

@@ -448,6 +448,38 @@ test("legacy pre-binding order without landing record fails closed to pull-reque
   )
 })
 
+test("confirmed merge without receipt holds immediately until the matching receipt arrives", async t => {
+  const k = await setupKitchen(t)
+  const orderId = "receipt"
+  const plan = await k.headCall("pass_plan", { product: "Shop", areas: ["main"], orderId, mode: "build", brief: "Fix tablet" })
+  assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+  await k.shopWorker.tick()
+  const { sessionID } = k.shopCtx.__test.prompts.at(-1)
+  await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  const report = (outcome = "done", ref = k.ref) => k.report("dispatch:receipt:n1", sessionID, outcome, "Report", ref)
+  const merged = { state: "merged", mergeable: false, mergeSha: null }
+  k.setPr(merged)
+  const refused = await report()
+  assert.equal(refused.ok, false)
+  assert.equal(refused.reconciliation, "landed-reconciliation")
+  assert.deepEqual(refused.reconcile.reasons, ["missing-merge-receipt"])
+  await k.restart()
+  assert.equal((await report("failed", null)).reason, "landed-reconciliation")
+  const retry = await k.headCall("pass_recover", { orderId, nodeId: "n1", action: "retry", reason: "missing receipt" })
+  assert.equal(retry.reason, "landed-reconciliation")
+  k.setPr({ ...merged, head: "b".repeat(40) })
+  assert.equal((await report()).reason, "landed-reconciliation")
+  const mergeSha = "c".repeat(40)
+  k.setPr({ ...merged, mergeSha, ci: "failed" })
+  assert.deepEqual((await report()).reconcile.reasons, ["ci-not-passed:failed"])
+  k.setPr({ ...merged, mergeSha: "d".repeat(40) })
+  assert.equal((await report()).reason, "landed-reconciliation")
+  k.setPr({ ...merged, mergeSha })
+  const accepted = await report()
+  assert.equal(accepted.ok, true)
+  assert.equal(accepted.reconciliation.mergeSha, mergeSha)
+})
+
 test("externally merged squash PR requires strict verification and only then unlocks downstream node", async (t) => {
   const k = await setupKitchen(t, { landing: "pull-request" })
   const order = {
@@ -465,7 +497,6 @@ test("externally merged squash PR requires strict verification and only then unl
   const merged = { state: "merged", mergeSha: squashSha, mergeable: false }
 
   const refusedCases = [
-    ["missing mergeSha", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, mergeSha: null }) }],
     ["wrong base", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, base: "develop" }) }],
     ["wrong repo", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, repo: "other/shop" }) }],
     ["wrong head", () => { k.writeBoard("ext1", "n1"); k.setPr(merged) }, { ...k.ref, head: "b".repeat(40) }],

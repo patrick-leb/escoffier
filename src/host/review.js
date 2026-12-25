@@ -9,6 +9,16 @@ export const REVIEW_FORMAT = [
 
 const rejected = reason => ({ ok: false, reason })
 
+// Match decisions, not incidental prose such as "the regression test used to fail".
+function contradictsPass(line) {
+  const plain = line.replace(/[*`~]/g, "").replace(/(?<!\w)_+|_+(?!\w)/g, "")
+    .replace(/^[\s>#|+-]*(?:\d+[.)]\s*)?(?:\[[ x]\]\s*)?/i, "").trim()
+  const negative = /^(?:FAIL(?:ED)?|REJECT(?:ED)?|BLOCK(?:ED)?|REQUEST[ _-]CHANGES|CHANGES[ _-]REQUESTED|NOT APPROVED)\b/i
+  const decision = /\b(?:decision|recommendation|review outcome|review result)\s*(?:[:=–—-]|\bis\b)\s*(.*)/i.exec(plain)
+  if (decision && negative.test(decision[1])) return true
+  return negative.test(plain) && !/^failed tests?\s*:\s*0\b/i.test(plain)
+}
+
 // Read durable V2 sessions, not the parent's transcript, board or a cached PASS.
 // Re-read on every check: a later review can revoke preflight approval.
 export async function reviewerEvidence({ ctx, records, order, node, task, profile, root, head, now }) {
@@ -58,7 +68,7 @@ export async function reviewerEvidence({ ctx, records, order, node, task, profil
       return rejected("review-not-completed")
     const text = final.content.filter(p => p.type === "text").map(p => p.text).join("").trim()
     if (!/^VERDICT: PASS\r?\n/.test(text) || (text.match(/\bverdict\b/gi) ?? []).length !== 1 ||
-        /\bCHANGES[ _-]REQUESTED\b|^\s*(?:\*{1,2})?(?:FAIL(?:ED)?|REJECT(?:ED)?|BLOCKED)\b/im.test(text))
+        /\bCHANGES[ _-]REQUESTED\b/i.test(text) || text.split(/\r?\n/).some(contradictsPass))
       return rejected("review-not-unambiguous-pass")
     const sha = /^VERDICT: PASS\r?\nREVIEWED_HEAD: ([a-f0-9]{40}|[a-f0-9]{64})(?:\r?\n|$)/.exec(text)?.[1]
     if (!sha || (text.match(/\breviewed_head\b/gi) ?? []).length !== 1) return rejected("review-full-head-required")

@@ -44,6 +44,21 @@ test("only the final successful current child can attest to the exact reviewed h
   }
 })
 
+test("reject contradictory Markdown decisions but allow test descriptions", async () => {
+  const ctx = createFakeCtx({ directory: "/shop" })
+  const { final } = await reviewHead(ctx, parentID, head, 200)
+  const header = final.content[0].text
+  for (const line of [
+    "- **FAIL**: acceptance criteria not met.", "Final decision: REJECTED", "* **Decision:** `BLOCKED`",
+    "1. __FAILED__: not ready", "### Review outcome — REQUEST_CHANGES", "> - **Reject**", "- _FAIL_: not ready",
+  ]) {
+    final.content[0].text = `${header}\n\n${line}`
+    assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-not-unambiguous-pass", line)
+  }
+  final.content[0].text = `${header}\n\n- Tests: 20 passed, 0 failed.\nFailed tests: 0\nThe test used to fail on rejected input.`
+  assert.equal((await reviewerEvidence({ ...request, ctx })).ok, true)
+})
+
 test("a newer reviewer on another page revokes PASS; API errors fail closed", async () => {
   const ctx = createFakeCtx({ directory: "/shop" })
   const first = await reviewHead(ctx, parentID, head, 200)
