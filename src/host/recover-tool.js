@@ -108,6 +108,34 @@ async function stopCook(ctx, snap, task) {
   return { ok: true, rebind: boundTo(snap, task.target, task.payload.orderId, task.payload.nodeId)?.sessionID === sessionID }
 }
 
+// Parking an in-flight attempt needs the same stop proof and revision fence as
+// cancel, but must not mark a user cancellation or settle any open question.
+export async function parkAttempt({ ctx, pass, worker, task, marker }) {
+  const { orderId, nodeId } = task.payload
+  const snap = await pass.read()
+  const current = snap.tasks.find(t => t.id === task.id)
+  if (current?.state !== task.state) return false
+  const { id, now } = marker
+  const commands = [{ ...marker, rev: snap.rev }]
+  if (task.state !== "failed") {
+    if (TERMINAL_OUTCOMES.has(findRecord(snap, "delivery", task.id)?.data?.outcome)) return false
+    const stopped = await stopCook(ctx, snap, current)
+    if (!stopped.ok) return false
+    if (stopped.rebind) {
+      const key = resolveBindingKey(snap, task.target, orderId, nodeId)
+      const binding = findRecord(snap, "binding", key)
+      commands.push({ type: "put", id: `unbind:${id}`, now, space: "binding", key, version: binding.version,
+        data: { ...binding.data, status: "unbound", sessionID: null } })
+    }
+    commands.push({ type: task.state === "sent" ? "finish" : "resolve", id: `stop:${id}`, now,
+      taskId: task.id, state: "failed", result: { ...current.result, reason: marker.data.parkReason } })
+  }
+  const saved = await pass.apply({ type: "batch", id: `park:${id}`, now, commands })
+  if (!saved.ok) return false
+  await worker.releaseNode({ orderId, nodeId })
+  return true
+}
+
 /** A missing or switched bound session blocks every later dispatch of its order. Let the order bind a new one. */
 async function bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId = null) {
   const binding = boundTo(snap, stationReg.id, orderId, nodeId)

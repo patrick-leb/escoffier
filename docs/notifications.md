@@ -53,9 +53,9 @@ On OpenCode V2 hosts that expose `ctx.session.synthetic`, Escoffier calls:
 - `delivery`: `"queue"` (waits until the agent finishes its current turn).
 - `description`: short transcript label.
 - `metadata`: non-model-visible `{ escoffierNotificationId, escoffierProfile, orderId, nodeId, taskId, kind }`.
-- `resume`: `true` (wakes an idle Head Chef session).
+- `resume`: `false` for failed reports, parking notices and uncategorized questions. A `recovery_parked` notice uses `parked:<taskId>` to prevent repeats across ticks and restarts. Security and product-purpose questions use `true` to wake Head Chef.
 
-On older hosts without `ctx.session.synthetic`, Escoffier falls back to `ctx.session.prompt({ sessionID, text, delivery: "queue", metadata })`.
+On older hosts without `ctx.session.synthetic`, passive notices never prompt. For other events Escoffier falls back to `ctx.session.prompt({ sessionID, text, delivery: "queue", metadata })`.
 
 **Known limitations:**
 

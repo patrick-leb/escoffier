@@ -152,7 +152,7 @@
       can: [
         "Keep one persistent supervisor:<stationId> session (zero WIP slots) alongside per-order cook sessions.",
         "Consolidate station knowledge on pre-compaction hooks into one capped, secret-scrubbed record.",
-        "Run cheapest-first autonomous follow-through (2 nudges → supervisor → 3 recovers → pass_escalate) and non-forcing cleanup."
+        "Run cheapest-first autonomous follow-through (2 nudges → supervisor → up to 3 retries → park without interrupting you) and non-forcing cleanup."
       ],
       cannot: [
         "Not installed automatically by the Escoffier plugin—requires separate chef-de-partie setup and a reviewed permission model.",
@@ -339,7 +339,7 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
           { label: "Explore cook inspecting demo", state: "active" },
           { label: "Report verified & slot released", state: "pending" }
         ],
-        note: "If anything fails, it stays in Cooking while holding a slot or active siblings, then moves to Orders (failed, needs you) once unheld—never hidden in Served."
+        note: "If anything fails, it stays in Cooking while holding a slot or active siblings, then moves to Orders (failed or parked) once unheld—never hidden in Served."
       }
     },
     {

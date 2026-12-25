@@ -36,3 +36,6 @@ export function obsoleteReason(data, node, task, dismissal) {
   }
   return null
 }
+
+export const decisionCategory = data => ["security", "product-purpose"].includes(data.category)
+  ? data.category : "uncategorized"

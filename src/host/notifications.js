@@ -1,3 +1,5 @@
+import { parkedAttempts } from "../pass/failures.js"
+import { decisionCategory } from "../pass/decisions.js"
 import {
   FORGE_REPO_RE,
   HEAD_AGENT_ID,
@@ -265,6 +267,7 @@ export function buildNotificationEvents(snapshot, policy) {
     }
   }
 
+  const parked = parkedAttempts(snapshot.records)
   const eventsByKey = new Map()
 
   // 1. Station tasks: terminal outcomes (`done` / `failed`) and `uncertain` dispatches
@@ -369,6 +372,15 @@ export function buildNotificationEvents(snapshot, policy) {
     }
   }
 
+  // Replace the projected failure, including early reports. Keep a durable
+  // attempt-specific key so a restart cannot repeat a parking notice.
+  for (const [key, event] of [...eventsByKey]) {
+    if (event.outcome !== "failed" || !parked.has(event.taskId)) continue
+    eventsByKey.delete(key)
+    const eventKey = `parked:${event.taskId}`
+    eventsByKey.set(eventKey, { ...event, eventKey, kind: "recovery_parked", reason: parked.get(event.taskId) })
+  }
+
   // 3. Pending async `decision` records explicitly marked for origin notification
   for (const r of snapshot.records) {
     if (r.space !== "decision" || r.data?.status !== "pending") continue
@@ -399,6 +411,7 @@ export function buildNotificationEvents(snapshot, policy) {
     eventsByKey.set(eventKey, {
       eventKey,
       decisionId: r.key,
+      category: decisionCategory(d),
       kind: safeKeyPart(d.kind ?? "human_decision", 64),
       orderId: typeof d.orderId === "string" ? d.orderId : origin.orderId ?? null,
       nodeId: typeof d.nodeId === "string" ? d.nodeId : null,
@@ -433,6 +446,10 @@ export function formatNotificationText(event) {
   if (event.mode) lines.push(`mode: ${event.mode}`)
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
+  if (event.kind === "recovery_parked") {
+    lines.push("Parked. No response needed. Do not restart automatically.")
+    return lines.join("\n")
+  }
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
     lines.push(`answer: ${event.answer}`)
     if (event.taskId) lines.push(`Report checkpoints and final outcome on taskId: ${event.taskId}.`)
@@ -440,6 +457,7 @@ export function formatNotificationText(event) {
     return lines.join("\n")
   }
   if (event.kind === "human_decision" && event.recipient !== SUPERVISOR_RECIPIENT && event.recipient !== ORDER_RECIPIENT) {
+    lines.push(`category: ${decisionCategory(event)}`)
     if (event.decisionId) lines.push(`decisionId: ${event.decisionId}`)
     if (event.question) lines.push(`question: ${clampString(event.question, 400)}`)
     if (Array.isArray(event.options) && event.options.length > 0) {
@@ -450,6 +468,7 @@ export function formatNotificationText(event) {
         lines.push(`- ${opt.label}${recTag}${desc}`)
       }
     }
+    if (decisionCategory(event) === "uncategorized") return lines.join("\n")
     lines.push(
       `Use the native question tool to ask the Executive Chef (put the recommended option first plus 2 other options), then call pass_recover({ action: "answer", decisionId: "${event.decisionId ?? ""}", answer }) with their choice.`,
     )
@@ -763,7 +782,9 @@ async function drainNotifications({
       continue
     }
 
-    const hasPrompt = typeof ctx?.session?.prompt === "function"
+    const passive = event.kind === "recovery_parked" || event.kind === "task_terminal" && event.outcome === "failed" ||
+      event.kind === "human_decision" && event.category === "uncategorized"
+    const hasPrompt = !passive && typeof ctx?.session?.prompt === "function"
     if (!useSynthetic && !hasPrompt) {
       await persistNotify(existing, event, {
         status: "failed",
@@ -818,7 +839,7 @@ async function drainNotifications({
           description: formatNotificationDescription(event),
           metadata,
           delivery: "queue",
-          resume: true,
+          resume: !passive,
         })
       } else {
         // Fallback for older hosts without `ctx.session.synthetic`: lacks server-side `id`

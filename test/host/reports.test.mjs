@@ -9,7 +9,7 @@ import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
 import { createDemoManifest, createFakeCtx, makeTempSandbox, writePrivatePolicy, writeStationManifest } from "./helpers.mjs"
 
-test("reports are refused when too long, survive every finish path at maximum size, and read back whole", async () => {
+for (const outcome of ["done", "failed"]) test(`${outcome} reports are refused when too long, survive every finish path at maximum size, and read back whole`, async () => {
   const sb = makeTempSandbox("escoffier-reports-")
   let pass, cleanup
   try {
@@ -29,7 +29,7 @@ test("reports are refused when too long, survive every finish path at maximum si
     // The largest ref the tool accepts travels with the largest summary.
     const ref = { forge: "github", repo: "\u0001".repeat(200), number: 1, base: "\u0001".repeat(128), head: "a".repeat(64) }
     const report = (sessionID, taskId, summary) => ctx.__test.invokeTool(
-      "pass_report", { taskId, outcome: "done", summary, ref }, { agent: "chef-de-partie", sessionID })
+      "pass_report", { taskId, summary, ref, ...(outcome === "done" ? { outcome } : { outcome, noRetryReason: "external" }) }, { agent: "chef-de-partie", sessionID })
 
     const biggest = {
       n1: "漢".repeat(MAX_SUMMARY_LEN), // finished normally
@@ -65,7 +65,8 @@ test("reports are refused when too long, survive every finish path at maximum si
     const snap = await pass.read()
     for (const [id, text] of Object.entries(biggest)) {
       const task = snap.tasks.find((x) => x.id === `dispatch:o1:${id}`)
-      assert.equal(task.state, "done", id)
+      assert.equal(task.state, outcome, id)
+      if (outcome === "failed") assert.equal(task.result.noRetryReason, "external")
       assert.equal(task.result.summary, text.toWellFormed(), id)
     }
 
