@@ -39,7 +39,7 @@ import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, cr
 import { isDismissed } from "../rail/progress.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
 import { matchesRepo } from "./providers.js"
-import { bindingKey } from "../pass/validate.js"
+import { bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
@@ -1553,7 +1553,10 @@ export async function registerTools({
         }
 
         // Strict bound-station verification + live root session revalidation
-        const binding = findRecord(snap, "binding", bindingKey(stationId, task.payload?.orderId))
+        const order = snap.orders.find((o) => o.id === task.payload?.orderId)
+        const orderNode = order?.nodes.find((n) => n.id === task.payload?.nodeId)
+        const bKey = order && orderNode ? nodeBindingKey(order, orderNode) : bindingKey(stationId, task.payload?.orderId)
+        const binding = findRecord(snap, "binding", bKey)
         if (
           !binding?.data ||
           binding.data.status !== "ready" ||
@@ -1576,8 +1579,6 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "denied", reason: `live_root_invalid:${liveRoot.reason}` })
         }
 
-        const order = snap.orders.find((o) => o.id === task.payload?.orderId)
-        const orderNode = order?.nodes.find((n) => n.id === task.payload?.nodeId)
         const source = task.payload?.source ?? ""
         const existingDelivery = findRecord(snap, "delivery", taskId)
         const existingData = existingDelivery?.data ?? null

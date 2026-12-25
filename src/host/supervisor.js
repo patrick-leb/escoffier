@@ -476,24 +476,34 @@ function verifyEscalateStationCaller(snap, policy, context, input) {
     if (d?.status !== "ready" || d.profile !== policy.profile || d.agent !== STATION_AGENT_ID) continue
     if (d.sessionID !== context.sessionID) continue
     const parts = rec.key.split(":")
-    if (parts.length !== 2) continue
-    if (parts[0] === "supervisor") {
-      matches.push({ kind: "supervisor", stationId: parts[1], orderId: null })
-    } else {
-      matches.push({ kind: "order", stationId: parts[0], orderId: parts[1] })
+    if (parts.length === 2) {
+      if (parts[0] === "supervisor") {
+        matches.push({ kind: "supervisor", stationId: parts[1], orderId: null, nodeId: null })
+      } else {
+        matches.push({ kind: "order", stationId: parts[0], orderId: parts[1], nodeId: null })
+      }
+    } else if (parts.length === 3) {
+      matches.push({ kind: "order", stationId: parts[0], orderId: parts[1], nodeId: parts[2] })
     }
   }
   if (matches.length === 0) return { ok: false, code: "denied", reason: "unbound_station_caller" }
 
   const requestedStation = input.stationId ?? null
   const requestedOrder = input.orderId ?? null
+  const requestedNode = input.nodeId ?? null
   const match = matches.find(
     (m) =>
       (!requestedStation || m.stationId === requestedStation) &&
-      (m.kind === "supervisor" || !requestedOrder || m.orderId === requestedOrder),
+      (m.kind === "supervisor" || !requestedOrder || m.orderId === requestedOrder) &&
+      (m.kind === "supervisor" || !requestedNode || !m.nodeId || m.nodeId === requestedNode),
   )
   if (!match) return { ok: false, code: "denied", reason: "station_binding_mismatch" }
-  return { ok: true, stationId: requestedStation ?? match.stationId, orderId: requestedOrder ?? match.orderId }
+  return {
+    ok: true,
+    stationId: requestedStation ?? match.stationId,
+    orderId: requestedOrder ?? match.orderId,
+    nodeId: requestedNode ?? match.nodeId ?? null,
+  }
 }
 
 /**
@@ -557,6 +567,7 @@ export function createEscalateTool({ pass, state, now }) {
 
       let stationId = input.stationId ?? null
       let orderId = input.orderId ?? null
+      let nodeId = input.nodeId ?? null
       if (context.agent === HEAD_AGENT_ID) {
         if (!state.policy.isHeadLocation) return content({ ok: false, code: "denied", reason: "head_location_required" })
       } else {
@@ -565,6 +576,7 @@ export function createEscalateTool({ pass, state, now }) {
         if (!verified.ok) return content(verified)
         stationId = verified.stationId
         orderId = verified.orderId
+        nodeId = verified.nodeId ?? nodeId
       }
 
       return content(
@@ -573,7 +585,7 @@ export function createEscalateTool({ pass, state, now }) {
           state,
           now,
           orderId,
-          nodeId: input.nodeId ?? null,
+          nodeId,
           taskId: typeof input.taskId === "string" ? input.taskId : null,
           stationId,
           reason: input.reason,

@@ -1,5 +1,5 @@
 import { attemptKey, githubIssue, plainText, pullRequest } from "../rail/progress.js"
-import { bindingKey } from "../pass/validate.js"
+import { bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
 import { onRailChanged } from "./worker.js"
 import {
@@ -1015,7 +1015,7 @@ export async function collectRailEvidence({
         })
       }
       if (node.state === "reserved" && task.state === "sent") {
-        const sessionID = task.result?.sessionID ?? record("binding", bindingKey(node.station, order.id))?.sessionID
+        const sessionID = task.result?.sessionID ?? record("binding", nodeBindingKey(order, node) ?? bindingKey(node.station, order.id))?.sessionID
         if (sessionID) running.set(sessionID, [...(running.get(sessionID) ?? []), { entry, since: task.result?.sentAt }])
       }
     }

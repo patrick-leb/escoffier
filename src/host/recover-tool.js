@@ -1,4 +1,4 @@
-import { attemptKey, bindingKey } from "../pass/validate.js"
+import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
@@ -52,11 +52,21 @@ async function areIdle(ctx, ids) {
   }
 }
 
-const boundTo = (snap, station, orderId) => findRecord(snap, "binding", bindingKey(station, orderId))?.data
+function resolveBindingKey(snap, station, orderId, nodeId = null) {
+  if (nodeId) {
+    const order = snap.orders?.find((o) => o.id === orderId)
+    const node = order?.nodes?.find((n) => n.id === nodeId)
+    if (order && node) return nodeBindingKey(order, node)
+  }
+  return bindingKey(station, orderId)
+}
+
+const boundTo = (snap, station, orderId, nodeId = null) =>
+  findRecord(snap, "binding", resolveBindingKey(snap, station, orderId, nodeId))?.data
 
 // Uncertain and leased tasks may not have recorded a session. They could only have used the bound one.
 const sessionOf = (snap, task) =>
-  task.result?.sessionID ?? boundTo(snap, task.target, task.payload.orderId)?.sessionID ?? null
+  task.result?.sessionID ?? boundTo(snap, task.target, task.payload.orderId, task.payload.nodeId)?.sessionID ?? null
 
 const sessionIsShared = (snap, task, sessionID) =>
   snap.tasks.some((t) => t.kind === "station" && t.id !== task.id && IN_FLIGHT.has(t.state) && sessionOf(snap, t) === sessionID)
@@ -94,12 +104,12 @@ async function stopCook(ctx, snap, task) {
       return refuse("cook_still_running", "The cook did not stop. Stop its session in OpenCode, then ask again.", { sessionID })
     }
   }
-  return { ok: true, rebind: boundTo(snap, task.target, task.payload.orderId)?.sessionID === sessionID }
+  return { ok: true, rebind: boundTo(snap, task.target, task.payload.orderId, task.payload.nodeId)?.sessionID === sessionID }
 }
 
 /** A missing or switched bound session blocks every later dispatch of its order. Let the order bind a new one. */
-async function bindingNeedsReset(ctx, snap, stationReg, orderId) {
-  const binding = boundTo(snap, stationReg.id, orderId)
+async function bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId = null) {
+  const binding = boundTo(snap, stationReg.id, orderId, nodeId)
   if (binding?.status !== "ready") return { ok: true, rebind: false }
   const session = await getSession(ctx, binding.sessionID)
   if (!session) return { ok: true, rebind: true }
@@ -205,7 +215,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     let resumeReason = null
 
     if (orderId && nodeId && stationId && node?.state === "failed" && node.held === true) {
-      const bind = boundTo(snap, stationId, orderId)
+      const bind = boundTo(snap, stationId, orderId, nodeId)
       if (bind?.status === "ready" && typeof bind?.sessionID === "string" && bind.sessionID.length > 0) {
         res = await pass.apply({
           type: "batch",
@@ -236,7 +246,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       }
     } else if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
       const stationReg = state.policy.stationsById?.get(stationId)
-      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId) : { ok: false }
+      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false }
       if (stationReg && binding.ok) {
         res = await pass.apply({
           type: "batch",
@@ -353,7 +363,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     }
 
     snap = await pass.read()
-    const binding = await bindingNeedsReset(ctx, snap, state.policy.stationsById.get(seen.node.station), orderId)
+    const binding = await bindingNeedsReset(ctx, snap, state.policy.stationsById.get(seen.node.station), orderId, nodeId)
     if (!binding.ok) return binding
     const retried = await revise("retry", args, proposalId, snap, binding.rebind)
     if (!retried.ok) return retried
