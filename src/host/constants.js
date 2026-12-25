@@ -1,6 +1,7 @@
 import crypto from "node:crypto"
 
 export const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
+export const SAFE_PROPOSAL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/
 export const COMPOSITE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9:._/#-]{0,199}$/
 export const JIRA_SITE_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/
 export const JIRA_KEY_RE = /^[A-Z][A-Z0-9_]{0,31}-[1-9][0-9]{0,9}$/
@@ -110,6 +111,10 @@ export function hasOnlyAllowedKeys(obj, allowedSet) {
 
 export function isSafeId(value) {
   return typeof value === "string" && SAFE_ID_RE.test(value)
+}
+
+export function isSafeProposalId(value) {
+  return typeof value === "string" && SAFE_PROPOSAL_ID_RE.test(value)
 }
 
 export function isValidSource(source) {

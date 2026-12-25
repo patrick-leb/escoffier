@@ -7,6 +7,7 @@ import { openPass } from "../../src/pass/index.js"
 import * as service from "../../src/service/index.js"
 import * as product from "../../src/product/index.js"
 import { start } from "../../src/host/index.js"
+import { isSafeProposalId } from "../../src/host/constants.js"
 import { freezeProposal, requestAndVerifyConsent } from "../../src/host/consent.js"
 import {
   createDemoManifest,
@@ -1077,6 +1078,139 @@ test("Default HTTP memory probe: 200/400 -> enabled, 500/connection-refused -> d
     assert.equal(await runOnce(), "degraded")
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve))
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
+})
+
+test("pass_dispatch accepts proposal IDs up to 128 chars for max-length direct/build orders and rejects invalid IDs", async () => {
+  assert.equal(isSafeProposalId("prop-demo"), true)
+  assert.equal(isSafeProposalId("p1"), true)
+  assert.equal(isSafeProposalId("a".repeat(128)), true)
+
+  const invalidIds = [
+    "a".repeat(129),
+    "",
+    null,
+    123,
+    "-leading-dash",
+    "_leading_underscore",
+    "has space",
+    "has\nnewline",
+    "has\x00nul",
+    "has.dot",
+    "has:colon",
+    "../x",
+  ]
+  for (const bad of invalidIds) {
+    assert.equal(isSafeProposalId(bad), false, `expected invalid: ${JSON.stringify(bad)}`)
+  }
+
+  const caller = { agent: "head-chef", sessionID: "head-long-id-1" }
+  const ts = 1_700_000_000_000
+
+  // 64-char direct order ID, 61-char build order ID (buildTicket = 64 chars), and 38-char crossover (>64-char proposalId)
+  const cases = [
+    { id: "d".repeat(64), prefix: "direct", brief: "Long direct report order" },
+    { id: "b".repeat(61), prefix: "build", brief: "Long build order" },
+    { id: "c".repeat(38), prefix: "direct", brief: "Crossover order" },
+  ]
+  for (const tc of cases) {
+    const sb = makeTempSandbox()
+    let pass = null
+    let cleanup = null
+    try {
+      const { repo, dbPath } = setupHomeRepo(sb)
+      pass = await openPass({ file: dbPath, profile: "home" })
+      const ctx = createFakeCtx({
+        directory: repo,
+        options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+        disableForm: true,
+        disablePermission: true,
+      })
+
+      cleanup = await start(ctx, {
+        pass,
+        service,
+        product,
+        now: () => ts,
+        kitchenHome: sb.kitchenHome,
+        disableTimer: true,
+        disableEventLoop: true,
+      })
+
+      const plan = await ctx.__test.invokeTool(
+        "pass_plan",
+        {
+          order: {
+            id: tc.id,
+            nodes: [{ id: "n1", station: "demo", source: `${tc.prefix}:${tc.id}:n1`, after: [], brief: tc.brief }],
+          },
+        },
+        caller,
+      )
+      assert.equal(plan.ok, true, `${tc.prefix}:${tc.id.length} plan failed: ${JSON.stringify(plan)}`)
+      assert.ok(plan.proposalId.length > 64 && plan.proposalId.length <= 128, `unexpected len ${plan.proposalId.length}`)
+
+      const disp = await ctx.__test.invokeTool("pass_dispatch", { proposalId: plan.proposalId }, caller)
+      assert.equal(disp.ok, true, `${tc.prefix}:${tc.id.length} dispatch failed: ${JSON.stringify(disp)}`)
+      assert.equal(disp.orderId, tc.id)
+      assert.equal(disp.admitted.length, 1)
+
+      const snap = await pass.read()
+      assert.ok(snap.orders.some((o) => o.id === tc.id), `order ${tc.id} should be submitted`)
+    } finally {
+      if (cleanup) await cleanup()
+      if (pass) await pass.close()
+      sb.cleanup()
+    }
+  }
+
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  try {
+    const { repo, dbPath } = setupHomeRepo(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      disableForm: true,
+      disablePermission: true,
+    })
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => ts,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    // Over-limit order.id (65 chars) is still rejected by pass_plan
+    const tooLongId = "x".repeat(65)
+    const rejectedOrder = await ctx.__test.invokeTool(
+      "pass_plan",
+      {
+        order: {
+          id: tooLongId,
+          nodes: [{ id: "n1", station: "demo", source: `direct:${tooLongId}:n1`, after: [], brief: "Too long" }],
+        },
+      },
+      caller,
+    )
+    assert.equal(rejectedOrder.ok, false)
+    assert.equal(rejectedOrder.reason, "invalid_order_id")
+
+    // Invalid / over-limit proposal IDs rejected cleanly by pass_dispatch
+    for (const bad of invalidIds) {
+      const res = await ctx.__test.invokeTool("pass_dispatch", { proposalId: bad }, caller)
+      assert.deepEqual(res, { ok: false, code: "invalid", reason: "invalid_proposal_id" }, `bad proposalId: ${JSON.stringify(bad)}`)
+    }
+  } finally {
+    if (cleanup) await cleanup()
     if (pass) await pass.close()
     sb.cleanup()
   }
