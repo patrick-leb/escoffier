@@ -54,7 +54,7 @@ import {
   listAvailableModels,
   validateSettingsChanges,
 } from "./settings.js"
-import { MAX_BACKLOG_MIN_AGE_MS } from "./backlog.js"
+import { MAX_BACKLOG_CONCURRENT, MAX_BACKLOG_MIN_AGE_MS } from "./backlog.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
 const INTAKE_ITEM_KEYS = ["source", "provider", "revision", "eligible"]
@@ -1080,6 +1080,7 @@ export async function registerTools({
                         order: { type: "string", enum: ["oldest", "milestone", "priority"] },
                         priorityLabels: { type: "array", items: { type: "string" } },
                         milestone: { anyOf: [{ type: "string" }, { type: "null" }] },
+                        maxConcurrent: { type: "integer", minimum: 1, maximum: MAX_BACKLOG_CONCURRENT },
                       },
                       required: ["dryRun"],
                       additionalProperties: false,

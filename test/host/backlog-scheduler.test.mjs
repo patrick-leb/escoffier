@@ -2196,3 +2196,281 @@ test("createGitHubBacklogBinding validates minAgeMs, order, priorityLabels, and 
   assert.equal(report.skips.milestone, 1)
   assert.equal(report.skips.blocked_by, 1)
 })
+
+test("concurrent backlog slots: maxConcurrent 2 dispatches 2 issues, blocks 3rd, and refills when #1 finishes while #2 is active", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const cap2Manifest = { ...manifest, maxConcurrentWorktrees: 2 }
+  policy.manifestsById.set(STATION_ID, cap2Manifest)
+  const issues = [makeIssue(101), makeIssue(102), makeIssue(103)]
+  const gh = makeGhRouter({ issues })
+  const jobHandlers = {
+    [JOB_ID]: (args) =>
+      runBacklogJob({
+        ...args,
+        binding: createGitHubBacklogBinding({ gh, repo: REPO, maxConcurrent: 2 }),
+      }),
+  }
+
+  let clock = NOW
+  const worker = createWorker({
+    ctx,
+    pass,
+    service: {},
+    product: {},
+    policy,
+    state: { policy, enabledAgents: {} },
+    now: () => (clock += 100),
+    kitchenHome: sb.kitchenHome,
+    workerId: "w-conc-2",
+    deps: { disableTimer: true, jobHandlers },
+  })
+
+  // Run 1: dispatches #101, keepLock is false (1 < 2) so jobrun unlocks
+  await pass.apply({ type: "enqueue", id: "enq-c1", now: clock, taskId: "job:c1", kind: "job", target: JOB_ID, payload: { runId: "r-c1" }, due: clock })
+  const t1 = await worker.tick()
+  assert.equal(t1.jobs[0].outcome.status, "dispatched")
+  assert.equal(t1.jobs[0].outcome.issueNumber, 101)
+  assert.equal(t1.jobs[0].outcome.keepLock, false)
+  assert.equal(t1.jobs[0].lockHeld ?? false, false)
+
+  let snap = await pass.read()
+  assert.equal(snap.orders.length, 1)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
+  let bl = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data
+  assert.equal(bl.activeOrders.length, 1)
+  assert.equal(bl.orderId, makeBacklogOrderId(JOB_ID, 101))
+  assert.equal(bl.state, "active")
+
+  // Run 2: dispatches #102 while #101 is active, keepLock is true (2 >= 2)
+  await pass.apply({ type: "enqueue", id: "enq-c2", now: (clock += 100), taskId: "job:c2", kind: "job", target: JOB_ID, payload: { runId: "r-c2" }, due: clock })
+  const t2 = await worker.tick()
+  assert.equal(t2.jobs[0].outcome.status, "dispatched")
+  assert.equal(t2.jobs[0].outcome.issueNumber, 102)
+  assert.equal(t2.jobs[0].lockHeld, true)
+
+  snap = await pass.read()
+  assert.equal(snap.orders.length, 2)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  bl = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data
+  assert.equal(bl.activeOrders.length, 2)
+  assert.equal(bl.orderId, makeBacklogOrderId(JOB_ID, 102))
+
+  // Run 3 (direct): returns busy / active_backlog_order while both are active
+  const r3 = await runBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    runId: "r-c3-direct",
+    stations: [{ reg: stationReg, manifest: cap2Manifest }],
+    now: () => (clock += 100),
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO, maxConcurrent: 2 }),
+  })
+  assert.equal(r3.ok, true)
+  assert.equal(r3.status, "busy")
+  assert.equal(r3.reason, "active_backlog_order")
+
+  // Finish #101 & release its worktree while #102 is still active -> jobrun unlocks, #103 dispatches immediately
+  const order101 = makeBacklogOrderId(JOB_ID, 101)
+  const finRes = await pass.apply({ type: "finish", id: "fin-c1", now: (clock += 100), taskId: `dispatch:${order101}:n1`, state: "done", result: { outcome: "done" } })
+  assert.equal(finRes.ok, true)
+  await worker.tick()
+  snap = await pass.read()
+  assert.equal(snap.orders.find((o) => o.id === order101).nodes[0].held, false)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
+  bl = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data
+  assert.equal(bl.activeOrders.length, 1)
+  assert.equal(bl.activeOrders[0].issueNumber, 102)
+  assert.equal(bl.orderId, makeBacklogOrderId(JOB_ID, 102))
+  assert.equal(bl.state, "active")
+
+  await pass.apply({ type: "enqueue", id: "enq-c3", now: (clock += 100), taskId: "job:c3", kind: "job", target: JOB_ID, payload: { runId: "r-c3" }, due: clock })
+  const t3 = await worker.tick()
+  assert.equal(t3.jobs[0].outcome.status, "dispatched")
+  assert.equal(t3.jobs[0].outcome.issueNumber, 103)
+  assert.equal(t3.jobs[0].lockHeld, true)
+  snap = await pass.read()
+  assert.equal(snap.orders.length, 3)
+  assert.equal(snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.activeOrders.length, 2)
+})
+
+test("station maxConcurrentWorktrees: 1 caps maxConcurrent: 3 down to 1", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  // manifest.maxConcurrentWorktrees defaults to 1
+  const issues = [makeIssue(201), makeIssue(202)]
+  const gh = makeGhRouter({ issues })
+
+  const r1 = await runBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    runId: "r-cap1-1",
+    stations: [{ reg: stationReg, manifest }],
+    now: () => NOW,
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO, maxConcurrent: 3 }),
+  })
+  assert.equal(r1.status, "dispatched")
+  assert.equal(r1.keepLock, true)
+
+  const r2 = await runBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    runId: "r-cap1-2",
+    stations: [{ reg: stationReg, manifest }],
+    now: () => NOW + 1000,
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO, maxConcurrent: 3 }),
+  })
+  assert.equal(r2.status, "busy")
+  assert.equal(r2.reason, "active_backlog_order")
+})
+
+test("pending_submit crash reconciliation preserves existing active entry in activeOrders", async (t) => {
+  const { pass } = await createPassFixture(t)
+  const order1 = makeBacklogOrderId(JOB_ID, 301)
+  const order2 = makeBacklogOrderId(JOB_ID, 302)
+  await pass.apply({
+    type: "submit",
+    id: "sub-301",
+    now: NOW,
+    order: { id: order1, nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#301`, after: [], brief: "b1" }] },
+  })
+  await pass.apply({
+    type: "put",
+    id: "bl-conc-pending",
+    now: NOW,
+    space: BACKLOG_STATE_SPACE,
+    key: JOB_ID,
+    version: 0,
+    data: {
+      jobId: JOB_ID,
+      stationId: STATION_ID,
+      repo: REPO,
+      orderId: order2,
+      nodeId: "n1",
+      submitId: `submit:${order2}`,
+      source: `github:${REPO}#302`,
+      issueNumber: 302,
+      state: "pending_submit",
+      lockTaskId: "job:crashed-2",
+      effectiveMax: 2,
+      activeOrders: [
+        {
+          orderId: order1,
+          nodeId: "n1",
+          submitId: `submit:${order1}`,
+          source: `github:${REPO}#301`,
+          issueNumber: 301,
+          revision: "2026-12-01T00:00:00Z",
+          state: "active",
+          handedOffAt: NOW - 1000,
+          lockTaskId: "job:slot-1",
+          lockVersion: 1,
+        },
+        {
+          orderId: order2,
+          nodeId: "n1",
+          submitId: `submit:${order2}`,
+          source: `github:${REPO}#302`,
+          issueNumber: 302,
+          revision: "2026-12-01T00:00:00Z",
+          state: "pending_submit",
+          handedOffAt: NOW,
+          lockTaskId: "job:crashed-2",
+          lockVersion: 2,
+        },
+      ],
+    },
+  })
+
+  const res = await reconcilePendingBacklogHandoff({ pass, jobId: JOB_ID, now: () => NOW + 500 })
+  assert.equal(res.action, "submit_failed")
+
+  const snap = await pass.read()
+  const bl = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data
+  assert.equal(bl.activeOrders.length, 1)
+  assert.equal(bl.activeOrders[0].orderId, order1)
+  assert.equal(bl.activeOrders[0].state, "active")
+  assert.equal(bl.orderId, order1)
+  assert.equal(bl.source, `github:${REPO}#301`)
+  assert.equal(bl.state, "active")
+})
+
+test("createGitHubBacklogBinding validates maxConcurrent; releaseBacklogLocks fails closed if any active entry order is missing", async (t) => {
+  const noopGh = async () => []
+  for (const bad of [0, -1, 17, 1.5, "2", null]) {
+    assert.throws(() => createGitHubBacklogBinding({ gh: noopGh, maxConcurrent: bad }), TypeError)
+  }
+
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const cap2Manifest = { ...policy.manifestsById.get(STATION_ID), maxConcurrentWorktrees: 2 }
+  policy.manifestsById.set(STATION_ID, cap2Manifest)
+  const order1 = makeBacklogOrderId(JOB_ID, 401)
+  const order2 = makeBacklogOrderId(JOB_ID, 402)
+  await pass.apply({
+    type: "submit",
+    id: "sub-401",
+    now: NOW,
+    order: { id: order1, nodes: [{ id: "n1", station: STATION_ID, source: `github:${REPO}#401`, after: [], brief: "b1" }] },
+  })
+  await pass.apply({
+    type: "put",
+    id: "lock-402",
+    now: NOW,
+    space: "jobrun",
+    key: JOB_ID,
+    version: 0,
+    data: {
+      active: true,
+      jobId: JOB_ID,
+      taskId: "job:402",
+      state: "awaiting_terminal_release",
+      handedOffOrderId: order1,
+      handedOffNodeId: "n1",
+      effectiveMax: 2,
+    },
+  })
+  await pass.apply({
+    type: "put",
+    id: "bl-402",
+    now: NOW,
+    space: BACKLOG_STATE_SPACE,
+    key: JOB_ID,
+    version: 0,
+    data: {
+      jobId: JOB_ID,
+      stationId: STATION_ID,
+      repo: REPO,
+      orderId: order2,
+      nodeId: "n1",
+      source: `github:${REPO}#402`,
+      state: "active",
+      effectiveMax: 2,
+      activeOrders: [
+        { orderId: order1, nodeId: "n1", source: `github:${REPO}#401`, issueNumber: 401, state: "active" },
+        { orderId: order2, nodeId: "n1", source: `github:${REPO}#402`, issueNumber: 402, state: "active" },
+      ],
+    },
+  })
+
+  const worker = createWorker({
+    ctx,
+    pass,
+    service: {},
+    product: {},
+    policy,
+    state: { policy, enabledAgents: {} },
+    now: () => NOW + 100,
+    kitchenHome: sb.kitchenHome,
+    workerId: "w-missing-conc",
+    deps: { disableTimer: true },
+  })
+  await worker.tick()
+  const snap = await pass.read()
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  assert.equal(snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`).data.status, "lock_missing_order")
+})

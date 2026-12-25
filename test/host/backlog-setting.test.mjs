@@ -134,6 +134,9 @@ test("a job without the setting is not run, and bad settings are refused", async
   for (const milestone of ["", "   ", "a".repeat(257), "Wave\n1", 123]) {
     assert.equal(checkBacklogSetting({ dryRun: true, milestone }), "invalid_backlog_milestone")
   }
+  for (const maxConcurrent of [0, -1, 17, 1.5, "2", null]) {
+    assert.equal(checkBacklogSetting({ dryRun: true, maxConcurrent }), "invalid_backlog_max_concurrent", String(maxConcurrent))
+  }
   assert.equal(
     checkBacklogSetting({
       dryRun: false,
@@ -141,17 +144,19 @@ test("a job without the setting is not run, and bad settings are refused", async
       order: "milestone",
       priorityLabels: ["P0", "P1"],
       milestone: "Wave 1",
+      maxConcurrent: 4,
     }),
     null,
   )
 })
 
-test("pass_settings persists and applies minAgeMs, order, priorityLabels, and milestone live", async (t) => {
-  const k = await kitchen(t, { backlog: { dryRun: false, minAgeMs: 0, order: "milestone", priorityLabels: ["P0", "P1"], milestone: "Wave 1" } })
+test("pass_settings persists and applies minAgeMs, order, priorityLabels, milestone, and maxConcurrent live", async (t) => {
+  const k = await kitchen(t, { backlog: { dryRun: false, minAgeMs: 0, order: "milestone", priorityLabels: ["P0", "P1"], milestone: "Wave 1", maxConcurrent: 2 } })
   assert.equal(k.settings().backlog[JOB].minAgeMs, 0)
   assert.equal(k.settings().backlog[JOB].order, "milestone")
   assert.deepEqual(k.settings().backlog[JOB].priorityLabels, ["P0", "P1"])
   assert.equal(k.settings().backlog[JOB].milestone, "Wave 1")
+  assert.equal(k.settings().backlog[JOB].maxConcurrent, 2)
 
   const updated = await k.set({
     backlog: {
@@ -161,6 +166,7 @@ test("pass_settings persists and applies minAgeMs, order, priorityLabels, and mi
         order: "priority",
         priorityLabels: ["P0"],
         milestone: null,
+        maxConcurrent: 3,
       },
     },
   })
@@ -169,4 +175,5 @@ test("pass_settings persists and applies minAgeMs, order, priorityLabels, and mi
   assert.equal(k.settings().backlog[JOB].order, "priority")
   assert.deepEqual(k.settings().backlog[JOB].priorityLabels, ["P0"])
   assert.equal(k.settings().backlog[JOB].milestone, null)
+  assert.equal(k.settings().backlog[JOB].maxConcurrent, 3)
 })
