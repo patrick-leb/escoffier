@@ -136,6 +136,14 @@ async function bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId = null) 
 }
 
 function createRecoverRunner({ ctx, pass, state, worker, now }) {
+  async function checkRetry(orderId, nodeId) {
+    const safe = await worker.releaseNode({ orderId, nodeId, checkOnly: true })
+    if (safe.ok) return safe
+    return refuse(safe.reason, "Station Chef de Partie must verify and reconcile the previous checkout and branch before retrying.", {
+      worktreePath: safe.worktreePath, branch: safe.branch,
+    })
+  }
+
   /** Checks that change nothing. They run before consent and again after it. */
   async function inspect(snap, { orderId, nodeId, action }) {
     const order = snap.orders.find((o) => o.id === orderId)
@@ -158,10 +166,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     }
     if (action === "retry") {
       if (!state.policy.stationsById.has(node.station)) return { ok: false, code: "missing", reason: "unregistered_station" }
-      const safe = node.held ? await worker.releaseNode({ orderId, nodeId, checkOnly: true }) : { ok: true }
-      if (!safe.ok) {
-        return refuse(safe.reason, "Earlier work may still exist, so nothing was changed. Have it saved and its worktree cleaned up, then retry.")
-      }
+      const safe = await checkRetry(orderId, nodeId)
+      if (!safe.ok) return safe
     }
     return { ok: true, order, node, task, taskId }
   }
@@ -270,6 +276,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       const stationReg = state.policy.stationsById?.get(stationId)
       const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false }
       if (stationReg && binding.ok) {
+        const safe = await checkRetry(orderId, nodeId)
+        if (!safe.ok) return safe
         res = await pass.apply({
           type: "batch",
           id: `decision:answer-retry:${proposalId}`,
@@ -387,6 +395,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     snap = await pass.read()
     const binding = await bindingNeedsReset(ctx, snap, state.policy.stationsById.get(seen.node.station), orderId, nodeId)
     if (!binding.ok) return binding
+    const safe = await checkRetry(orderId, nodeId)
+    if (!safe.ok) return safe
     const retried = await revise("retry", args, proposalId, snap, binding.rebind)
     if (!retried.ok) return retried
     const admission = await worker.admitWaitingNodes()

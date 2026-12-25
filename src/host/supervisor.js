@@ -1,4 +1,4 @@
-import { attemptKey, bindingKey } from "../pass/validate.js"
+import { attemptKey, backlogJob, bindingKey } from "../pass/validate.js"
 import { decisionNode, dispatchTarget, inDecisionProfile } from "../pass/decisions.js"
 import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
@@ -817,10 +817,10 @@ export async function followThroughTick({
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
     // Backlog failures are suppressed, not retried. The terminal sweep assigns
     // unsaved work to the station independently of the recovery ladder.
-    if (task.state === "failed" && (
-      (orderId.startsWith("bl-") && node.brief?.startsWith("[ESCOFFIER BACKLOG HANDOFF]")) ||
-      findRecord(snap, "notify", `supervisor:save:${attemptKey(orderId, node)}`)
-    )) continue
+    if (task.state === "failed") {
+      const save = findRecord(snap, "notify", `supervisor:save:${attemptKey(orderId, node)}`)?.data
+      if (backlogJob(order) || (node.held && save?.taskId === task.id && save.status === "delivered")) continue
+    }
     if (!["sent", "uncertain", "failed"].includes(task.state)) continue
 
     // Only act on the current attempt's task.

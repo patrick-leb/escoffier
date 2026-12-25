@@ -9,6 +9,7 @@ import {
   BACKLOG_HISTORY_SPACE,
   BACKLOG_MIN_AGE_MS,
   BACKLOG_STATE_SPACE,
+  buildBacklogBrief,
   MAX_BACKLOG_MIN_AGE_MS,
   MAX_RETRY_AFTER_MS,
   assertBacklogGhCommand,
@@ -32,6 +33,7 @@ import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/r
 import { RailRpc } from "../../src/rail/rpc.js"
 import { createWorker, nextDeadline } from "../../src/host/worker.js"
 import { formatNotificationText } from "../../src/host/notifications.js"
+import { executeRecoverAction } from "../../src/host/recover-tool.js"
 import {
   createDemoManifest,
   createFakeCtx,
@@ -627,7 +629,7 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
     }
     const board = path.join(sb.kitchenHome, "state", STATION_ID, "board.json")
     fs.mkdirSync(path.dirname(board), { recursive: true })
-    const entry = { state: "ESCALATED", branch, worktreePath: tree }
+    const entry = { state: "ESCALATED", branch, worktreePath: tree, ticket: "1307", stationId: STATION_ID }
     if (scenario === "active") entry.activeCooks = 1
     if (scenario === "foreign") entry.orderId = "other"
     if (scenario === "busy") ctx.session.wait = async () => { throw new Error("cannot prove idle") }
@@ -638,9 +640,12 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
         data: { ...entry, stationId: STATION_ID, source, orderId, nodeId: "n1", ticket: "1307", state: "held" },
       })).ok)
     }
-    const raw = JSON.stringify({ active: { 1307: entry } })
+    const raw = JSON.stringify({ stationId: STATION_ID, active: { 1307: entry }, history: [{ ticket: "123" }] })
     fs.writeFileSync(board, raw)
     if (scenario === "clean") {
+      fs.mkdirSync(`${board}.lock`)
+      assert.equal((await worker("locked").releaseNode({ orderId, nodeId: "n1" })).reason, "board_locked")
+      fs.rmdirSync(`${board}.lock`)
       // A competing Pass write invalidates the proof, without retiring occupancy.
       const raced = await worker("race", {
         read: () => pass.read(),
@@ -650,6 +655,7 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
         },
       }).releaseNode({ orderId, nodeId: "n1" })
       assert.equal(raced.code, "stale")
+      assert.equal(fs.readFileSync(board, "utf8"), raw)
       assert.equal((await pass.read()).records.some(r => r.space === "failed-release"), false)
     }
     await run("next")
@@ -659,22 +665,99 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
     assert.equal(snap.records.find(r => r.space === "jobrun").data.handedOffOrderId, makeBacklogOrderId(JOB_ID, 1308))
     assert.equal(snap.tasks.filter(r => r.id.startsWith(taskId)).length, 1)
     assert.equal(snap.records.some(r => r.space === "followthrough" && r.data.orderId === orderId), false)
-    assert.equal(fs.readFileSync(board, "utf8"), raw)
+    const current = JSON.parse(fs.readFileSync(board, "utf8"))
+    assert.equal(Object.keys(current.active).length, safe ? 0 : 1, "manager counts board.active, not Pass receipts")
+    if (safe) {
+      assert.equal(current.history[0].ticket, "1307")
+      assert.equal(current.history[1].ticket, "123")
+    } else assert.equal(fs.readFileSync(board, "utf8"), raw)
+    if (scenario === "clean") {
+      const result = await executeRecoverAction({
+        ctx, pass, state: { policy }, worker: worker("retry"), now: () => NOW,
+        orderId, nodeId: "n1", action: "retry", reason: "try", proposalId: "retry", approvedTaskId: taskId,
+      })
+      assert.equal(result.reason, "retained_worktree")
+    }
+    if (scenario === "absent") {
+      git(realRepo, "branch", branch)
+      const checked = await worker("retry").releaseNode({ orderId, nodeId: "n1", checkOnly: true })
+      assert.equal(checked.reason, "retained_branch")
+    }
     assert.equal(fs.existsSync(tree), scenario !== "absent")
     if (!safe) {
       const note = snap.records.find(r => r.space === "notify" && r.data.kind === "save_failed_worktree")
+      if (["active", "busy", "foreign", "symlink"].includes(scenario)) {
+        assert.equal(note, undefined)
+        return
+      }
       assert.equal(note.data.recipient, "supervisor")
       assert.ok(formatNotificationText(note.data).includes(tree))
       assert.ok(note.data.reason)
       assert.equal(nextDeadline(snap, policy, NOW), NOW + 60_000)
+      if (scenario === "dirty") {
+        await pass.apply({
+          type: "put", id: "unavailable", now: NOW, space: "notify", key: note.key, version: note.version,
+          data: { ...note.data, status: "unavailable", updatedAt: NOW - 300_000, reason: "supervisor_not_ready" },
+        })
+        await worker("restored").tick()
+        const restored = (await pass.read()).records.find(r => r.key === note.key).data
+        assert.equal(restored.status, "delivered")
+        assert.equal(restored.reason, "dirty_or_ignored_worktree")
+      }
       if (scenario === "ignored") {
         fs.unlinkSync(path.join(tree, ".env"))
         await worker("saved").tick()
-        assert.equal((await pass.read()).orders.find(o => o.id === orderId).nodes[0].held, false)
+        const saved = await pass.read()
+        assert.equal(saved.orders.find(o => o.id === orderId).nodes[0].held, false)
+        assert.equal(saved.records.find(r => r.key === note.key).data.reason, "stale_save_assignment")
       }
     }
   })
 }
+
+test("backlog admission, retry, resume and terminal unlock share one job fence", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  manifest.maxConcurrentWorktrees = 4
+  const order = number => {
+    const source = `github:${REPO}#${number}`
+    const brief = buildBacklogBrief({ source, repo: REPO, issueNumber: number, jobId: JOB_ID, runId: `run-${number}` })
+    return { id: makeBacklogOrderId(JOB_ID, number), nodes: [{ id: "n1", station: STATION_ID, source, after: [], brief }] }
+  }
+  const cmd = async (type, id, data) => pass.apply({ type, id, now: NOW, ...data })
+  const target = number => ({ orderId: order(number).id, nodeId: "n1" })
+  const recover = async (type, number) => cmd(type, `${type}-${number}`, {
+    ...target(number), rev: (await pass.read()).rev, reason: "again", ...(type === "resume" ? { sessionID: "s1" } : { rebind: false }),
+  })
+  for (const n of [1306, 1307, 1308]) {
+    assert.ok((await cmd("submit", `submit-${n}`, { order: order(n) })).ok)
+    if (n === 1306) assert.ok((await cmd("reserve", "reserve", { ...target(n), occupied: [], limit: 4 })).ok)
+    if (n !== 1308) assert.ok((await recover("cancel", n)).ok)
+  }
+  assert.equal((await recover("retry", 1307)).code, "conflict")
+  assert.equal((await recover("resume", 1306)).code, "conflict")
+  assert.ok((await recover("cancel", 1308)).ok)
+  await cmd("put", "intent", { space: "backlog", key: JOB_ID, version: 0, data: { ...target(1309), state: "pending_submit" } })
+  assert.equal((await recover("resume", 1306)).code, "conflict")
+  await cmd("put", "latest", { space: "backlog", key: JOB_ID, version: 1, data: { ...target(1308), state: "failed" } })
+  await cmd("put", "lock", { space: "jobrun", key: JOB_ID, version: 0, data: { active: true, handedOffOrderId: order(1307).id } })
+  const racing = {
+    read: () => pass.read(),
+    async apply(command) {
+      if (command.id.startsWith("jobrun:unlock:")) assert.ok((await recover("retry", 1307)).ok)
+      return pass.apply(command)
+    },
+  }
+  const worker = createWorker({ pass: racing, policy, state: { policy }, now: () => NOW, kitchenHome: sb.kitchenHome, deps: { disableTimer: true } })
+  await worker.tick()
+  assert.equal((await pass.read()).orders.find(o => o.id === order(1307).id).nodes[0].attempt, 2)
+  assert.equal((await pass.read()).records.find(r => r.space === "jobrun").data.active, true)
+  assert.equal((await cmd("submit", "submit-1309", { order: order(1309) })).code, "conflict")
+  const result = await runBacklogJob({
+    pass, policy, job: makeJob(), runId: "new", stations: [{ reg: stationReg, manifest }], now: () => NOW, kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh: makeGhRouter({ issues: [makeIssue(1309)] }), repo: REPO }),
+  })
+  assert.equal(result.reason, "active_backlog_order")
+})
 
 test("wakeStations wakes idle station roots with unpaused scheduled jobs and skips paused jobs", async (t) => {
   const { pass, realHead, realRepo, sb } = await createPassFixture(t)

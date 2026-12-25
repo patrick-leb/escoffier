@@ -104,7 +104,7 @@
         "The single durable local ledger living alongside your private policy. It records orders, dependency graphs, slot reservations, task leases, worktrees, station knowledge, and pending decisions, waking live workers via onWrite and a single deadline timer.",
       can: [
         "Commit terminal reports atomically with batch and wake live workers via onWrite + cross-process watch.",
-        "Prevent double-booking via Pass worktree occupancy (with read-only board.json fallback).",
+        "Prevent double-booking with Pass and legacy board occupancy. Archive verified failed tickets under the board lock.",
         "Run a single exact-deadline timer for schedules, retries, follow-through, and external-merge checks."
       ],
       cannot: [

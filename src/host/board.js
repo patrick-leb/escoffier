@@ -13,7 +13,6 @@ import {
   isPlainObject,
   isValidSource,
   sanitizeSlug,
-  sha256Hex,
 } from "./constants.js"
 import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
 import { isPathInside, safeRealpath } from "./policy.js"
@@ -326,6 +325,65 @@ export function getStationBoardPath(stationId, kitchenHome) {
   return path.join(kitchenHome, "state", sanitizeSlug(stationId), "board.json")
 }
 
+// worktree.mjs has no archive-only command. Use its mkdir mutex and atomic
+// replacement protocol, never its cleanup (which force-removes files and refs).
+export async function retireFailedBoard({ stationId, kitchenHome, board, ticket, commit, now }) {
+  const file = getStationBoardPath(stationId, kitchenHome)
+  const lock = `${file}.lock`
+  const staged = path.join(lock, "archive")
+  const blocked = reason => ({ ok: false, code: "blocked", reason })
+  let locked = false
+  let prepared = false
+  try {
+    const home = fs.realpathSync(kitchenHome)
+    if (fs.realpathSync(file) !== getStationBoardPath(stationId, home)) return blocked("unsafe_board_file")
+    const stat = fs.lstatSync(file)
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1) return blocked("unsafe_board_file")
+    fs.mkdirSync(lock, { mode: 0o700 })
+    locked = true
+    const fresh = readBoardReadOnly(stationId, kitchenHome)
+    if (!fresh.ok || fresh.missing || JSON.stringify(fresh.board) !== JSON.stringify(board)) return blocked("board_changed")
+    const next = fresh.board
+    const entry = next.active[ticket]
+    if (!entry || (next.stationId && next.stationId !== stationId)) return blocked("unverified_worktree_owner")
+    next.updatedAt = new Date(now()).toISOString()
+    next.history ??= []
+    next.history.unshift({ ...entry, ticket, state: "FAILED", closedAt: next.updatedAt })
+    delete next.active[ticket]
+    fs.writeFileSync(staged, JSON.stringify(next, null, 2) + "\n", { flag: "wx", mode: 0o600 })
+    prepared = true
+    // Keep manager capacity occupied until the revision-guarded Pass write succeeds.
+    const result = await commit()
+    if (result.ok) {
+      const current = readBoardReadOnly(stationId, kitchenHome)
+      if (!current.ok || JSON.stringify(current.board) !== JSON.stringify(board)) return blocked("board_changed")
+      fs.renameSync(staged, file)
+      prepared = false
+    }
+    return result
+  } catch (err) {
+    return blocked(!locked && err.code === "EEXIST" ? "board_locked" : "board_retirement_failed")
+  } finally {
+    if (locked) {
+      if (prepared) fs.unlinkSync(staged)
+      fs.rmdirSync(lock)
+    }
+  }
+}
+
+export function checkRetainedCheckout(stationReg, record) {
+  const { worktreePath, branch } = record
+  const probe = lstatSafe(worktreePath)
+  if (probe.error || probe.exists) return { ok: false, reason: "retained_worktree", worktreePath }
+  try {
+    const ref = defaultRunGit(["-C", stationReg.root, "for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])
+    if (ref.trim()) return { ok: false, reason: "retained_branch", worktreePath, branch }
+    return { ok: true }
+  } catch {
+    return { ok: false, reason: "unverifiable_worktree_git", worktreePath }
+  }
+}
+
 function lstatSafe(targetPath) {
   try {
     return { exists: true, stat: fs.lstatSync(targetPath) }
@@ -408,12 +466,13 @@ export function collectStationOccupancy({
   const entriesBySource = new Map()
   const passManagedSources = new Set()
   const passWorktreeRecords = new Map()
+  const legacyBySource = new Map()
 
   for (const rec of records || []) {
     if (rec?.space !== WORKTREE_SPACE || rec?.data?.stationId !== stationReg.id) continue
     const source = rec.data.source
     if (typeof source !== "string" || !isValidSource(source)) continue
-    passManagedSources.add(source)
+    if (rec.data.state !== "released") passManagedSources.add(source)
     passWorktreeRecords.set(source, rec)
     if (rec.data.state === "active" || rec.data.state === "held") {
       if (seenSources.has(source)) {
@@ -443,11 +502,10 @@ export function collectStationOccupancy({
   for (const [ticket, entry] of Object.entries(loaded.board.active)) {
     const resolved = resolveBoardTicketSource(ticket, stationReg, persistedTicketRecords, profile)
     if (!resolved.ok) return resolved
+    if (legacyBySource.has(resolved.source)) return { ok: false, reason: "duplicate_board_source_collision" }
+    legacyBySource.set(resolved.source, { ticket, entry })
     // Authoritative Pass worktree record exists for this source: ignore legacy board.json entry.
     if (passManagedSources.has(resolved.source)) continue
-    // A read-only legacy board may still show the exact failed attempt we retired.
-    const receipt = records?.find(r => r.space === "failed-release" && r.key === worktreeKey(stationReg.id, resolved.source))
-    if (receipt?.data?.boardHash === sha256Hex(JSON.stringify([ticket, entry]))) continue
     if (!isValidSource(resolved.source)) {
       return { ok: false, reason: "invalid_resolved_board_source", ticket, source: resolved.source }
     }
@@ -465,6 +523,7 @@ export function collectStationOccupancy({
     occupied,
     entriesBySource,
     passWorktreeRecords,
+    legacyBySource,
     board: loaded.board,
   }
 }
@@ -625,7 +684,7 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
   const refuse = reason => ({ ok: false, reason, worktreePath })
   if (!slug || slug === "." || slug === ".." || !path.isAbsolute(worktreePath) ||
       path.basename(worktreePath) !== slug || branch !== `chef/${sanitizeSlug(stationReg.id)}/${slug}` ||
-      (expectedBranch && branch !== expectedBranch) ||
+      (entry.ticket && entry.ticket !== failed.ticket) || (expectedBranch && branch !== expectedBranch) ||
       (entry.orderId && entry.orderId !== failed.orderId) || (entry.nodeId && entry.nodeId !== failed.nodeId) ||
       (entry.source && entry.source !== failed.source) || (entry.stationId && entry.stationId !== stationReg.id) ||
       !(failed.fromPass ? ["active", "held"] : ["ESCALATED", "FAILED"]).includes(entry.state)) {
@@ -638,21 +697,23 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
   const check = inspectExistingTreePath({
     worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome, inspectGit: defaultInspectWorktreeGit,
   })
-  if (!check.absent && !check.clean) return check
+  const dirty = check.reason === "dirty_or_ignored_worktree"
+  if (!check.absent && !check.clean && !dirty) return check
   try {
     const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
     const ref = `refs/heads/${branch}`
     const head = git("for-each-ref", "--format=%(objectname)", ref)
     if (!head && check.absent) return check
     if (!/^[0-9a-f]{40,64}$/.test(head) || (expectedHead && head !== expectedHead)) return refuse("unverified_branch_head")
-    if (!git("--no-replace-objects", "for-each-ref", `--contains=${head}`, "--format=%(refname)", "refs/remotes/origin/")) return refuse("unpushed_commits")
     if (!check.absent) {
       const treeGit = (...args) => defaultRunGit(["-C", worktreePath, ...args]).trim()
       if (!fs.lstatSync(path.join(worktreePath, ".git")).isFile() ||
           treeGit("rev-parse", "--path-format=absolute", "--git-common-dir") !== git("rev-parse", "--path-format=absolute", "--git-common-dir") ||
           treeGit("rev-parse", "HEAD") !== head || /^[a-zS] /m.test(treeGit("ls-files", "-v"))) return refuse("unverified_worktree_git")
     }
-    return { ok: true, absent: check.absent }
+    const unsaved = dirty ? check.reason :
+      !git("--no-replace-objects", "for-each-ref", `--contains=${head}`, "--format=%(refname)", "refs/remotes/origin/") ? "unpushed_commits" : null
+    return { ok: true, absent: check.absent, unsaved }
   } catch {
     return refuse("unverifiable_worktree_git")
   }
@@ -822,10 +883,12 @@ export function verifySafeForRelease({
   }
 
   let retainedPath = null
+  let unsaved = null
   if (failed && boardEntry) {
     if (typeof boardEntry.worktreePath !== "string") return { ok: false, reason: "unverifiable_board_entry" }
     const result = verifyFailedTree({ stationReg, boardEntry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome })
     if (!result.ok) return result
+    unsaved = result.unsaved
     if (!result.absent) {
       retainedPath = safeRealpath(boardEntry.worktreePath)
       if (!retainedPath) return { ok: false, reason: "worktree_changed" }
@@ -962,8 +1025,8 @@ export function verifySafeForRelease({
     }
   }
 
-  if (retainedPath) return registered
-    ? { ok: true, mode: "verified_saved" }
-    : { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
+  if (retainedPath && !registered) return { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
+  if (unsaved) return { ok: false, reason: unsaved, worktreePath: boardEntry.worktreePath, needsSave: true }
+  if (retainedPath) return { ok: true, mode: "verified_saved" }
   return { ok: true, mode: isPureDirectReportOnly ? "direct_no_tree" : "verified_absent" }
 }

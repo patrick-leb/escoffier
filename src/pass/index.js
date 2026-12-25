@@ -3,7 +3,7 @@ import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
-import { attemptKey, bindingKey, envelope, isAdmin, nodeBindingKey, valid } from "./validate.js"
+import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, runningHandoff, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -265,6 +265,16 @@ function transition(db, c) {
   return saveTask(db, {...task, state: c.state, result: c.result, worker: null, until: null})
 }
 
+// Submission and both reopening paths must make the same decision inside SQLite.
+function conflictingHandoff(db, order, all) {
+  const job = backlogJob(order)
+  if (!job) return false
+  const row = db.prepare("SELECT data FROM records WHERE space='backlog' AND key=?").get(job)
+  const latest = row && JSON.parse(row.data)
+  return (latest?.state === "pending_submit" && latest.orderId !== order.id) ||
+    runningHandoff(all ?? orders(db), job, latest?.orderId, order.id)
+}
+
 // The operator ends or restarts one node. `rev` is the ledger revision the host
 // based its evidence on, so nothing can be leased, sent or reported in between.
 function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
@@ -284,7 +294,7 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
     if (task) saveTask(db, {...task, state: "failed", worker: null, until: null,
       result: {...task.result, reason: "cancelled", note: reason}})
   } else {
-    if (node.state !== "failed" || node.held || all.some(o => o.nodes.some(other =>
+    if (node.state !== "failed" || node.held || conflictingHandoff(db, order, all) || all.some(o => o.nodes.some(other =>
       other !== node && other.source === node.source && (other.held || other.state === "done")))) return fail("conflict")
     if (task) saveTask(db, {...task, state: "superseded"})
     node.state = "waiting"
@@ -303,7 +313,7 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
-  if (node.state !== "failed" || !node.held || all.some(o => o.nodes.some(other =>
+  if (node.state !== "failed" || !node.held || conflictingHandoff(db, order, all) || all.some(o => o.nodes.some(other =>
     other !== node && other.source === node.source && (other.held || other.state === "done")))) return fail("conflict")
   const oldTaskId = `dispatch:${attemptKey(orderId, node)}`
   const oldRow = db.prepare("SELECT body FROM tasks WHERE id=?").get(oldTaskId)
@@ -327,6 +337,7 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
 function execute(db, c) {
   switch (c.type) {
     case "submit": {
+      if (conflictingHandoff(db, c.order)) return fail("conflict")
       const order = {
         id: c.order.id,
         createdAt: c.now,
