@@ -14,9 +14,11 @@ const rejected = reason => ({ ok: false, reason })
 function contradictsPass(line) {
   const plain = line.normalize("NFKC").toLowerCase().replace(/[*`~\p{Cf}]/gu, "")
     .replace(/[’']/g, "").replace(/\s-+\s/g, ":").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim()
-  // Imperatives and explicit refusal phrases can also occur mid-sentence.
+  // Negate only the matching phrase: "no changes needed" must not hide a
+  // later change request or refusal on the same line.
   if (/\b(?:do not|dont|must not|should not|shouldnt|cannot|cant|never|not safe to|not ready to) (?:approve|merge|land|ship|release|accept)\b/.test(plain) ||
-      /\b(?:changes (?:requested|required|needed)|(?:request|requesting|require|requires) changes|not (?:approved|accepted|passed|ready for merge)|(?:criteria|requirements) (?:are )?not (?:met|satisfied))\b/.test(plain))
+      /(?<!\bno )\bchanges (?:requested|required|needed)\b/.test(plain) ||
+      /\b(?:(?:request|requesting|require|requires) changes|not (?:approved|accepted|passed|ready for merge)|(?:criteria|requirements) (?:are )?not (?:met|satisfied))\b/.test(plain))
     return true
 
   const fields = plain.split(/[:=|;.!?–—]/)
@@ -29,6 +31,7 @@ function contradictsPass(line) {
       return true
     // Explicit decision fields must positively affirm the PASS, not just avoid
     // a known rejection keyword. Other fields can contain ordinary prose.
+    if (/^no changes (?:requested|required|needed)$/.test(value)) return false
     const label = fields[i - 1]?.trim()
     return /\b(?:decision|recommendation|overall (?:result|outcome)|review (?:result|outcome))$/.test(label ?? "") &&
       !/^(?:pass(?:ed)?|approv(?:e|ed)|accept(?:ed)?|merge|ship|ready to merge|lgtm)\b/.test(value)

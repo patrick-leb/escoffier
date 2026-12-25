@@ -73,6 +73,27 @@ test("reject contradictory Markdown decisions but allow test descriptions", asyn
   }
 })
 
+test("no changes required, needed or requested negates only that phrase", async () => {
+  const ctx = createFakeCtx({ directory: "/shop" })
+  const { final } = await reviewHead(ctx, parentID, head, 200)
+  const header = final.content[0].text
+  for (const word of ["required", "needed", "requested"]) {
+    const clear = `No changes ${word}.`
+    const conflict = `Changes ${word}.`
+    for (const text of [clear, `**Final decision:** ${clear}`, `- **No changes ${word}.**`]) {
+      final.content[0].text = `${header}\n\n${text}`
+      assert.equal((await reviewerEvidence({ ...request, ctx })).ok, true, text)
+    }
+    for (const text of [
+      conflict, `${clear} ${conflict}`, `${conflict} ${clear}`, `${clear} I request changes.`,
+      `${clear} **Overall result:** FAIL`, `${clear}\nFinal decision: DO NOT MERGE`,
+    ]) {
+      final.content[0].text = `${header}\n\n${text}`
+      assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-not-unambiguous-pass", text)
+    }
+  }
+})
+
 test("a newer reviewer on another page revokes PASS; API errors fail closed", async () => {
   const ctx = createFakeCtx({ directory: "/shop" })
   const first = await reviewHead(ctx, parentID, head, 200)
