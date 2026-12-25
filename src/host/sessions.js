@@ -350,6 +350,7 @@ export async function submitQueuedStationPrompt({
   manifest,
   profile,
   workerId,
+  modelOverride = null,
 }) {
   const initialSnap = await pass.read()
   const initialOrder = initialSnap.orders.find((o) => o.id === task.payload.orderId)
@@ -436,6 +437,19 @@ export async function submitQueuedStationPrompt({
       answer: clampString(typeof r.data.answer === "string" ? r.data.answer : JSON.stringify(r.data.answer), 2_000),
     }))
     .filter((d) => d.answer.length > 0)
+
+  if (modelOverride && typeof ctx.session?.switchModel === "function") {
+    try {
+      await ctx.session.switchModel({ sessionID: bound.sessionID, model: modelOverride })
+    } catch (err) {
+      return {
+        ok: false,
+        stage: "model",
+        reason: "session_switch_model_failed",
+        message: clampString(String(err?.message ?? err), 200),
+      }
+    }
+  }
 
   const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers })
   let receipt

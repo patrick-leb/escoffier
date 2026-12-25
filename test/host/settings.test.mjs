@@ -138,6 +138,22 @@ test("validateModelRef validates providerID/modelID and optional #variant", () =
   assert.equal(withVariant.normalized, "google-ai-plan/gemini-4-neon#high")
 
   assert.equal(validateModelRef("openrouter/anthropic/claude-sonnet-4").ok, true)
+  assert.deepEqual(validateModelRef("claude-agent/opus[1m]"), {
+    ok: true,
+    providerID: "claude-agent",
+    modelID: "opus[1m]",
+    variant: null,
+    normalized: "claude-agent/opus[1m]",
+  })
+  assert.deepEqual(validateModelRef("claude-agent/opus[1m]#high"), {
+    ok: true,
+    providerID: "claude-agent",
+    modelID: "opus[1m]",
+    variant: "high",
+    normalized: "claude-agent/opus[1m]#high",
+  })
+  assert.equal(validateModelRef("claude-agent/[opus]").ok, false)
+  assert.equal(validateModelRef("claude-agent/opus[1m] extra").ok, false)
   assert.equal(validateModelRef("no-slash").ok, false)
   assert.equal(validateModelRef("/missing-provider").ok, false)
   assert.equal(validateModelRef("missing-model/").ok, false)
@@ -147,6 +163,86 @@ test("validateModelRef validates providerID/modelID and optional #variant", () =
   assert.equal(validateModelRef(null).ok, false)
   assert.ok(VALID_MODEL_AGENTS.includes("head-chef"))
   assert.ok(VALID_MODEL_AGENTS.includes("cook-coder"))
+  assert.ok(VALID_MODEL_AGENTS.includes("sous-chef"))
+})
+
+test("pass_settings persists and validates sous-chef bracketed model without registering a sous-chef agent", async () => {
+  const sb = makeTempSandbox()
+  let pass = null
+  let cleanup = null
+  let cleanupBad = null
+  try {
+    const { repo, settingsPath, dbPath } = setupSettingsSandbox(sb)
+    pass = await openPass({ file: dbPath, profile: "home" })
+    const ctx = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      disablePermission: true,
+      disableForm: true,
+    })
+    attachModelDomain(ctx, [
+      { providerID: "claude-agent", id: "opus[1m]", name: "Claude Opus [1m]", variants: [] },
+      { providerID: "openai", id: "gpt-6.3-astra", name: "GPT-6.3 Astra", variants: [{ id: "medium" }] },
+    ])
+
+    cleanup = await start(ctx, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_000_000,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+
+    const applied = await ctx.__test.invokeTool(
+      "pass_settings",
+      { action: "apply", changes: { models: { "sous-chef": "claude-agent/opus[1m]" } } },
+      { agent: "head-chef", sessionID: "h1" },
+    )
+    assert.equal(applied.ok, true, JSON.stringify(applied))
+    assert.equal(applied.settings.models["sous-chef"], "claude-agent/opus[1m]")
+
+    const got = await ctx.__test.invokeTool("pass_settings", { action: "get" }, { agent: "head-chef", sessionID: "h1" })
+    assert.equal(got.settings.models["sous-chef"], "claude-agent/opus[1m]")
+
+    const saved = JSON.parse(fs.readFileSync(settingsPath, "utf8"))
+    assert.equal(saved.models["sous-chef"], "claude-agent/opus[1m]")
+
+    const agentIds = (await ctx.agent.list()).map((a) => a.id)
+    assert.equal(agentIds.includes("sous-chef"), false)
+
+    await cleanup()
+    cleanup = null
+
+    // Restart with model unavailable: startup flags model:sous-chef without registering a sous-chef agent
+    const ctxBad = createFakeCtx({
+      directory: repo,
+      options: { profile: "home", stations: [".opencode/stations/demo.json"] },
+      disablePermission: true,
+      disableForm: true,
+    })
+    attachModelDomain(ctxBad, [
+      { providerID: "openai", id: "gpt-6.3-astra", name: "GPT-6.3 Astra", variants: [{ id: "medium" }] },
+    ])
+    cleanupBad = await start(ctxBad, {
+      pass,
+      service,
+      product,
+      now: () => 1_700_000_001_000,
+      kitchenHome: sb.kitchenHome,
+      disableTimer: true,
+      disableEventLoop: true,
+    })
+    assert.equal(cleanupBad.controller.state.verificationErrors["model:sous-chef"], "model_not_available")
+    assert.equal(cleanupBad.controller.state.invalidPersistedModels.has("sous-chef"), true)
+    assert.equal((await ctxBad.agent.list()).map((a) => a.id).includes("sous-chef"), false)
+  } finally {
+    if (cleanup) await cleanup()
+    if (cleanupBad) await cleanupBad()
+    if (pass) await pass.close()
+    sb.cleanup()
+  }
 })
 
 test("pass_settings({ action: 'get' }) returns effective settings and availableModels without consent", async () => {

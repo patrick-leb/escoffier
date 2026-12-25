@@ -26,6 +26,8 @@ import {
 export const SETTINGS_FILENAME = "settings.json"
 export const MAX_CONSENT_SUMMARY_LEN = 2000
 
+export const SOUS_CHEF_MODEL_AGENT = "sous-chef"
+
 export const VALID_MODEL_AGENTS = Object.freeze([
   "head-chef",
   "chef-de-partie",
@@ -34,6 +36,7 @@ export const VALID_MODEL_AGENTS = Object.freeze([
   "cook-reviewer",
   "explore",
   "aboyeur-jira",
+  SOUS_CHEF_MODEL_AGENT,
 ])
 
 // "cooks" reaches every line cook. Head is left out, so Head can never rewrite its own rules.
@@ -48,7 +51,7 @@ const POLICY_PATCH_KEYS = new Set(["mode", "memory"])
 const STATION_CHANGE_KEYS = ["id", "patch"]
 
 const PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/
-const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:/[\]-]{0,127}$/
 const VARIANT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/
 
 export function getPrivateSettingsPath(profile, kitchenHome) {
@@ -153,6 +156,17 @@ export function validateModelRef(ref) {
     modelID,
     variant,
     normalized: variant ? `${providerID}/${modelID}#${variant}` : `${providerID}/${modelID}`,
+  }
+}
+
+export function toModelRef(rawRef) {
+  if (typeof rawRef !== "string") return null
+  const parsed = validateModelRef(rawRef)
+  if (!parsed.ok) return null
+  return {
+    providerID: parsed.providerID,
+    id: parsed.modelID,
+    ...(parsed.variant ? { variant: parsed.variant } : {}),
   }
 }
 
@@ -307,7 +321,6 @@ export function readSettingsFile({ profile, kitchenHome }) {
       return { ok: false, reason: "invalid_settings_models", path: settingsPath }
     }
     for (const [agentId, ref] of Object.entries(parsed.models)) {
-      if (agentId === "sous-chef") continue // An older version had an agent with this name.
       if (!VALID_MODEL_AGENT_SET.has(agentId)) {
         return { ok: false, reason: "invalid_settings_model_agent", agentId, path: settingsPath }
       }

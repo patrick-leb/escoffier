@@ -6,7 +6,8 @@ import { HEAD_AGENT_ID } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
 import { readSettingsFile } from "../../src/host/settings.js"
 import { PROBLEM_COUNT_EVERY_MS, PROBLEM_WINDOW_MS, readUnsavedProblems, reportProblem } from "../../src/host/problems.js"
-import { FAILED_UPDATE_FILE, LOOK_BACK_MS, MAX_FIXES_PER_DAY, STALL_MS, UNCERTAIN_MS } from "../../src/host/sous-chef.js"
+import { submitQueuedStationPrompt } from "../../src/host/sessions.js"
+import { SOUS_ORDER_PREFIX, FAILED_UPDATE_FILE, LOOK_BACK_MS, MAX_FIXES_PER_DAY, STALL_MS, UNCERTAIN_MS } from "../../src/host/sous-chef.js"
 import { openPass } from "../../src/pass/index.js"
 import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
@@ -251,10 +252,123 @@ test("Head Chef turns it on and off, and only for a real station", async (t) => 
   assert.equal((await set(null)).settings.sousChef, null)
 })
 
-test("a model saved for the old Sous Chef agent does not break the other settings", async (t) => {
+test("sous-chef model override is kept while an unknown agent is rejected cleanly", async (t) => {
   const k = await kitchen(t, { on: false })
-  fs.writeFileSync(path.join(k.dir, "settings.json"), JSON.stringify({ models: { "sous-chef": "a/b", explore: "a/c" } }), { mode: 0o600 })
-  assert.deepEqual(readSettingsFile({ profile: "home", kitchenHome: k.kitchenHome }).settings.models, { explore: "a/c" })
+  fs.writeFileSync(path.join(k.dir, "settings.json"), JSON.stringify({ models: { "sous-chef": "claude-agent/opus[1m]", explore: "a/c" } }), { mode: 0o600 })
+  assert.deepEqual(readSettingsFile({ profile: "home", kitchenHome: k.kitchenHome }).settings.models, {
+    "sous-chef": "claude-agent/opus[1m]",
+    explore: "a/c",
+  })
+  fs.writeFileSync(path.join(k.dir, "settings.json"), JSON.stringify({ models: { "old-agent": "a/b", explore: "a/c" } }), { mode: 0o600 })
+  const bad = readSettingsFile({ profile: "home", kitchenHome: k.kitchenHome })
+  assert.equal(bad.ok, false)
+  assert.equal(bad.reason, "invalid_settings_model_agent")
+})
+
+test("sous-chef model override switches model for sous-* orders only and skips invalid/non-sous orders", async (t) => {
+  const sb = makeTempSandbox("escoffier-sous-model-")
+  const repo = path.join(fs.realpathSync(sb.base), "hq")
+  fs.mkdirSync(repo)
+  const manifest = createDemoManifest("escoffier", repo, { profile: "home", maxConcurrentWorktrees: 4, landing: "merge" })
+  writeStationManifest(repo, ".opencode/stations/escoffier.json", manifest)
+  const { dir } = writePrivatePolicy(sb.kitchenHome, "home", {
+    version: 1, profile: "home", headRoot: repo, mode: "auto", memory: false, jobs: [], catalog: [], jiraReadTools: [],
+    locations: [{ root: repo, stations: [{ id: "escoffier", manifest: ".opencode/stations/escoffier.json", forgeRepo: "Example/escoffier", jiraSite: null, legacy: {} }] }],
+    slack: { enabled: false, team: null, channels: [] },
+  })
+  fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
+    sousChef: "escoffier",
+    models: { "sous-chef": "claude-agent/opus[1m]" },
+  }), { mode: 0o600 })
+  const pass = await openPass({ file: path.join(dir, "pass.sqlite"), profile: "home" })
+  const clock = { t: 1_700_000_000_000 }
+  const ctx = createFakeCtx({ directory: repo, options: { profile: "home" } })
+  ctx.model = {
+    async list() {
+      return [
+        { providerID: "claude-agent", id: "opus[1m]", name: "Opus 1m", variants: [] },
+        { providerID: "openai", id: "gpt-6.3-astra", name: "Astra", variants: [{ id: "medium" }] },
+      ]
+    },
+  }
+  const cleanup = await start(ctx, {
+    pass, service, product, now: () => (clock.t += 10), kitchenHome: sb.kitchenHome,
+    disableTimer: true, disableEventLoop: true,
+    adminForge: async () => JSON.stringify({ permissions: { push: true } }),
+  })
+  t.after(async () => {
+    await cleanup()
+    await pass.close()
+    sb.cleanup()
+  })
+
+  // Regular order must NOT trigger switchModel
+  await pass.apply({
+    type: "submit", id: "sub:normal", now: (clock.t += 10),
+    order: { id: "regular-1", nodes: [{ id: "n1", station: "escoffier", source: "direct:regular-1:n1", after: [], brief: "Check" }] },
+  })
+  await cleanup.controller.worker.tick()
+  assert.equal(ctx.__test.modelSwitches.length, 0)
+  assert.ok(ctx.__test.prompts.some((p) => p.metadata.orderId === "regular-1"))
+
+  // sous-* order MUST call switchModel before prompt
+  const sousOrderId = `${SOUS_ORDER_PREFIX}abc123def456`
+  await pass.apply({
+    type: "submit", id: "sub:sous", now: (clock.t += 10),
+    order: { id: sousOrderId, nodes: [{ id: "fix", station: "escoffier", source: `build:${sousOrderId}:fix`, after: [], brief: "Fix" }] },
+  })
+  await cleanup.controller.worker.tick()
+  assert.equal(ctx.__test.modelSwitches.length, 1)
+  assert.deepEqual(ctx.__test.modelSwitches[0].model, { providerID: "claude-agent", id: "opus[1m]" })
+  assert.ok(ctx.__test.prompts.some((p) => p.metadata.orderId === sousOrderId))
+
+  // When invalidPersistedModels contains "sous-chef", switchModel is skipped
+  cleanup.controller.state.invalidPersistedModels.add("sous-chef")
+  const sousOrderId2 = `${SOUS_ORDER_PREFIX}invalidskip01`
+  await pass.apply({
+    type: "submit", id: "sub:sous2", now: (clock.t += 10),
+    order: { id: sousOrderId2, nodes: [{ id: "fix", station: "escoffier", source: `build:${sousOrderId2}:fix`, after: [], brief: "Fix 2" }] },
+  })
+  await cleanup.controller.worker.tick()
+  assert.equal(ctx.__test.modelSwitches.length, 1)
+  assert.ok(ctx.__test.prompts.some((p) => p.metadata.orderId === sousOrderId2))
+
+  // When switchModel throws on a sous-* order, prompt is NOT sent and worker requeues the unsent task
+  cleanup.controller.state.invalidPersistedModels.delete("sous-chef")
+  ctx.__test.failSwitchModel = true
+  const sousOrderId3 = `${SOUS_ORDER_PREFIX}switchfail001`
+  await pass.apply({
+    type: "submit", id: "sub:sous3", now: (clock.t += 10),
+    order: { id: sousOrderId3, nodes: [{ id: "fix", station: "escoffier", source: `build:${sousOrderId3}:fix`, after: [], brief: "Fix 3" }] },
+  })
+  await cleanup.controller.worker.tick()
+  assert.equal(ctx.__test.prompts.some((p) => p.metadata.orderId === sousOrderId3), false)
+  const failedTask = (await pass.read()).tasks.find((task) => task.id === `dispatch:${sousOrderId3}:fix`)
+  assert.equal(failedTask.state, "pending")
+  assert.equal(failedTask.result?.reason, "session_switch_model_failed")
+
+  // Direct unit check on submitQueuedStationPrompt error shape with a valid lease
+  clock.t += 60_000
+  const leaseRes = await pass.apply({
+    type: "lease", id: "lease:direct:sous3", now: (clock.t += 10),
+    kind: "station", target: "escoffier", worker: "w-test", ttl: 60_000,
+  })
+  assert.equal(leaseRes.ok, true)
+  assert.ok(leaseRes.value)
+  const directRes = await submitQueuedStationPrompt({
+    ctx,
+    pass,
+    now: () => (clock.t += 10),
+    task: leaseRes.value,
+    stationReg: { id: "escoffier", root: repo },
+    manifest,
+    profile: "home",
+    workerId: "w-test",
+    modelOverride: { providerID: "anthropic", id: "claude-opus-5-6", variant: "high" },
+  })
+  assert.equal(directRes.ok, false)
+  assert.equal(directRes.stage, "model")
+  assert.equal(directRes.reason, "session_switch_model_failed")
 })
 
 /** The schedule step of the loop crashes while `on` is true. */
