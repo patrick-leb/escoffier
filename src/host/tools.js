@@ -64,6 +64,7 @@ import {
   validateSettingsChanges,
 } from "./settings.js"
 import { MAX_BACKLOG_CONCURRENT, MAX_BACKLOG_MIN_AGE_MS } from "./backlog.js"
+import { holdLanded, RECONCILE, REVIEW_FORMAT, reviewerEvidence } from "./review.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
 const INTAKE_ITEM_KEYS = ["source", "provider", "revision", "eligible"]
@@ -87,7 +88,7 @@ function isValidForgeRef(ref) {
 }
 
 /**
- * Verify a PR/MR delivery ref against forge state, occupancy review markers,
+ * Verify a PR/MR delivery ref against forge state, independent review,
  * sensitive-path rules, and the node's effective landing policy.
  */
 export async function verifyDelivery({
@@ -97,7 +98,7 @@ export async function verifyDelivery({
   stationReg,
   stationId,
   source,
-  brief,
+  ctx, order, node, task, now,
   landingRecord,
   records,
   profile,
@@ -122,11 +123,19 @@ export async function verifyDelivery({
   const boardEntry = occ.ok
     ? occ.byStation.get(stationId)?.entriesBySource?.get(source)?.entry ?? null
     : null
+  const proof = await reviewerEvidence({ ctx, records, order, node, task, profile, root: stationReg.root, head: ref.head, now: now() })
+  const current = boardEntry?.headSha === ref.head
+  const verdict = boardEntry?.internalReviewVerdict
   const review = {
-    boardEntry,
+    // Keep breakers and negative board signals. Never transfer approvals from another head.
+    boardEntry: {
+      ...boardEntry,
+      headSha: ref.head,
+      internalReviewVerdict: verdict && verdict !== "PASS" ? verdict : proof.ok ? "PASS" : null,
+    },
     head: ref.head,
-    sharedAudited: Boolean(boardEntry?.sharedAudited),
-    humanApproved: Boolean(boardEntry?.humanApproved),
+    sharedAudited: current && boardEntry.sharedAudited === true,
+    humanApproved: current && boardEntry.humanApproved === true,
   }
   const check = (station) => product.reconcile({ station, expected: ref, observed, review })
   const landingInfo = computeEffectiveLanding({
@@ -135,8 +144,19 @@ export async function verifyDelivery({
   })
   const lands = build && landingInfo.landing === "merge"
   // An open PR with sensitive files is left to the person merging; a merged PR is always checked strictly.
-  const reconciled = check(build && observed.state === "open" ? { ...manifest, sensitivePaths: [] } : manifest)
+  const result = check(build && observed.state === "open" ? { ...manifest, sensitivePaths: [] } : manifest)
+  const reconciled = !occ.ok
+    ? { action: "ask", reasons: [occ.reason ?? "board-unavailable", ...result.reasons] }
+    : proof.ok ? result : {
+        ...result,
+        reasons: [...new Set([proof.reason, ...result.reasons.filter(r => !/^internal-review-(pending|not-passed):none$/.test(r))])],
+      }
   const evidence = {
+    review: proof,
+    // A stale reported head blocks delivery, not recognition that this PR has landed.
+    landed: observed.state === "merged" && Boolean(observed.mergeSha) &&
+      FORGE_REF_KEYS.every(k => k === "head" || observed[k] === ref[k]),
+    observedHead: observed.head,
     observedState: observed.state,
     reconcile: reconciled,
     effectiveLanding: landingInfo.landing,
@@ -150,10 +170,10 @@ export async function verifyDelivery({
   }
   const delivered = reconciled?.action === "external-merge" ||
     (reconciled?.action === "eligible" && (build || observed.state === "merged"))
-  if (delivered && lands && observed.state === "open" && check(manifest).action === "eligible") {
-    return { ok: false, reason: "ready_to_land", evidence, reconciled }
+  if (proof.ok && occ.ok && (lands || !build) && observed.state === "open" && check(manifest).action === "eligible") {
+    return { ok: false, reason: build ? "ready_to_land" : "preflight_verified", evidence, reconciled }
   }
-  if (!delivered) {
+  if (!proof.ok || !delivered) {
     return { ok: false, reason: "delivery_not_verified", evidence, reconciled }
   }
   return { ok: true, reason: null, evidence, reconciled }
@@ -2083,6 +2103,10 @@ export async function registerTools({
         const source = task.payload?.source ?? ""
         const existingDelivery = findRecord(snap, "delivery", taskId)
         const existingData = existingDelivery?.data ?? null
+        if (existingData?.outcome === RECONCILE &&
+            (outcome !== "done" || canonicalJson(ref) !== canonicalJson(existingData.ref))) {
+          return jsonContent({ ok: false, code: "blocked", reason: RECONCILE, nextAction: existingData.summary })
+        }
         const exactSameDelivery = (expectedOutcome) =>
           Boolean(
             existingData &&
@@ -2250,7 +2274,7 @@ export async function registerTools({
               stationReg,
               stationId,
               source,
-              brief: task.payload?.brief ?? orderNode.brief,
+              ctx, order, node: orderNode, task, now,
               landingRecord,
               records: snap.records,
               profile: state.policy.profile,
@@ -2260,7 +2284,14 @@ export async function registerTools({
             })
             evidence = verification.evidence
             const reconciled = verification.reconciled
+            if (existingData?.outcome === RECONCILE && (!evidence?.landed || evidence.mergeSha !== existingData.evidence.mergeSha)) {
+              return jsonContent({ ok: false, code: "blocked", reason: RECONCILE, nextAction: existingData.summary })
+            }
             if (!verification.ok) {
+              if (verification.reason === "preflight_verified") {
+                return jsonContent({ ok: false, code: "blocked", reason: verification.reason,
+                  nextAction: "Review and forge checks passed. Follow merge-guard and station policy; this does not authorize landing. Report done after merge." })
+              }
               if (verification.reason === "ready_to_land") {
                 return jsonContent({
                   ok: false,
@@ -2276,7 +2307,11 @@ export async function registerTools({
                 ? reconciled.reasons[0]
                 : (typeof reconciled?.action === "string" ? reconciled.action : null)
               const safeReason = firstReason ? firstReason.replace(/[^A-Za-z0-9_.:-]/g, "-").slice(0, 48) : ""
-              const blockReason = safeReason ? `delivery_not_verified:${safeReason}` : "delivery_not_verified"
+              const blockReason = `${evidence.landed ? RECONCILE : "delivery_not_verified"}:${safeReason}`
+              if (evidence.landed) {
+                const held = await holdLanded({ pass, now, task, delivery: existingDelivery, ref, evidence })
+                if (!held.ok) return jsonContent({ ok: false, code: held.code, reason: "reconciliation_record_conflict" })
+              }
               await enqueueNotifyEvent({
                 pass,
                 now,
@@ -2297,6 +2332,12 @@ export async function registerTools({
                 code: "blocked",
                 reason: "delivery_not_verified",
                 reconcile: reconciled,
+                ...(evidence.landed ? { reconciliation: RECONCILE } : {}),
+                nextAction: [
+                  evidence.landed ? "Already merged. Do not report failed, redo or land again. Reconcile this merge only." : "Do not land.",
+                  `Resolve ${reconciled.reasons.join(", ")} on ${evidence.observedHead} and report done again.`,
+                  evidence.review.ok ? "" : `Get a fresh direct cook-reviewer child in this dispatch. ${REVIEW_FORMAT}`,
+                ].join(" ").trim(),
               })
             }
           }

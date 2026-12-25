@@ -58,6 +58,10 @@ Only a current, verified, low-risk fact approved for public disclosure may be po
 
 Require complete, fresh evidence for the intended repository, base, revision and diff. Where CI is required, an approval cannot turn failing CI green. New commits invalidate earlier evidence. Missing information or a tripped circuit breaker stops automatic delivery.
 
+For each head, launch a new `cook-reviewer` directly from the assigned station session. The reviewer checks `git rev-parse HEAD` in the worktree and starts its final answer with `VERDICT: PASS` and `REVIEWED_HEAD: <full SHA>` on separate lines. The host rereads OpenCode sessions even after cleanup. Board entries, comments, summaries and short SHAs cannot establish a pass. Preflight ticket deliveries with `pass_report` (`done`) before landing. `preflight_verified` does not replace merge-guard or authorize a merge.
+
+`landed-reconciliation` means the forge confirms a merge but the final report is outstanding. Do not retry the implementation or merge again. Restore the missing evidence for the original PR head, not the squash commit, and report `done` for the same merge.
+
 If someone merges outside the kitchen, verify the actual merge receipt, target and change, including squash merges. Never merge twice. Missing historical evidence or bypassed gates need your review. A closed, unmerged change is not delivery. Keep unresolved cleanup visible even after a verified merge.
 
 ## Issue and milestone changes

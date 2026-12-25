@@ -5,6 +5,7 @@ import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
 import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, enqueueNotifyEvent } from "./notifications.js"
 import { revalidateBoundRoot } from "./sessions.js"
+import { RECONCILE } from "./review.js"
 
 const IDLE_WAIT_MS = 1_500
 // Pass refuses longer cancel and retry reasons.
@@ -151,6 +152,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (!node) return { ok: false, code: "missing", reason: "node_not_found" }
     const taskId = `dispatch:${attemptKey(orderId, node)}`
     const task = snap.tasks.find((t) => t.id === taskId) ?? null
+    const delivery = findRecord(snap, "delivery", taskId)?.data
+    if (delivery?.outcome === RECONCILE) return refuse(RECONCILE, delivery.summary)
     if (!ACTIONS[action].includes(node.state)) {
       return { ok: false, code: "conflict", reason: `cannot_${action}_${node.state}_node` }
     }

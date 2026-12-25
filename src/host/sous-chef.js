@@ -8,6 +8,7 @@ import { enqueueNotifyEvent, recordOrderOrigin, resolveOrderOrigin, sourceMode }
 import { getPrivateProfileDir } from "./policy.js"
 import { PROBLEM_SPACE, repeatedProblems, unsavedProblemsPath } from "./problems.js"
 import { readSessionActivity } from "./rail.js"
+import { RECONCILE } from "./review.js"
 import { validateOrderAgainstPolicy } from "./tools.js"
 
 export const SOUS_ORDER_PREFIX = "sous-"
@@ -63,6 +64,7 @@ async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
   await Promise.all(snap.tasks.map(async (task) => {
     const order = task.kind === "station" ? orders.get(task.payload?.orderId) : null
     if (!order || record("dismissed", order.id)) return
+    if (record("delivery", task.id)?.outcome === RECONCILE) return
     // An order also changes when its slot is freed, so the time of the report comes first.
     const quietFor = at - (record("delivery", task.id)?.reportedAt ?? order.updatedAt)
     const node = order.nodes.find((n) => n.id === task.payload?.nodeId)

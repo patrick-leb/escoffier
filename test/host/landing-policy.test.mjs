@@ -3,6 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
 import { start } from "../../src/host/index.js"
+import { followThroughTick } from "../../src/host/supervisor.js"
 import {
   LANDING_SPACE,
   computeEffectiveLanding,
@@ -16,6 +17,7 @@ import {
   createDemoManifest,
   createFakeCtx,
   makeTempSandbox,
+  reviewHead,
   writePrivatePolicy,
   writeStationManifest,
 } from "./helpers.mjs"
@@ -156,6 +158,11 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true, wra
     headCall,
     shopCtx,
     shopWorker,
+    async restart() {
+      await cleanups[1]()
+      cleanups[1] = await start(shopCtx, deps)
+      return cleanups[1].controller
+    },
     setLanding,
     ref,
     writeBoard,
@@ -163,6 +170,90 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true, wra
     report,
   }
 }
+
+test("train #1696: short-only review holds the merged PR across restart; exact independent review reconciles after cleanup", async t => {
+  const k = await setupKitchen(t, { verifyClaim: async () => true })
+  const orderId = "bl-lazysail-backlog-1419"
+  const taskId = `dispatch:${orderId}:n1`
+  const plan = await k.headCall("pass_plan", { order: { id: orderId, nodes: [
+    { id: "n1", station: "shop", source: "github:example/shop#1419", after: [], brief: "Fix tablet" },
+  ] } })
+  assert.equal(plan.ok, true, JSON.stringify(plan))
+  const dispatch = await k.headCall("pass_dispatch", { proposalId: plan.proposalId })
+  assert.equal(dispatch.ok, true, JSON.stringify(dispatch))
+  await k.shopWorker.tick()
+  const { sessionID, text } = k.shopCtx.__test.prompts.at(-1)
+  assert.match(text, /preflight_verified/)
+  assert.match(text, /VERDICT: PASS\nREVIEWED_HEAD: [a-f0-9]{40}\n/)
+  const dispatchTask = (await k.pass.read()).tasks.find(t => t.id === taskId)
+  assert.ok(dispatchTask.result.dispatchAt < dispatchTask.result.sentAt)
+  const head = "9d2ac7b0809e2ee35937c0cf60a96fc1a8adb0af"
+  Object.assign(k.ref, { head, number: 1696 })
+  const report = (outcome = "done", ref = k.ref) => k.report(taskId, sessionID, outcome, `VERDICT: PASS\nREVIEWED_HEAD: ${head}`, ref)
+  assert.equal((await report("pr-open")).ok, true)
+  k.setPr()
+  const { child, final } = await reviewHead(k.shopCtx, sessionID, head, k.now())
+  final.content[0].text = "VERDICT: PASS\n\n**Acceptance Criteria Check**\nI reviewed clean commit `9d2ac7b0` against `main`."
+  const workdir = path.join(k.sb.kitchenHome, "worktrees", "shop", "1419")
+  k.shopCtx.__test.sessionHistory.get(child.id).unshift(
+    { type: "user", content: [{ type: "text", text: "Review 9d2ac7b" }] },
+    { type: "assistant", agent: "cook-reviewer", finish: "tool-calls", content: [
+      { type: "tool", name: "shell", state: { status: "completed",
+        input: { workdir, command: "git status; git log -1 --oneline; git diff --stat main...HEAD; gh issue view 1419 -R patrick-leb/lazysail --json title,body; rg -n ..." },
+        content: [{ type: "text", text: "On branch chef/wayfarers-path/1419\nnothing to commit, working tree clean\n9d2ac7b0 fix(tablet): ..." }] } },
+    ] })
+  assert.deepEqual((await report()).reconcile.reasons, ["review-full-head-required"])
+  const board = path.join(k.sb.kitchenHome, "state", "shop", "board.json")
+  fs.mkdirSync(path.dirname(board), { recursive: true })
+  fs.writeFileSync(board, JSON.stringify({ stationId: "shop", active: {}, history: [
+    { ticket: "1419", state: "MERGED", headSha: "b".repeat(40), internalReviewVerdict: "PASS" },
+  ] }))
+  k.setPr({ state: "merged", mergeSha: "e0fba663" + "0".repeat(32), mergeable: false })
+  const refused = await report()
+  assert.equal(refused.reconciliation, "landed-reconciliation")
+  assert.match(refused.nextAction, /Already merged.*REVIEWED_HEAD/s)
+  const { state, worker } = await k.restart()
+  assert.equal((await report("failed", null)).reason, "landed-reconciliation")
+  assert.equal((await report("done", { ...k.ref, number: 2 })).reason, "landed-reconciliation")
+  for (const action of ["retry", "cancel"]) {
+    assert.equal((await k.headCall("pass_recover", { orderId, nodeId: "n1", action, reason: "stalled" })).reason, "landed-reconciliation")
+  }
+  const stats = await followThroughTick({ ctx: k.shopCtx, pass: k.pass, state, worker, now: k.now,
+    deps: {}, readActivity: async () => ({ lastAt: 0 }) })
+  assert.deepEqual(stats.actions, [])
+  const status = await k.headCall("pass_status", { orderId })
+  assert.equal(status.tasks.find(x => x.id === taskId).report.outcome, "landed-reconciliation")
+  const fresh = await reviewHead(k.shopCtx, sessionID, head, k.now())
+  await k.restart()
+  const done = await report()
+  assert.equal(done.ok, true, JSON.stringify(done))
+  const delivery = (await k.pass.read()).records.find(r => r.space === "delivery" && r.key === taskId)
+  assert.equal(delivery.data.evidence.review.sessionID, fresh.child.id)
+  assert.equal(delivery.data.evidence.review.head, head)
+})
+
+test("ticket preflight rechecks later decisions and accepts exact proof after train cleanup and reboot", async t => {
+  const k = await setupKitchen(t, { verifyClaim: async () => true })
+  const order = { id: "train", nodes: [
+    { id: "n1", station: "shop", source: "github:example/shop#42", after: [], brief: "Fix tablet" },
+  ] }
+  const plan = await k.headCall("pass_plan", { order })
+  assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+  await k.shopWorker.tick()
+  const { sessionID } = k.shopCtx.__test.prompts.at(-1)
+  const done = () => k.report("dispatch:train:n1", sessionID, "done", "Ready")
+  k.setPr()
+  await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  assert.equal((await done()).reason, "preflight_verified")
+  const newer = await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  newer.final.content[0].text = "VERDICT: CHANGES_REQUESTED"
+  assert.deepEqual((await done()).reconcile.reasons, ["review-not-unambiguous-pass"])
+  await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  assert.equal((await done()).reason, "preflight_verified")
+  await k.restart()
+  k.setPr({ state: "merged", mergeSha: "c".repeat(40), mergeable: false })
+  assert.equal((await done()).ok, true)
+})
 
 test("typed landing on pass_plan narrows monotonically and never broadens a pull-request station", async (t) => {
   const kMerge = await setupKitchen(t, { landing: "merge" })
@@ -223,6 +314,7 @@ test("dispatch-time pull-request or PR-only brief stays pull-request even after 
   assert.doesNotMatch(prompt1.text, /ready_to_land/)
 
   k1.writeBoard("o1", "n1")
+  await reviewHead(k1.shopCtx, prompt1.sessionID, k1.ref.head, k1.now())
   k1.setPr()
   const done1 = await k1.report("dispatch:o1:n1", prompt1.sessionID, "done", "PR ready for human merge")
   assert.equal(done1.ok, true, JSON.stringify(done1))
@@ -245,6 +337,7 @@ test("dispatch-time pull-request or PR-only brief stays pull-request even after 
   assert.doesNotMatch(prompt2.text, /ready_to_land/)
 
   k2.writeBoard("o2", "n1")
+  await reviewHead(k2.shopCtx, prompt2.sessionID, k2.ref.head, k2.now())
   k2.setPr()
   const done2 = await k2.report("dispatch:o2:n1", prompt2.sessionID, "done", "Checked PR ready")
   assert.equal(done2.ok, true, JSON.stringify(done2))
@@ -269,6 +362,7 @@ test("later restriction narrows dispatch-time merge to pull-request", async (t) 
   // Now operator switches station to pull-request BEFORE pass_report(done).
   assert.equal((await k.setLanding("pull-request")).ok, true)
   k.writeBoard("o-narrow", "n1")
+  await reviewHead(k.shopCtx, prompt.sessionID, k.ref.head, k.now())
   k.setPr()
   const done = await k.report("dispatch:o-narrow:n1", prompt.sessionID, "done", "PR ready")
   assert.equal(done.ok, true, JSON.stringify(done))
@@ -337,6 +431,7 @@ test("legacy pre-binding order without landing record fails closed to pull-reque
     )
 
     k.writeBoard(orderId, "n1")
+    await reviewHead(k.shopCtx, session.id, k.ref.head, k.now())
     k.setPr()
     const res = await k.report(`dispatch:${orderId}:n1`, session.id, "done", "Legacy PR done")
     assert.equal(res.ok, true, `${orderId}: ${JSON.stringify(res)}`)
@@ -371,21 +466,20 @@ test("externally merged squash PR requires strict verification and only then unl
 
   const refusedCases = [
     ["missing mergeSha", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, mergeSha: null }) }],
-    ["wrong head", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, head: "b".repeat(40) }) }],
     ["wrong base", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, base: "develop" }) }],
     ["wrong repo", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, repo: "other/shop" }) }],
+    ["wrong head", () => { k.writeBoard("ext1", "n1"); k.setPr(merged) }, { ...k.ref, head: "b".repeat(40) }],
     ["ESCALATED board state", () => { k.writeBoard("ext1", "n1", { state: "ESCALATED" }); k.setPr(merged) }],
-    ["missing review", () => { k.writeBoard("ext1", "n1", { internalReviewVerdict: null }); k.setPr(merged) }],
-    ["stale head review", () => { k.writeBoard("ext1", "n1", { headSha: "d".repeat(40) }); k.setPr(merged) }],
     ["non-PASS review", () => { k.writeBoard("ext1", "n1", { internalReviewVerdict: "CHANGES_REQUESTED" }); k.setPr(merged) }],
     ["red CI", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, ci: "failed" }) }],
     ["unapproved sensitive path", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, files: ["src/auth/login.js"] }) }],
     ["truncated forge evidence", () => { k.writeBoard("ext1", "n1"); k.setPr({ ...merged, complete: false }) }],
   ]
 
-  for (const [label, arrange] of refusedCases) {
+  await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  for (const [label, arrange, reported] of refusedCases) {
     arrange()
-    const bad = await k.report("dispatch:ext1:n1", sessionID, "done", "Attempt")
+    const bad = await k.report("dispatch:ext1:n1", sessionID, "done", "Attempt", reported)
     assert.equal(bad.ok, false, label)
     assert.equal(bad.reason, "delivery_not_verified", label)
     const snap = await k.pass.read()
@@ -446,6 +540,7 @@ test("idempotent repeated pr-open and done succeed while conflicting repeats ret
 
   // Terminal replay (after task is already done)
   k.writeBoard("idem1", "n1")
+  await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
   k.setPr()
   const d1 = await k.report("dispatch:idem1:n1", sessionID, "done", "Done cleanly")
   assert.equal(d1.ok, true)
@@ -519,6 +614,7 @@ test("terminal replay against superseded attempt #1 is refused and retry #2 keep
   assert.doesNotMatch(prompt2.text, /ready_to_land/)
 
   k.writeBoard("ret1", "n1")
+  await reviewHead(k.shopCtx, prompt2.sessionID, k.ref.head, k.now())
   k.setPr()
   const done2 = await k.report("dispatch:ret1:n1#2", prompt2.sessionID, "done", "Attempt 2 PR ready")
   assert.equal(done2.ok, true, JSON.stringify(done2))
@@ -564,6 +660,7 @@ test("pass_dispatch landing write failure emits warning and prompt fails closed 
   assert.doesNotMatch(prompt.text, /ready_to_land/)
 
   k.writeBoard("failbind1", "n1")
+  await reviewHead(k.shopCtx, prompt.sessionID, k.ref.head, k.now())
   k.setPr()
   const done = await k.report("dispatch:failbind1:n1", prompt.sessionID, "done", "Closed safely")
   assert.equal(done.ok, true, JSON.stringify(done))

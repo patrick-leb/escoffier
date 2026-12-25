@@ -2,6 +2,16 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 
+export async function reviewHead(ctx, parentID, head, at = Date.now()) {
+  const { id } = await ctx.session.create({ parentID, agent: "cook-reviewer" })
+  const child = ctx.__test.sessions.get(id)
+  Object.assign(child, { outcome: "succeeded", time: { created: at, busy: at, idle: at } })
+  const final = { id: `msg_${id}`, type: "assistant", agent: child.agent, finish: "stop",
+    time: { created: at, completed: at }, content: [{ type: "text", text: `VERDICT: PASS\nREVIEWED_HEAD: ${head}` }] }
+  ctx.__test.sessionHistory.get(id).push(final, { type: "idle", outcome: "succeeded" })
+  return { child, final }
+}
+
 export function makeTempSandbox(prefix = "escoffier-test-") {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
   const kitchenHome = path.join(base, "kitchen-home")

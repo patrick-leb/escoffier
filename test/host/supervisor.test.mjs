@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { reviewHead } from "./helpers.mjs"
 import fs from "node:fs"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
@@ -1013,7 +1014,9 @@ test("checkExternalMerges polls held open PRs via verifyDelivery with 5->60 min 
 
   // PR merges externally -> detected on next check, notifies supervisor.
   prState = "merged"
+  await reviewHead(k.ctx, p.sessionID, HEAD_SHA, k.now())
   const mergedRes = await checkExternalMerges({
+    ctx: k.ctx,
     pass: k.pass,
     product,
     state: k.state,
@@ -1084,6 +1087,10 @@ test("checkExternalMerges escalates unverified merges without releasing and stop
   })
   assert.equal(firstCheck.unverified, 2)
   assert.equal(firstCheck.merged, 0)
+  const lateFailure = await k.invoke("pass_report", {
+    taskId: "dispatch:o1:n1", outcome: "failed", summary: "Could not verify", ref: null,
+  }, { agent: STATION_AGENT_ID, sessionID: p1.sessionID })
+  assert.equal(lateFailure.reason, "landed-reconciliation")
   const snap1 = await k.pass.read()
   assert.equal(snap1.orders.find((o) => o.id === "o1").nodes[0].held, true)
   assert.ok(snap1.records.some((r) => r.space === "decision" && r.data.reason === "external_merge_unverified"))

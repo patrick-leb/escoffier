@@ -2084,10 +2084,10 @@ export function createWorker({
         : null
       const admission = await step("admit", admitWaitingNodes)
       const dispatches = await step("dispatch", pumpStationDispatches)
+      await step("external-merges", () => checkExternalMerges({ ctx, pass, product, state, now, kitchenHome, deps, worker: { releaseNode } }))
       if (deps.enableSupervisors === true) {
         await step("follow-through", () => followThroughTick({ ctx, pass, state, worker: { releaseNode, admitWaitingNodes, wakeStations }, now, deps, report }))
       }
-      await step("external-merges", () => checkExternalMerges({ pass, product, state, now, kitchenHome, deps, worker: { releaseNode } }))
       await step("knowledge", () => pumpKnowledgeTasks({ pass, now, workerId, memoryWriter: deps.memoryWriter ?? null }))
       const notifications = await step("notify", () => drainHeadNotifications({ ctx, pass, state, now }))
       const schedules = await step("schedule", tickSchedules)

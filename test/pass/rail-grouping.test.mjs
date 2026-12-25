@@ -123,6 +123,7 @@ test("exact escoffier-automation-rollout repro yields Orders 3, Cooking 0, Serve
 })
 
 test("classifyNodeLane distinguishes mixed cooking phases from unverified awaiting-pickup", () => {
+  assert.equal(classifyNodeLane({ nodeState: "sent", outcome: "landed-reconciliation", prState: { state: "merged" } }).phase, "blocked")
   assert.equal(
     classifyNodeLane({ nodeState: "sent", activity: { state: "unknown", count: 0 } }).lane,
     "orders",
@@ -224,6 +225,7 @@ test("GUI contract grouping mirror matches src/rail/grouping.js exactly", () => 
     { nodeState: "done", needsApproval: true },
     { nodeState: "failed", needsApproval: true },
     // activity & board
+    { nodeState: "sent", outcome: "landed-reconciliation", prState: { state: "merged" } },
     { nodeState: "sent", boardState: "ESCALATED" },
     { nodeState: "sent", activity: { state: "active", count: 1, lastAt: 1, agents: [] } },
     { nodeState: "sent", boardState: "CI_RUNNING" },

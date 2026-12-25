@@ -3,6 +3,7 @@ import { stationRules } from "./activation.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
 import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
+import { REVIEW_FORMAT } from "./review.js"
 
 export const MAX_PREDECESSOR_SUMMARY_LEN = 2_000
 export const MAX_PREDECESSOR_TOTAL_LEN = 8_000
@@ -414,6 +415,11 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
             `- Never start work on the issues you create.`,
           ]
         : [`- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`]),
+    ...(reportOnly || admin ? [] : [
+      `- Spawn a fresh direct cook-reviewer child for this attempt and each changed head. Give it the worktree path and full SHA. ${REVIEW_FORMAT}`,
+      `- Record PASS with --head-sha and report done before cleanup. If already merged but refused, reconcile only: never report failed, redo or land again.`,
+      ...(build ? [] : [`- Before entering a merge train or landing, preflight with pass_report done on the open PR. Require preflight_verified AND merge-guard and station approval. Report done again after merge.`]),
+    ]),
     ...(reportOnly || admin || requireCi
       ? []
       : [`- This project does not require CI. Never wait for it: run the project's own checks in the worktree, fix what fails, and say in the pull request what you ran.`]),
@@ -545,6 +551,8 @@ export async function submitQueuedStationPrompt({
     nodeId: task.payload.nodeId,
   })
   const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers, predecessors })
+  // A queued prompt may start the reviewer before prompt() returns its receipt.
+  const dispatchAt = now()
   let receipt
   try {
     receipt = await ctx.session.prompt({
@@ -569,7 +577,7 @@ export async function submitQueuedStationPrompt({
       fence: task.fence,
       state: "uncertain",
       due: null,
-      result: { reason: "prompt_submission_ambiguous", sessionID: bound.sessionID, error: clampString(String(err?.message ?? err), 200) },
+      result: { reason: "prompt_submission_ambiguous", sessionID: bound.sessionID, dispatchAt, error: clampString(String(err?.message ?? err), 200) },
     })
     return { ok: false, stage: "prompt", reason: "prompt_submission_ambiguous" }
   }
@@ -586,6 +594,7 @@ export async function submitQueuedStationPrompt({
     result: {
       sessionID: bound.sessionID,
       messageID: receipt?.id ?? receipt?.messageID ?? null,
+      dispatchAt,
       sentAt,
     },
   })
@@ -694,7 +703,8 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
       now: now(),
       taskId: task.id,
       state: "sent",
-      result: { sessionID: binding.data.sessionID, reconciledFrom: "authoritative_session_metadata" },
+      result: { sessionID: binding.data.sessionID, reconciledFrom: "authoritative_session_metadata",
+        ...(task.result?.dispatchAt != null ? { dispatchAt: task.result.dispatchAt } : {}) },
     })
   }
 

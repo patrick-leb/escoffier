@@ -4,6 +4,7 @@ import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
   HEAD_AGENT_ID,
   STATION_AGENT_ID,
+  TERMINAL_OUTCOMES,
   clampString,
   hasOnlyAllowedKeys,
   isBuildSource,
@@ -20,6 +21,7 @@ import { executeRecoverAction } from "./recover-tool.js"
 import { ensureBoundRoot, revalidateBoundRoot } from "./sessions.js"
 import { STALL_MS, UNCERTAIN_MS } from "./sous-chef.js"
 import { verifyDelivery } from "./tools.js"
+import { holdLanded, RECONCILE } from "./review.js"
 
 export const SUPERVISOR_TOKEN_CAP = DEFAULT_HQ_AUTOCOMPACT_TOKENS
 export const MAX_IDLE_NUDGES = 2
@@ -814,6 +816,7 @@ export async function followThroughTick({
     const node = order?.nodes.find((n) => n.id === nodeId)
     if (!order || !node) continue
     if (task.state === "superseded" || node.state === "done") continue
+    if (findRecord(snap, "delivery", task.id)?.data?.outcome === RECONCILE) continue
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
     // Backlog failures are suppressed, not retried. The terminal sweep assigns
     // unsaved work to the station independently of the recovery ladder.
@@ -1074,6 +1077,7 @@ export function nextExternalMergeDeadline(snap, at) {
  * Never releases a node unless `verification.ok` is strictly true.
  */
 export async function checkExternalMerges({
+  ctx,
   pass,
   product,
   state,
@@ -1094,7 +1098,9 @@ export async function checkExternalMerges({
       if (!localStations?.has(node.station)) continue
       if (!node.held || (node.state !== "done" && node.state !== "reserved")) continue
       const taskId = `dispatch:${attemptKey(order.id, node)}`
-      const delivery = findRecord(snap, "delivery", taskId)?.data
+      const receipt = findRecord(snap, "delivery", taskId)
+      const delivery = receipt?.data
+      if (node.state === "reserved" && TERMINAL_OUTCOMES.has(delivery?.outcome)) continue
       const task = snap.tasks.find((t) => t.id === taskId)
       const ref = isPrRef(delivery?.ref) ? delivery.ref : isPrRef(task?.result?.ref) ? task.result.ref : null
       if (!ref) continue
@@ -1115,7 +1121,7 @@ export async function checkExternalMerges({
         stationReg,
         stationId: node.station,
         source: node.source,
-        brief: node.brief,
+        ctx, order, node, task, now,
         landingRecord,
         records: snap.records,
         profile: state.policy.profile,
@@ -1129,6 +1135,12 @@ export async function checkExternalMerges({
       const version = existing?.version ?? 0
       const observedState = verification.evidence?.observedState ?? null
       const attempts = (existing?.data?.attempts ?? 0) + 1
+
+      // Even a verified external merge must not be retried while waiting for the final report.
+      if (node.state === "reserved" && verification.evidence?.landed && delivery?.outcome !== RECONCILE) {
+        const held = await holdLanded({ pass, now, task, delivery: receipt, ref, evidence: verification.evidence })
+        if (!held.ok) continue
+      }
 
       if (observedState === "merged" && verification.ok) {
         // Notify and release BEFORE marking merged so crashes retry instead of losing side effects.
@@ -1220,7 +1232,7 @@ export async function checkExternalMerges({
           taskId,
           stationId: node.station,
           reason: "external_merge_unverified",
-          summary: `PR #${ref.number} on ${ref.repo} merged without passing verification (${verification.reason ?? "unknown"}).`,
+          summary: `PR #${ref.number} on ${ref.repo} merged. Reconcile ${verification.evidence.observedHead} (${verification.reconciled.reasons.join(", ")}). Do not redo or land again.`,
         })
         if (!escalation.ok) continue
         await pass.apply({

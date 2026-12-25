@@ -1,0 +1,84 @@
+import { attemptKey, nodeBindingKey } from "../pass/validate.js"
+import { STATION_AGENT_ID } from "./constants.js"
+
+export const REVIEW_FORMAT = [
+  "Check git rev-parse HEAD in the worktree. Start the final review with these two plain lines, substituting the actual full SHA. Use CHANGES_REQUESTED instead of PASS for a rejection. Example:",
+  "VERDICT: PASS",
+  "REVIEWED_HEAD: 0123456789abcdef0123456789abcdef01234567",
+].join("\n")
+
+const rejected = reason => ({ ok: false, reason })
+
+// Read durable V2 sessions, not the parent's transcript, board or a cached PASS.
+// Re-read on every check: a later review can revoke preflight approval.
+export async function reviewerEvidence({ ctx, records, order, node, task, profile, root, head, now }) {
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) return rejected("full-pr-head-required")
+  if (!node || task?.id !== `dispatch:${attemptKey(order.id, node)}`) return rejected("review-attempt-mismatch")
+  const binding = records.find(r => r.space === "binding" && r.key === nodeBindingKey(order, node))?.data
+  const parentID = binding?.sessionID
+  // finish replaces the task result. Keep the original time fence when auditing a held PR.
+  const prior = task.state === "done" && records.find(r => r.space === "delivery" && r.key === task.id)?.data?.evidence?.review
+  const since = task.result?.dispatchAt ?? task.result?.sentAt ?? prior?.since ?? task.due
+  if (!parentID || binding.status !== "ready" || binding.agent !== STATION_AGENT_ID ||
+      binding.root !== root || binding.profile !== profile || !Number.isSafeInteger(since) ||
+      (prior?.parentID && prior.parentID !== parentID) ||
+      (task.result?.sessionID && task.result.sessionID !== parentID)) return rejected("review-binding-mismatch")
+
+  try {
+    const reviews = []
+    let cursor
+    do {
+      const page = await ctx.session.list(cursor ? { cursor } : { parentID })
+      for (const child of page.data) {
+        if (child.parentID !== parentID || child.agent !== "cook-reviewer") continue
+        if (!Number.isSafeInteger(child.time?.created)) return rejected("review-time-unknown")
+        if (child.time.created >= Math.max(since, binding.boundAt ?? 0)) reviews.push(child)
+      }
+      cursor = page.cursor.next
+    } while (cursor)
+    if (!reviews.length) return rejected("missing-review-evidence")
+    reviews.sort((a, b) => b.time.created - a.time.created)
+    const [child, ...older] = reviews
+    const { created, busy, idle } = child.time
+    if (!child.id || child.id === parentID || child.fork || child.revert ||
+        child.outcome !== "succeeded" || !Number.isSafeInteger(idle) || idle > now || busy > idle)
+      return rejected("review-not-completed")
+    if (older.some(r => !Number.isSafeInteger(r.time.idle) || r.time.busy > r.time.idle || r.time.idle >= created))
+      return rejected("conflicting-review-sessions")
+
+    const messages = await ctx.session.context({ sessionID: child.id })
+    const last = messages.at(-1)
+    if (last?.type === "idle" && (last.outcome !== "succeeded" || last.error)) return rejected("review-not-completed")
+    const final = last?.type === "idle" ? messages.at(-2) : last
+    if (!final || final.type === "compaction" || !messages.some(m => m.type === "assistant"))
+      return rejected("review-context-unavailable")
+    if (final?.type !== "assistant" || final.agent !== "cook-reviewer" || final.finish !== "stop" ||
+        final.error || !final.id || !Number.isSafeInteger(final.time?.created) || !Number.isSafeInteger(final.time?.completed) ||
+        !(created <= final.time.created && final.time.created <= final.time.completed && final.time.completed <= idle))
+      return rejected("review-not-completed")
+    const text = final.content.filter(p => p.type === "text").map(p => p.text).join("").trim()
+    if (!/^VERDICT: PASS\r?\n/.test(text) || (text.match(/\bverdict\b/gi) ?? []).length !== 1 ||
+        /\bCHANGES[ _-]REQUESTED\b|^\s*(?:\*{1,2})?(?:FAIL(?:ED)?|REJECT(?:ED)?|BLOCKED)\b/im.test(text))
+      return rejected("review-not-unambiguous-pass")
+    const sha = /^VERDICT: PASS\r?\nREVIEWED_HEAD: ([a-f0-9]{40}|[a-f0-9]{64})(?:\r?\n|$)/.exec(text)?.[1]
+    if (!sha || (text.match(/\breviewed_head\b/gi) ?? []).length !== 1) return rejected("review-full-head-required")
+    if (sha !== head) return rejected("stale-review-head")
+    return { ok: true, taskId: task.id, parentID, sessionID: child.id, messageID: final.id, head, since, completed: final.time.completed }
+  } catch {
+    return rejected("review-session-unavailable")
+  }
+}
+
+export const RECONCILE = "landed-reconciliation"
+
+export async function holdLanded({ pass, now, task, delivery, ref, evidence }) {
+  const at = now()
+  const version = delivery?.version ?? 0
+  const landedRef = { ...ref, head: evidence.observedHead }
+  const summary = `Already merged #${ref.number}. Do not redo or land again. Reconcile ${landedRef.head}: ${evidence.reconcile.reasons.join(", ")}. Restore evidence and report done for this merge only.`
+  return pass.apply({
+    type: "put", id: `landed:${task.id}:${version}`, now: at, space: "delivery", key: task.id, version,
+    data: { taskId: task.id, stationId: task.target, source: task.payload.source, outcome: RECONCILE,
+      summary, ref: landedRef, evidence, reportedAt: at },
+  })
+}
