@@ -1093,9 +1093,7 @@ test("checkExternalMerges escalates unverified merges without releasing and stop
   assert.equal(snap1.orders.find((o) => o.id === "o1").nodes[0].held, true)
   assert.ok(snap1.records.some((r) => r.space === "decision" && r.data.reason === "external_merge_unverified"))
 
-  // Closed PR on a fresh order stops polling and notifies supervisor.
-  prState = "closed"
-  ci = "passed"
+  // A merge with no Head origin stays held and retries routing with backoff.
   await k.pass.apply({
     type: "submit", id: "submit:o3", now: k.now(),
     order: { id: "o3", nodes: [{ id: "n1", station: "demo", source: "build:o3:n1", after: [], brief: "PR 3" }] },
@@ -1107,6 +1105,18 @@ test("checkExternalMerges escalates unverified merges without releasing and stop
   await k.pass.apply({
     type: "reserve", id: "res:o3", now: k.now(), orderId: "o3", nodeId: "n1", limit: 3, occupied: [],
   })
+  const unrouted = await checkExternalMerges({ ...k, product, kitchenHome: k.sb.kitchenHome, deps })
+  assert.equal(unrouted.results[0].reason, "escalation_origin_missing")
+  assert.match(unrouted.results[0].nextAction, /orderId or taskId/)
+  const waiting = await k.pass.read()
+  assert.equal(waiting.orders.find(o => o.id === "o3").nodes[0].held, true)
+  const nextCheckAt = nextExternalMergeDeadline(waiting, k.clock.t)
+  assert.ok(nextCheckAt > k.clock.t)
+
+  // A closed PR stops polling and notifies the supervisor.
+  k.clock.t = nextCheckAt + 1
+  prState = "closed"
+  ci = "passed"
   const closedCheck = await checkExternalMerges({
     pass: k.pass, product, state: k.state, now: k.now, kitchenHome: k.sb.kitchenHome, deps, worker: k.worker,
   })
@@ -1789,4 +1799,105 @@ test("parking preserves unsafe holds and never falls back to a prompt", async t 
   blocked = false
   await k.tick()
   assert.equal((await k.pass.read()).orders[0].nodes[0].held, false)
+})
+
+for (const race of ["question before cancel", "report before cancel", "question before park", "question after release", "report after release"]) {
+  test(`autonomous follow-through respects a ${race}`, async t => {
+    const k = await setupKitchen(t)
+    const head = await k.createHeadSession()
+    const target = { orderId: "race", nodeId: "n1", stationId: "demo", taskId: "dispatch:race:n1" }
+    await k.planAndDispatch({ id: "race", nodes: [
+      { id: "n1", station: "demo", source: "direct:race:n1", after: [], brief: "Test" },
+    ] }, head)
+    await k.tick()
+    const task = (await k.pass.read()).tasks.find(t => t.id === target.taskId)
+    const afterRelease = race.endsWith("after release")
+    const question = race.startsWith("question")
+    if (afterRelease) {
+      assert.ok((await k.pass.apply({ type: "finish", id: "failed", now: k.now(), taskId: task.id,
+        state: "failed", result: { outcome: "failed" } })).ok)
+    }
+    assert.ok((await k.pass.apply({ type: "put", id: "ready", now: k.now(), space: FOLLOW_THROUGH_SPACE,
+      key: "race:n1", version: 0, data: { ...target, lastTaskId: task.id, nudges: MAX_IDLE_NUDGES,
+        supervisorNotified: true, recovers: race.endsWith("park") ? MAX_AUTO_RECOVERS : 0 } })).ok)
+
+    let injected = 0
+    async function inject() {
+      injected++
+      if (question) {
+        assert.ok((await escalateDecision({ ...k, ...target, reason: "security review", category: "security" })).ok)
+      } else {
+        const report = { taskId: task.id, outcome: "failed", noRetryReason: "external", summary: "Outage", ref: null }
+        if (afterRelease) {
+          // A late durable report, even if the task result has no classification.
+          assert.ok((await k.pass.apply({ type: "put", id: "late", now: k.now(), space: "delivery",
+            key: task.id, version: 0, data: { ...report, source: task.payload.source, stationId: task.target } })).ok)
+        } else {
+          assert.ok((await k.invoke("pass_report", report, { agent: STATION_AGENT_ID, sessionID: task.result.sessionID })).ok)
+        }
+      }
+    }
+    const result = await followThroughTick({ ...k, deps: {},
+      readActivity: async () => { await inject(); return { lastAt: 0 } },
+      worker: { ...k.worker, releaseNode: async args => {
+        const released = await k.worker.releaseNode(args)
+        if (afterRelease && released.ok && !args.checkOnly) await inject()
+        return released
+      } },
+    })
+    assert.equal(injected, 1)
+    assert.equal(result.recovered + result.parked, 0)
+    const snap = await k.pass.read()
+    assert.equal(snap.tasks.find(t => t.id === task.id).state, question && !afterRelease ? "sent" : "failed")
+    assert.equal(snap.tasks.some(t => t.id === `${task.id}#2`), false)
+    if (question) {
+      assert.equal(snap.records.find(r => r.data.kind === "human_decision").data.status, "pending")
+      assert.equal(nextFollowThroughDeadline(snap, k.now() + FOLLOW_THROUGH_COOLDOWN_MS, "home"), null)
+    } else {
+      assert.equal(snap.records.find(r => r.space === "delivery").data.noRetryReason, "external")
+      assert.equal((await followThroughTick({ ...k, deps: {} })).parked, 1)
+    }
+  })
+}
+
+test("pending questions pause only their own cooldown until expiry or settlement", () => {
+  const target = { orderId: "o", nodeId: "n" }
+  const follow = { space: FOLLOW_THROUGH_SPACE, key: "o:n", data: { ...target, lastTaskId: "dispatch:o:n", nextActionAt: 1 } }
+  const question = { space: "decision", data: { ...target, kind: "human_decision", status: "pending", profile: "home", taskId: "dispatch:o:n#2" } }
+  const snap = { orders: [{ id: "o", nodes: [{ id: "n", attempt: 2 }] }], records: [follow, question] }
+  const deadline = () => nextFollowThroughDeadline(snap, 100, "home")
+  assert.equal(deadline(), null)
+  question.data.expiresAt = 5000
+  assert.equal(deadline(), 5000)
+  question.data.expiresAt = 50
+  assert.equal(deadline(), 1100)
+  delete question.data.expiresAt
+  question.data.taskId = "dispatch:o:n"
+  assert.equal(deadline(), 1100)
+  question.data.taskId = null
+  assert.equal(deadline(), null)
+  question.data.status = "consumed"
+  assert.equal(deadline(), 1100)
+})
+
+test("a supervisor must identify a routable Head dispatch for a categorized escalation", async t => {
+  const k = await setupKitchen(t)
+  const sup = await ensureSupervisorBinding({ ...k, policy: k.state.policy, profile: "home", workerId: "w" })
+  const caller = { agent: STATION_AGENT_ID, sessionID: sup.sessionID }
+  const ask = input => k.invoke("pass_escalate", { category: "security", reason: "Access change", ...input }, caller)
+  const before = await k.pass.read()
+  for (const input of [{}, { orderId: "missing", category: "product-purpose" }]) {
+    const refusal = await ask(input)
+    assert.equal(refusal.reason, "escalation_origin_missing")
+    assert.match(refusal.nextAction, /orderId or taskId/)
+  }
+  assert.deepEqual(await k.pass.read(), before)
+  const head = await k.createHeadSession()
+  await k.planAndDispatch({ id: "routed", nodes: [
+    { id: "n1", station: "demo", source: "direct:routed:n1", after: [], brief: "Test" },
+  ] }, head)
+  const decision = await ask({ taskId: "dispatch:routed:n1" })
+  assert.ok(decision.ok, JSON.stringify(decision))
+  await drainHeadNotifications(k)
+  assert.ok(k.synthetics.some(s => s.sessionID === head && s.resume && s.text.includes(decision.decisionId)))
 })

@@ -1,6 +1,6 @@
 import { noRetryReason } from "../pass/failures.js"
 import { attemptKey, bindingKey } from "../pass/validate.js"
-import { decisionCategory, decisionNode, dispatchTarget, humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
+import { decisionCategory, decisionNode, dispatchTarget, inDecisionProfile, pendingQuestion } from "../pass/decisions.js"
 import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
   HEAD_AGENT_ID,
@@ -426,6 +426,12 @@ export async function escalateDecision({
       return { ok: false, code: "stale", reason: "decision_node_completed" }
     }
   }
+  const resolvedOrigin = orderId ? resolveOrderOrigin(snap, orderId, state.policy.profile) : null
+  if (category && (!resolvedOrigin?.sessionID.trim() || resolvedOrigin.profile !== state.policy.profile ||
+      (resolvedOrigin.root && resolvedOrigin.root !== state.policy.headRoot))) {
+    return { ok: false, code: "blocked", reason: "escalation_origin_missing",
+      nextAction: "No matching Head Chef conversation. Supply the affected orderId or taskId from a Head Chef dispatch. Keep the work on hold; do not proceed without a decision." }
+  }
   const fingerprint = JSON.stringify([stationId, orderId, nodeId, taskId, safeReason, safeSummary, safeQuestion, normOpts.options, ...(category ? [category] : [])])
   const base = `esc-${sha256Hex(fingerprint).slice(0, 16)}`
   let id = base
@@ -437,7 +443,6 @@ export async function escalateDecision({
     if (previous.data.status === "pending") return { ok: true, existing: true, decisionId: id, record: previous }
     id = `${base}-${generation}`
   }
-  const resolvedOrigin = orderId ? resolveOrderOrigin(snap, orderId, state.policy.profile) : null
   const ts = now()
 
   const data = {
@@ -565,7 +570,7 @@ export function createEscalateTool({ pass, state, now }) {
         nodeId: { type: "string" },
         taskId: { type: "string" },
         stationId: { type: "string" },
-        category: { type: "string", description: "security or product-purpose. Decide other questions yourself or park with pass_report." },
+        category: { type: "string", description: "security or product-purpose. Supervisors must supply the affected orderId or taskId so Head Chef can receive the question. Decide other questions yourself or park with pass_report." },
         reason: { type: "string" },
         summary: { type: "string" },
         question: { type: "string" },
@@ -669,7 +674,7 @@ export function evaluateFollowThrough({ task, followRecord, strictConsent = true
 }
 
 /** Earliest future follow-through cooldown deadline for `worker.js`'s `nextDeadline`. */
-export function nextFollowThroughDeadline(snap, at) {
+export function nextFollowThroughDeadline(snap, at, profile = null) {
   if (!snap || !Array.isArray(snap.records)) return null
   let earliest = Infinity
   for (const rec of snap.records) {
@@ -677,7 +682,12 @@ export function nextFollowThroughDeadline(snap, at) {
     if (rec.data?.escalated === true) continue
     const nextAt = rec.data?.nextActionAt
     if (!Number.isFinite(nextAt)) continue
-    const candidate = Math.max(nextAt, at + MIN_DEADLINE_FLOOR_MS)
+    const node = decisionNode(snap.orders ?? [], rec.data)
+    const taskId = node ? `dispatch:${attemptKey(rec.data.orderId, node)}` : rec.data.lastTaskId
+    const question = pendingQuestion(snap, rec.data, taskId, profile, at)
+    // An answer wakes the worker via Pass. Otherwise wait for expiry, not a spent cooldown.
+    if (question && !Number.isSafeInteger(question.expiresAt)) continue
+    const candidate = Math.max(nextAt, question?.expiresAt ?? 0, at + MIN_DEADLINE_FLOOR_MS)
     if (candidate < earliest) earliest = candidate
   }
   return Number.isFinite(earliest) ? earliest : null
@@ -794,10 +804,7 @@ export async function followThroughTick({
     if (dismissalCovers(findRecord(snap, "dismissed", orderId), node)) continue
 
     // Recovery must not replace a real open question or resume its cook.
-    if (snap.records.some(r => r.space === "decision" && r.data?.kind === "human_decision" &&
-        r.data.status === "pending" && !humanQuestionExpired(r.data, at) && inDecisionProfile(r.data, state.policy.profile) &&
-        r.data.orderId === orderId && r.data.nodeId === nodeId &&
-        (r.data.taskId == null || r.data.taskId === task.id))) continue
+    if (pendingQuestion(snap, task.payload, task.id, state.policy.profile, at)) continue
 
     if (task.state === "sent") {
       const sessionID = task.result?.sessionID
@@ -999,7 +1006,7 @@ export async function followThroughTick({
           parkPending: false, parkReason: plan.reason, parkedAt: at, nextActionAt: null },
       }
       try {
-        if (await parkAttempt({ ctx, pass, worker, task, marker })) {
+        if (await parkAttempt({ ctx, pass, worker, task, marker, profile: state.policy.profile })) {
           stats.parked++
           stats.actions.push({ orderId, nodeId, ...plan })
         }
@@ -1189,7 +1196,8 @@ export async function checkExternalMerges({
           reason: "external_merge_unverified",
           summary: `PR #${ref.number} on ${ref.repo} merged without passing verification (${verification.reason ?? "unknown"}).`,
         })
-        if (!escalation.ok) continue
+        if (!escalation.ok && escalation.reason !== "escalation_origin_missing") continue
+        const nextCheckAt = escalation.ok ? null : ts + externalMergeDelayMs(attempts)
         await pass.apply({
           type: "put",
           id: `extmerge:${taskId}:escalated:${version}:${ts}`,
@@ -1202,17 +1210,18 @@ export async function checkExternalMerges({
             nodeId: node.id,
             stationId: node.station,
             taskId,
-            status: "escalated",
+            status: escalation.ok ? "escalated" : "waiting",
             attempts,
             lastCheckedAt: ts,
             lastObservedState: "merged",
-            lastReason: verification.reason ?? "delivery_not_verified",
-            nextCheckAt: null,
+            lastReason: escalation.ok ? verification.reason ?? "delivery_not_verified" : escalation.reason,
+            nextCheckAt,
             ref,
           },
         })
         stats.unverified++
-        stats.results.push({ orderId: order.id, nodeId: node.id, taskId, observedState: "merged", unverified: true })
+        stats.results.push({ orderId: order.id, nodeId: node.id, taskId, observedState: "merged", unverified: true,
+          ...(!escalation.ok ? { reason: escalation.reason, nextAction: escalation.nextAction, nextCheckAt } : {}) })
       } else if (observedState === "closed") {
         await enqueueNotifyEvent({
           pass,

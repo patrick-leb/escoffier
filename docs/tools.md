@@ -242,7 +242,7 @@ The host builds every GitHub request itself, reads each item back, and answers w
 
 **`pass_escalate`** lets a bound station or supervisor session (or Head Chef at `headRoot`) open a pending `human_decision` record in Pass (`space: "decision"`). Use `category: "security"` for a security decision or `category: "product-purpose"` to change the product goal. Decide other questions at the station or park with a failed report. The tool rejects any other explicit category without changing the report. Legacy questions without a category stay open as `uncategorized` without interrupting you.
 
-`pass_escalate` requires `reason` and accepts optional `orderId`, `nodeId`, `taskId`, `stationId`, `summary`, `question`, and `options` (`id`, `label`, `description`, `recommended`). It never grants approval automatically; Head Chef resolves pending human decisions via `pass_recover` with `action: "answer"`.
+`pass_escalate` requires `reason` and accepts optional `orderId`, `nodeId`, `taskId`, `stationId`, `summary`, `question`, and `options` (`id`, `label`, `description`, `recommended`). Supervisors must identify the affected dispatch by `orderId` or `taskId`. If no matching Head Chef conversation is recorded, a categorized question returns `escalation_origin_missing` without opening a decision. Keep the work on hold. The tool never grants approval automatically; Head Chef resolves pending human decisions via `pass_recover` with `action: "answer"`.
 
 **`pass_intake_report`** requires the bound Work `aboyeur-jira` session and an active local agent run:
 

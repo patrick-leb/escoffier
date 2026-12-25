@@ -139,7 +139,7 @@ export function nextDeadline(snap, policy, at) {
     }
   }
 
-  consider(nextFollowThroughDeadline(snap, at))
+  consider(nextFollowThroughDeadline(snap, at, policy.profile))
   consider(nextExternalMergeDeadline(snap, at))
 
   return Number.isFinite(earliest) ? earliest : null

@@ -10,6 +10,13 @@ export function decisionNode(orders, data) {
   return orders.find(o => o.id === data.orderId)?.nodes.find(n => n.id === data.nodeId)
 }
 
+export function pendingQuestion(snap, {orderId, nodeId}, taskId, profile, now) {
+  return snap.records.find(({space, data}) =>
+    space === "decision" && data?.kind === "human_decision" && data.status === "pending" &&
+    data.orderId === orderId && data.nodeId === nodeId && (data.taskId == null || data.taskId === taskId) &&
+    !humanQuestionExpired(data, now) && (profile == null || inDecisionProfile(data, profile)))?.data
+}
+
 export function dispatchTarget(taskId) {
   const match = typeof taskId === "string" && /^dispatch:([\w-]+):([\w-]+)(?:#([1-9]\d*))?$/.exec(taskId)
   if (!match || match[3] === "1") return null
