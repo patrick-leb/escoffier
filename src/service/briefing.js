@@ -53,8 +53,15 @@ export function briefing(snapshot, now) {
       lines.push(`${id(task.target)}: uncertain delivery · Head: reconcile before retry`)
     }
   }
+  const activePrograms = []
   for (const {space,key,data} of records) {
-    if (space === "decision") {
+    if (space === "program") {
+      if (data?.status !== "running" && data?.status !== "waiting_human") continue
+      const idx = count(data?.currentStageIndex)
+      const total = Array.isArray(data?.stages) ? data.stages.length : count(data?.totalStages)
+      const stageLabel = idx !== "unknown" && total !== "unknown" && total > 0 ? `${Math.min(idx + 1, total)}/${total}` : "unknown"
+      activePrograms.push(`${id(data?.id ?? key)} (${data.status} ${stageLabel})`)
+    } else if (space === "decision") {
       if (data?.status !== "pending") continue
       if (data.kind === "human_decision") {
         if (humanQuestionExpired(data, now) || snapshot.profile && !inDecisionProfile(data, snapshot.profile)) continue
@@ -70,6 +77,7 @@ export function briefing(snapshot, now) {
       if (space === "schedule") lines.push(`Next run: ${data?.paused ? "paused" : time(data?.nextDue)} · skipped: ${count(data?.skipped)}`)
     }
   }
+  if (activePrograms.length > 0) lines.push(`Programs: ${activePrograms.join(", ")}`)
   if (!records.some(r => r.space === "health" || r.space === "schedule")) lines.push("Source freshness unavailable")
   return lines.join("\n")
 }

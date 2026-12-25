@@ -10,7 +10,7 @@ import { OpenCode } from "@opencode/client"
 import { openPass } from "../../src/pass/index.js"
 import { start } from "../../src/host/index.js"
 import { loadAndIntersectPolicy, validateRailOptions } from "../../src/host/policy.js"
-import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
+import { collectRailAutomations, collectRailPrograms, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import {
   DEFAULT_RAIL_SETTINGS,
   RAIL_PAGE_SIZE,
@@ -1815,4 +1815,201 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
       `empty ${Object.keys(bad)[0]} must be rejected`,
     )
   }
+})
+
+test("collectRailPrograms, RailRpc.methods.snapshot.output, and sanitizeSnapshotOutput handle programs safely and cap at 50", () => {
+  const now = 1_700_000_000_000
+
+  // 1. Schema includes optional programs array with closed object & remains backward compatible when omitted
+  const outputProps = RailRpc.methods.snapshot.output.properties
+  assert.ok(outputProps.programs, "RailRpc snapshot output should declare optional programs property")
+  assert.equal(outputProps.programs.type, "array")
+  assert.equal(outputProps.programs.maxItems, 50)
+  assert.equal(outputProps.programs.items.additionalProperties, false)
+  assert.deepEqual(outputProps.programs.items.required, [
+    "programId",
+    "name",
+    "blueprint",
+    "status",
+    "currentStageIndex",
+    "totalStages",
+    "currentStageId",
+    "pendingDecisions",
+    "updatedAt",
+  ])
+  assert.equal(RailRpc.methods.snapshot.output.required.includes("programs"), false)
+
+  // Backward compatibility when programs is omitted
+  const legacySnap = makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")])
+  assert.equal(sanitizeSnapshotOutput(legacySnap).ok, true)
+
+  // 2. collectRailPrograms extracts space==="program" records, counts pending human_decision records, scrubs secrets/control chars, redacts unsafe IDs/statuses
+  const snap = {
+    records: [
+      {
+        space: "program",
+        key: "prg-alpha",
+        data: {
+          id: "prg-alpha",
+          title: "Release\x00\n Train token=ghp_1234567890abcdef",
+          blueprintId: "release-train",
+          status: "waiting_human",
+          currentStageIndex: 1,
+          stages: [{ id: "build" }, { id: "gate" }, { id: "deploy" }],
+          updatedAt: now - 5000,
+        },
+      },
+      {
+        space: "program",
+        key: "bad id with spaces!",
+        data: {
+          id: "bad id with spaces!",
+          title: "Unsafe Program",
+          blueprintId: "bad blueprint!",
+          status: "bad status!",
+          currentStageIndex: 0,
+          stages: [{ id: "bad stage!" }],
+          updatedAt: now - 1000,
+        },
+      },
+      // Pending human_decision records for prg-alpha
+      {
+        space: "decision",
+        key: "prg:prg-alpha:gate:approve",
+        data: { kind: "human_decision", status: "pending" },
+      },
+      {
+        space: "decision",
+        key: "prg:prg-alpha:gate:ack",
+        data: { kind: "human_decision", status: "pending" },
+      },
+      // Non-pending or non-human_decision or other program should not count
+      {
+        space: "decision",
+        key: "prg:prg-alpha:gate:old",
+        data: { kind: "human_decision", status: "consumed" },
+      },
+      {
+        space: "decision",
+        key: "prg:prg-alpha:gate:other",
+        data: { kind: "proposal", status: "pending" },
+      },
+      {
+        space: "decision",
+        key: "prg:other-prg:gate:approve",
+        data: { kind: "human_decision", status: "pending" },
+      },
+      // Unrelated space
+      {
+        space: "schedule",
+        key: "nightly",
+        data: { paused: false },
+      },
+    ],
+  }
+
+  const programs = collectRailPrograms({ snap })
+  assert.equal(programs.length, 2)
+  const alpha = programs.find((p) => p.programId === "prg-alpha")
+  assert.ok(alpha)
+  assert.equal(alpha.blueprint, "release-train")
+  assert.equal(alpha.status, "waiting_human")
+  assert.equal(alpha.currentStageIndex, 1)
+  assert.equal(alpha.totalStages, 3)
+  assert.equal(alpha.currentStageId, "gate")
+  assert.equal(alpha.pendingDecisions, 2)
+  assert.equal(alpha.updatedAt, now - 5000)
+  assert.doesNotMatch(alpha.name, /ghp_1234567890abcdef/)
+  assert.doesNotMatch(alpha.name, /[\u0000-\u001f\u007f]/)
+  assert.match(alpha.name, /Release Train/)
+
+  const unsafe = programs.find((p) => p.programId !== "prg-alpha")
+  assert.ok(unsafe)
+  assert.equal(unsafe.programId, "redacted_id")
+  assert.equal(unsafe.blueprint, "redacted_id")
+  assert.equal(unsafe.status, "unknown")
+  assert.equal(unsafe.currentStageId, "redacted_id")
+
+  // 3. Caps at 50 programs
+  const manyRecords = Array.from({ length: 65 }, (_, i) => ({
+    space: "program",
+    key: `prg-${i}`,
+    data: {
+      id: `prg-${i}`,
+      title: `Program ${i}`,
+      blueprintId: "bp",
+      status: "running",
+      currentStageIndex: 0,
+      stages: [{ id: "s1" }],
+      updatedAt: now + i,
+    },
+  }))
+  const capped = collectRailPrograms({ snap: { records: manyRecords } })
+  assert.equal(capped.length, 50)
+
+  // 4. sanitizeSnapshotOutput validates, scrubs, and caps programs
+  const sanitized = sanitizeSnapshotOutput(
+    makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+      programs: [
+        {
+          programId: "bad id!",
+          name: "Deploy\x07 secret=abc123456789",
+          blueprint: "bad bp!",
+          status: "invalid status!",
+          currentStageIndex: 0,
+          totalStages: 2,
+          currentStageId: "bad stage!",
+          pendingDecisions: 1,
+          updatedAt: now,
+        },
+      ],
+    }),
+  )
+  assert.equal(sanitized.ok, true)
+  assert.equal(sanitized.value.programs[0].programId, "redacted_id")
+  assert.equal(sanitized.value.programs[0].blueprint, "redacted_id")
+  assert.equal(sanitized.value.programs[0].status, "unknown")
+  assert.equal(sanitized.value.programs[0].currentStageId, "redacted_id")
+  assert.doesNotMatch(sanitized.value.programs[0].name, /abc123456789|[\u0000-\u001f]/)
+
+  // Rejects > 50 programs or extra keys in sanitizeSnapshotOutput
+  assert.equal(
+    sanitizeSnapshotOutput(
+      makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+        programs: Array.from({ length: 51 }, (_, i) => ({
+          programId: `p-${i}`,
+          name: `P ${i}`,
+          blueprint: null,
+          status: "running",
+          currentStageIndex: 0,
+          totalStages: 1,
+          currentStageId: "s1",
+          pendingDecisions: 0,
+          updatedAt: now,
+        })),
+      }),
+    ).ok,
+    false,
+  )
+  assert.equal(
+    sanitizeSnapshotOutput(
+      makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {
+        programs: [
+          {
+            programId: "p-1",
+            name: "P 1",
+            blueprint: null,
+            status: "running",
+            currentStageIndex: 0,
+            totalStages: 1,
+            currentStageId: "s1",
+            pendingDecisions: 0,
+            updatedAt: now,
+            extra: true,
+          },
+        ],
+      }),
+    ).ok,
+    false,
+  )
 })

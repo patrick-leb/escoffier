@@ -127,6 +127,18 @@ export interface RailDecision {
   reason: string | null
 }
 
+export interface RailProgram {
+  programId: string
+  name: string
+  blueprint: string | null
+  status: string
+  currentStageIndex: number
+  totalStages: number
+  currentStageId: string | null
+  pendingDecisions: number
+  updatedAt: number | null
+}
+
 export interface RailStationAssignment {
   orderId: string
   nodeId: string
@@ -248,6 +260,7 @@ export interface RailSnapshot {
   stations: RailStation[] | null
   automations: RailAutomation[] | null
   decisions: RailDecision[] | null
+  programs: RailProgram[]
 }
 
 export interface RailSnapshotInput {
@@ -409,6 +422,36 @@ function normalizeDecision(raw: unknown): RailDecision | null {
     options,
     createdAt: asNullableNumber(raw.createdAt),
     reason: asSafeCode(raw.reason),
+  }
+}
+
+function normalizeProgram(raw: unknown): RailProgram | null {
+  if (!isRecord(raw)) return null
+  const rawId = asString(raw.programId).trim()
+  if (!rawId) return null
+  const programId = SAFE_ID_RE.test(rawId) && !isSecretLike(rawId) ? rawId : "redacted_id"
+  const blueprint =
+    typeof raw.blueprint === "string" && raw.blueprint.trim().length > 0
+      ? SAFE_ID_RE.test(raw.blueprint.trim()) && !isSecretLike(raw.blueprint.trim())
+        ? raw.blueprint.trim()
+        : "redacted_id"
+      : null
+  const currentStageId =
+    typeof raw.currentStageId === "string" && raw.currentStageId.trim().length > 0
+      ? SAFE_ID_RE.test(raw.currentStageId.trim()) && !isSecretLike(raw.currentStageId.trim())
+        ? raw.currentStageId.trim()
+        : "redacted_id"
+      : null
+  return {
+    programId,
+    name: sanitizeDecisionText(raw.name, 160, programId),
+    blueprint,
+    status: asSafeCode(raw.status) ?? "unknown",
+    currentStageIndex: asNonNegativeInt(raw.currentStageIndex, 0),
+    totalStages: asNonNegativeInt(raw.totalStages, 0),
+    currentStageId,
+    pendingDecisions: asNonNegativeInt(raw.pendingDecisions, 0),
+    updatedAt: asNullableNumber(raw.updatedAt),
   }
 }
 
@@ -725,6 +768,9 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
   if (raw.decisions !== undefined && !Array.isArray(raw.decisions)) {
     return { ok: false, error: "Snapshot has invalid decisions field" }
   }
+  if (raw.programs !== undefined && !Array.isArray(raw.programs)) {
+    return { ok: false, error: "Snapshot has invalid programs field" }
+  }
 
   const rawSettings = isRecord(raw.settings) ? raw.settings : {}
   const settings: RailSettings = {
@@ -760,6 +806,13 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
           .map(normalizeDecision)
           .filter((d): d is RailDecision => d !== null)
           .slice(0, 50)
+  const programs =
+    raw.programs === undefined
+      ? []
+      : raw.programs
+          .map(normalizeProgram)
+          .filter((p): p is RailProgram => p !== null)
+          .slice(0, 50)
 
   const rawCounts = isRecord(raw.counts) ? raw.counts : {}
   const counts: RailCounts = {
@@ -790,6 +843,7 @@ export function normalizeSnapshot(raw: unknown): NormalizeResult {
       stations,
       automations,
       decisions,
+      programs,
     },
   }
 }

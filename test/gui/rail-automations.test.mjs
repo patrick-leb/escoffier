@@ -12,6 +12,7 @@ import {
   normalizeSnapshot,
   summarizeAutomations,
 } from "../../src/gui/contract.ts"
+import { normalizeSnapshot as normalizeTuiSnapshot } from "../../src/tui/model.js"
 import {
   collectText,
   createMockGuiHost,
@@ -357,4 +358,45 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
   assert.equal(rpcCalls, callsBeforeOrderJump + 1)
 
   host.dispose()
+})
+
+test("GUI and TUI normalizeSnapshot normalize programs and default to [] when absent", () => {
+  const withoutPrograms = makeSnapshot()
+  const guiMissing = normalizeSnapshot(withoutPrograms)
+  assert.equal(guiMissing.ok, true)
+  assert.deepEqual(guiMissing.snapshot.programs, [])
+
+  const tuiMissing = normalizeTuiSnapshot(withoutPrograms)
+  assert.deepEqual(tuiMissing.programs, [])
+
+  const withPrograms = makeSnapshot({
+    programs: [
+      {
+        programId: "prg-1",
+        name: "Release\n Train",
+        blueprint: "release-train",
+        status: "waiting_human",
+        currentStageIndex: 1,
+        totalStages: 3,
+        currentStageId: "gate",
+        pendingDecisions: 2,
+        updatedAt: BASE_NOW,
+      },
+    ],
+  })
+  const guiWith = normalizeSnapshot(withPrograms)
+  assert.equal(guiWith.ok, true)
+  assert.equal(guiWith.snapshot.programs.length, 1)
+  assert.equal(guiWith.snapshot.programs[0].programId, "prg-1")
+  assert.equal(guiWith.snapshot.programs[0].name, "Release Train")
+  assert.equal(guiWith.snapshot.programs[0].pendingDecisions, 2)
+
+  const tuiWith = normalizeTuiSnapshot(withPrograms)
+  assert.equal(tuiWith.programs.length, 1)
+  assert.equal(tuiWith.programs[0].programId, "prg-1")
+  assert.equal(tuiWith.programs[0].name, "Release Train")
+  assert.equal(tuiWith.programs[0].pendingDecisions, 2)
+
+  assert.equal(normalizeSnapshot(makeSnapshot({ programs: "bad" })).ok, false)
+  assert.throws(() => normalizeTuiSnapshot(makeSnapshot({ programs: "bad" })), /programs/)
 })
