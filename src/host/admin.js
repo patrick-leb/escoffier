@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { promisify } from "node:util"
 import { FORGE_REPO_RE, hasOnlyAllowedKeys, isAdminSource, isPlainObject, serverWide, sha256Hex } from "./constants.js"
 import { verifyStationCaller } from "./sessions.js"
+import { scrubSecrets } from "./knowledge.js"
 
 export const ADMIN_GRANTS = Object.freeze(["update", "close"])
 const MAX_OPERATIONS = 20
@@ -10,7 +12,7 @@ const MAX_LISTED = 1000
 const CLOCK_SKEW_MS = 60_000
 const PATHS = { issue: "issues", milestone: "milestones" }
 const FIELDS = {
-  issue: ["title", "body", "state", "milestone", "labels", "assignees", "blockedBy"],
+  issue: ["title", "body", "state", "stateReason", "milestone", "labels", "assignees", "blockedBy"],
   milestone: ["title", "body", "state", "dueOn"],
 }
 
@@ -28,6 +30,8 @@ const includesAll = (list, wanted) => wanted.every((w) => list.some((v) => same(
 const isList = (value, max, test) => Array.isArray(value) && value.length <= max && value.every(test)
 const isNumber = (value) => Number.isSafeInteger(value) && value > 0
 const isShortText = (max) => (value) => typeof value === "string" && value.trim().length > 0 && value.length <= max
+const marker = (id) => `\n\n<!-- pass-admin:${id} -->`
+const MAX_COMMENT = 65_536 - marker("0".repeat(36)).length
 
 function parseBlockerRef(value) {
   if (isNumber(value)) return { repo: null, number: value }
@@ -63,6 +67,7 @@ const CHECKS = {
   title: isShortText(256),
   body: (v) => typeof v === "string" && v.length <= 65_536,
   state: (v) => v === "open" || v === "closed",
+  stateReason: (v) => v === "completed" || v === "not_planned",
   milestone: (v) => v === null || isShortText(256)(v),
   labels: (v) => isList(v, 100, isShortText(50)),
   assignees: (v) => isList(v, 10, (a) => typeof a === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(a)),
@@ -72,16 +77,18 @@ const CHECKS = {
 
 function invalidOperation(op) {
   if (!isPlainObject(op) || !Object.hasOwn(FIELDS, op.type)) return "invalid_type"
-  if (!hasOnlyAllowedKeys(op, new Set(["type", "number", "withdraw", ...FIELDS[op.type]]))) return "unknown_field"
+  if (!hasOnlyAllowedKeys(op, new Set(["type", "number", "withdraw", "comment", ...FIELDS[op.type]]))) return "unknown_field"
   if (op.number !== undefined && !isNumber(op.number)) return "invalid_number"
   if (op.number === undefined && op.title === undefined) return "number_or_title_required"
   if (op.state !== undefined && op.number === undefined) return "state_needs_number"
+  if (op.stateReason !== undefined && op.state !== "closed") return "stateReason_needs_closed"
+  if (op.comment !== undefined && (op.type !== "issue" || !op.number || op.withdraw || !isShortText(MAX_COMMENT)(op.comment))) return "invalid_comment"
   const wanted = FIELDS[op.type].filter((field) => op[field] !== undefined)
   if (op.withdraw !== undefined) {
     const alone = op.withdraw === true && wanted.length === (op.number === undefined ? 1 : 0)
     return alone && (op.title === undefined || CHECKS.title(op.title)) ? null : "withdraw_takes_only_a_number_or_title"
   }
-  if (wanted.length === 0) return "nothing_to_change"
+  if (wanted.length === 0 && !op.comment) return "nothing_to_change"
   const wrong = wanted.find((field) => !CHECKS[field](op[field]))
   return wrong ? `invalid_${wrong}` : null
 }
@@ -95,6 +102,7 @@ function observe(type, raw) {
     ? { ...shared, dueOn: raw.due_on?.slice(0, 10) ?? null }
     : {
         ...shared,
+        stateReason: raw.state_reason,
         milestone: raw.milestone?.title ?? null,
         labels: (raw.labels ?? []).map((l) => l.name ?? l),
         assignees: (raw.assignees ?? []).map((a) => a.login),
@@ -220,10 +228,14 @@ function createRepository({ repo, allowedBlockerRepos, run, pause }) {
 }
 
 async function requestBody(repository, wanted, type) {
-  const { body, state, milestone, dueOn, blockedBy, ...rest } = wanted
+  const { body, state, stateReason, milestone, dueOn, blockedBy, ...rest } = wanted
   const request = { ...rest }
   if (body !== undefined) request[type === "issue" ? "body" : "description"] = body
   if (state !== undefined) request.state = state
+  if (stateReason) {
+    request.state = "closed"
+    request.state_reason = stateReason
+  }
   // Noon keeps the day the same in GitHub's own time zone.
   if (dueOn !== undefined) request.due_on = dueOn && `${dueOn}T12:00:00Z`
   if (milestone !== undefined) {
@@ -247,6 +259,46 @@ async function findLost(repository, { type, title, written }) {
   if (recent.length === 0) return undefined
   const me = await repository.me()
   return recent.find((raw) => same((raw.user ?? raw.creator)?.login, me))
+}
+
+function matchesComment(repository, number, receipt, raw) {
+  if (!isNumber(raw?.id) || !receipt.author || !same(raw.user?.login, receipt.author)) return false
+  const body = text(raw.body ?? "")
+  const suffix = marker(receipt.token)
+  return same(raw.html_url, `${repository.url("issue", number)}#issuecomment-${raw.id}`) &&
+    body.endsWith(suffix) && sha256Hex(body.slice(0, -suffix.length)) === receipt.digest
+}
+
+async function verifyComment(repository, number, receipt) {
+  if (!receipt.id) throw refuse("comment_unconfirmed")
+  const raw = await repository.api("GET", `issues/comments/${receipt.id}`)
+  if (raw?.id !== receipt.id || !matchesComment(repository, number, receipt, raw)) throw refuse("changed_since:comment")
+}
+
+// Persist a unique marker and login before POST. An ambiguous attempt is read-only forever,
+// even if GitHub hasn't listed it yet or somebody edited/deleted the comment.
+async function ensureComment(repository, number, receipt, comment, beforeWrite) {
+  const path = `issues/${number}/comments`
+  if (!receipt.author) {
+    receipt.author = await repository.me()
+    if (!receipt.author) throw refuse("missing_github_login")
+    await beforeWrite()
+    const raw = await repository.api("POST", path, { body: comment + marker(receipt.token) }).catch((error) => {
+      if (/^github_4(01|03|04|10|22|29)\b/.test(failure(error).reason)) delete receipt.author
+      throw error
+    })
+    if (!isNumber(raw?.id)) throw refuse("comment_unconfirmed")
+    receipt.id = raw.id
+  } else if (!receipt.id) {
+    if (!same(await repository.me(), receipt.author)) throw refuse("github_login_changed")
+    for (let page = 1; page <= MAX_LISTED / 100; page++) {
+      const list = await repository.api("GET", `${path}?per_page=100&page=${page}`)
+      receipt.id = list.find((raw) => matchesComment(repository, number, receipt, raw))?.id ?? null
+      if (receipt.id || list.length < 100) break
+    }
+  }
+  await verifyComment(repository, number, receipt)
+  receipt.url = `${repository.url("issue", number)}#issuecomment-${receipt.id}`
 }
 
 /** Applies one operation and reads the result back. A title this order already created is updated, never created twice. */
@@ -274,9 +326,21 @@ async function perform({ repository, op, items, item, beforeWrite }) {
   try {
     if (number) {
       const actual = await repository.observe(type, number, wanted)
+      const digest = op.comment && sha256Hex(op.comment)
+      for (const receipt of item.comments ?? []) {
+        if (receipt.digest === digest) continue
+        if (!receipt.url) throw refuse("comment_unconfirmed")
+        if (op.state === "closed") await verifyComment(repository, number, receipt)
+      }
+      if (op.comment) {
+        const receipt = item.comments.find((c) => c.digest === digest)
+        changed = !receipt.url
+        await ensureComment(repository, number, receipt, op.comment, beforeWrite)
+      }
       const stale = differences(wanted, actual, true)
+      if (stale.includes("state") && wanted.stateReason && !stale.includes("stateReason")) stale.push("stateReason")
       const fields = stale.filter((field) => field !== "blockedBy")
-      changed = stale.length > 0
+      changed ||= stale.length > 0
       if (fields.length > 0) {
         const request = await requestBody(repository, Object.fromEntries(fields.map((field) => [field, wanted[field]])), type)
         await beforeWrite()
@@ -322,7 +386,14 @@ async function isGone(repository, item) {
 }
 
 const recordOf = (snap, orderId, nodeId) => snap.records.find((r) => r.space === "admin" && r.key === `${orderId}:${nodeId}`)
-const publicItem = ({ type, number, title, url, status, reason }) => ({ type, number, title, url, status, reason })
+function publicItem({ type, number, title, url, status, reason, expected, comments }) {
+  const item = { type, number, title, url, status, reason }
+  if (expected?.stateReason) item.stateReason = expected.stateReason
+  const links = comments?.map((c) => c.url).filter(Boolean)
+  if (links?.length) item.commentUrl = links.at(-1)
+  if (links?.length > 1) item.commentUrls = links
+  return item
+}
 
 export function countItems(items) {
   const count = (status) => items.filter((i) => i.status === status).length
@@ -356,11 +427,12 @@ export async function collectAdminEvidence({ snap, order, node, stationReg, poli
   if (evidence.counts.failed + evidence.counts.pending > 0) return { ok: false, reason: "unfinished_items", evidence }
   const allowedBlockerRepos = blockerReposFor(policy, stationReg)
   const repository = createRepository({ repo: stationReg.forgeRepo, allowedBlockerRepos, run })
-  const check = async ({ type, number, expected, status }, i) => {
+  const check = async ({ type, number, expected, status, comments }, i) => {
     if (status === "withdrawn") return
     let problem = null
     try {
       const actual = await repository.observe(type, number, expected)
+      for (const receipt of comments ?? []) await verifyComment(repository, number, receipt)
       const wrong = differences(expected, { ...actual, body: sha256Hex(actual.body) })
       if (wrong.length > 0) problem = `changed_since:${wrong.join(",")}`
     } catch (error) {
@@ -415,6 +487,11 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
         if (op.blockedBy !== undefined) {
           op.blockedBy = [...new Set(op.blockedBy.map((item) => normalizeBlocker(item, stationReg.forgeRepo)))]
         }
+        if (op.type === "issue" && op.state === "closed") op.stateReason ??= "completed"
+        if (op.comment) {
+          op.comment = scrubSecrets(text(op.comment))
+          if (op.comment.length > MAX_COMMENT) return { ok: false, code: "invalid", reason: "invalid_comment", operation: index }
+        }
       }
       if (invalid || seen.has(keyOf(op))) {
         return { ok: false, code: "invalid", reason: invalid ?? "duplicate_operation", operation: index, nextAction: "Nothing was changed. Correct this operation and send the list again." }
@@ -430,7 +507,11 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
       const own = op.number === undefined || items[keyOf(op)]?.created === true
       const ask = "Nothing was changed. This order does not allow it. Report failed and say which permission is missing."
       if (op.state !== undefined && !grants.has("close")) return denied("close_not_allowed", index, ask)
-      if (!own && Object.keys(wantedOf(op)).some((f) => f !== "state") && !grants.has("update")) return denied("update_not_allowed", index, ask)
+      const update = (op.comment && op.state !== "closed") || Object.keys(wantedOf(op)).some((f) => f !== "state" && f !== "stateReason")
+      if (!own && update && !grants.has("update")) return denied("update_not_allowed", index, ask)
+      if (op.comment && items[keyOf(op)]?.comments?.some((c) => !c.url && c.digest !== sha256Hex(op.comment))) {
+        return denied("comment_unconfirmed", index, "Retry the unfinished comment with its original text first.")
+      }
     }
     if (operations.length === 0) return result()
     if (Object.keys(items).length + operations.length > MAX_ITEMS) return { ok: false, code: "invalid", reason: "too_many_items", limit: MAX_ITEMS }
@@ -440,7 +521,13 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
       const old = items[keyOf(op)]?.status === "withdrawn" ? undefined : items[keyOf(op)]
       // What an existing item still owes is added to, so a later call cannot make an unfinished change look done.
       const expected = { ...(op.number && old?.expected), ...expectedOf(op) }
+      if (op.state === "open") delete expected.stateReason
       items[keyOf(op)] = { type: op.type, number: op.number ?? null, title: op.title ?? "", titles: [], url: null, created: false, written: null, ...old, expected, status: "pending", reason: null }
+      if (op.comment) {
+        const digest = sha256Hex(op.comment)
+        const comments = items[keyOf(op)].comments ??= []
+        if (!comments.some((c) => c.digest === digest)) comments.push({ digest, token: randomUUID() })
+      }
     }
     await save()
 
@@ -461,6 +548,7 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
       }
       // Saved before the write, so a lost answer can be told apart from somebody else's item.
       const beforeWrite = async () => {
+        if (op.comment && (context.signal?.aborted || !(await verifyStationCaller({ ctx, pass, state, taskId, context })).ok)) throw refuse("order_stopped")
         old.written = { at: now(), body: sha256Hex(op.body ?? "") }
         await save()
       }
@@ -491,7 +579,7 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
   return {
     name: "pass_admin",
     description:
-      `Create or change GitHub issues and milestones in this station's repository, for an admin order only. Give a title to create, a number to change. The host makes each change, reads it back and keeps the receipt that pass_report checks. Send up to ${MAX_OPERATIONS} operations at a time, milestones before the issues that use them. The same title is never created twice, so it is safe to send again after a failure. To drop a receipt that was a mistake and changed nothing, send its type, its number (or title when it has none) and withdraw: true. An empty list shows the receipts so far.`,
+      `Create or change GitHub issues and milestones in this station's repository, for an admin order only. Give a title to create, a number to change. Close an issue with state: "closed", optional stateReason (completed by default or not_planned) and optional comment posted first. A standalone comment on an existing issue needs update; closing with a comment only needs close. The host makes each change, reads it back and keeps the receipt that pass_report checks. Send up to ${MAX_OPERATIONS} operations at a time, milestones before the issues that use them. The same title or comment is never created twice, so it is safe to send again after a failure. To drop a receipt that was a mistake and changed nothing, send its type, its number (or title when it has none) and withdraw: true. An empty list shows the receipts so far.`,
     input: {
       type: "object",
       properties: {
@@ -508,6 +596,8 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
               title: { type: "string", maxLength: 256 },
               body: { type: "string", description: "Issue text, or the milestone's description." },
               state: { type: "string", enum: ["open", "closed"], description: "Close or reopen. Only when the order allows close." },
+              stateReason: { type: "string", enum: ["completed", "not_planned"], description: "Closing an issue only. Defaults to completed." },
+              comment: { type: "string", maxLength: MAX_COMMENT, description: "Numbered issues only. Retry with the same text to reuse the verified comment." },
               milestone: { type: ["string", "null"], description: "Issues only: the exact title of the milestone. null removes it." },
               labels: { type: "array", items: { type: "string" }, description: "Issues only: the whole list. Priorities are labels. GitHub creates a label it does not know." },
               assignees: { type: "array", items: { type: "string" }, description: "Issues only: the whole list of logins." },

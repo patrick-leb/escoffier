@@ -19,7 +19,7 @@ const T0 = 1_700_000_000_000
 /** GitHub in memory, behind the same port as the gh command. `fail(method, path, input)` may return an HTTP status. */
 function fakeGitHub(clock) {
   const site = "https://github.com/Example/Demo" // GitHub keeps the real spelling, the policy does not
-  const gh = { issues: [], milestones: [], externalIssues: new Map(), blocked: new Map(), writes: [], fail: () => null, afterWrite: () => {} }
+  const gh = { issues: [], milestones: [], comments: [], externalIssues: new Map(), blocked: new Map(), writes: [], fail: () => null, afterWrite: () => {} }
   const httpError = (status) => Object.assign(new Error("gh failed"), { stderr: `gh: secret text (HTTP ${status})`, stdout: '{"errors":[{"field":"title","code":"invalid"}]}' })
   gh.addExternalIssue = (extRepo, fields) => {
     const number = fields.number ?? 1
@@ -66,11 +66,21 @@ function fakeGitHub(clock) {
     if (method !== "GET") gh.writes.push(`${method} ${kind}${num ? `/${num}` : ""}${sub ? `/${sub}` : ""}`)
     // GitHub accepts null to clear a due date, but not when it creates the milestone.
     if (method === "POST" && body.due_on === null) throw httpError(422)
+    if (num === "comments") {
+      const comment = gh.comments.find((c) => c.id === Number(sub))
+      if (!comment) throw httpError(404)
+      return JSON.stringify(comment)
+    }
     const list = gh[kind]
     const found = num && list.find((x) => x.number === Number(num))
     if (num && !found) throw httpError(404)
     let out
-    if (sub) {
+    if (sub === "comments") {
+      if (method === "GET") return JSON.stringify(gh.comments.filter((c) => c.number === found.number))
+      const id = gh.comments.length + 1
+      out = { id, number: found.number, user: { login: "chef-bot" }, html_url: `${found.html_url}#issuecomment-${id}`, ...body }
+      gh.comments.push(out)
+    } else if (sub) {
       const ids = gh.blocked.get(found.number) ?? []
       if (method === "POST") gh.blocked.set(found.number, [...ids, body.issue_id])
       if (method === "DELETE") gh.blocked.set(found.number, ids.filter((id) => id !== Number(blocker)))
@@ -152,6 +162,141 @@ async function kitchen(t, { max = 1, landing, extraStations = [] } = {}) {
 const adminNode = (extra = {}, id = "n1", order = "o1") => ({ id, station: "demo", source: `admin:${order}:${id}`, after: [], brief: "Create the backlog", ...extra })
 const buildNode = (id, order = "o1", after = []) => ({ id, station: "demo", source: `build:${order}:${id}`, after, brief: "Build it" })
 const issue = (n, extra = {}) => ({ type: "issue", title: `Step ${n}`, body: "Do it\r\n", ...extra })
+
+const close = { type: "issue", number: 1, state: "closed" }
+
+test("close alone allows an explanation, verifies it first and records reason and link", async (t) => {
+  const k = await kitchen(t)
+  const old = k.gh.addIssue({ title: "Old" })
+  await k.dispatch([adminNode({ allow: ["close"] })])
+  const { admin, report } = k.cook()
+  const op = { ...close, stateReason: "not_planned", comment: "Retired. token=ghp_1234567890123456" }
+  assert.equal((await admin([{ ...op, labels: ["x"] }])).reason, "update_not_allowed")
+  assert.equal((await admin([{ type: "issue", number: 1, comment: op.comment }])).reason, "update_not_allowed")
+  k.gh.fail = (method, path) => path.endsWith("/issues/comments/1") ? 503 : null
+  assert.equal((await admin([op])).ok, false)
+  assert.equal(old.state, "open")
+  k.gh.fail = () => null
+  const results = await Promise.all([admin([op]), admin([op])])
+  assert.ok(results.every((r) => r.ok))
+  assert.deepEqual(k.gh.writes, ["POST issues/1/comments", "PATCH issues/1"])
+  assert.equal(old.state_reason, "not_planned")
+  assert.match(k.gh.comments[0].body, /Retired. token=\[REDACTED\]/)
+  assert.doesNotMatch(JSON.stringify([k.gh.comments, results, (await k.pass.read()).records]), /ghp_1234567890123456/)
+  old.state_reason = "completed"
+  assert.equal((await report("done")).github.items[0].reason, "changed_since:stateReason")
+  old.state_reason = "not_planned"
+  assert.equal((await report("done")).ok, true)
+  await k.worker.tick()
+  const [task] = (await k.invoke("pass_status", { orderId: "o1" }, HEAD)).tasks
+  const stored = (await k.pass.read()).records.find((r) => r.space === "delivery").data.evidence
+  for (const evidence of [stored, task.report.github]) {
+    assert.equal(evidence.items[0].stateReason, "not_planned")
+    assert.equal(evidence.items[0].commentUrl, `https://github.com/${REPO}/issues/1#issuecomment-1`)
+  }
+})
+
+test("a lost comment reply matches only this operation and author, even across dispatch retries", async (t) => {
+  const k = await kitchen(t)
+  const old = k.gh.addIssue({ title: "Old" })
+  await k.dispatch([adminNode({ allow: ["close"] })])
+  const { admin, report } = k.cook()
+  const op = { ...close, comment: "Already fixed" }
+  k.gh.afterWrite = () => { throw new Error("lost response") }
+  assert.equal((await admin([op])).ok, false)
+  k.gh.afterWrite = () => {}
+  const posted = k.gh.comments.pop()
+  k.gh.comments.push({ ...posted, body: op.comment }, { ...posted, user: { login: "another" } })
+  assert.equal((await admin([op])).ok, false)
+  assert.equal((await admin([{ ...op, comment: "Different" }])).reason, "comment_unconfirmed")
+  assert.equal((await admin([close])).ok, false)
+  assert.equal(old.state, "open")
+  assert.equal((await report("done")).reason, "admin_not_verified:unfinished_items")
+  await report("failed")
+  await k.worker.tick()
+  await k.invoke("pass_recover", { orderId: "o1", nodeId: "n1", action: "retry", reason: "Retry" }, HEAD)
+  await k.worker.tick()
+  const second = k.cook("dispatch:o1:n1#2")
+  k.gh.comments = [posted]
+  assert.equal((await second.admin([op])).ok, true)
+  assert.deepEqual(k.gh.writes, ["POST issues/1/comments", "PATCH issues/1"])
+  assert.equal(old.state_reason, "completed")
+  assert.equal((await second.report("done")).ok, true)
+})
+
+test("a lost close response reuses the verified comment and cannot hide pending work", async (t) => {
+  const k = await kitchen(t)
+  k.gh.addIssue({ title: "First" })
+  k.gh.addIssue({ title: "Second", state: "closed", state_reason: "completed" })
+  await k.dispatch([adminNode({ allow: ["close"] })])
+  const { admin, report } = k.cook()
+  const op = { ...close, comment: "Done" }
+  const other = { ...close, number: 2 }
+  k.gh.afterWrite = () => { if (k.gh.writes.length === 2) throw new Error("lost close") }
+  assert.equal((await admin([op, other])).counts.pending, 1)
+  assert.equal((await admin([op])).counts.skipped, 1)
+  assert.equal((await report("done")).reason, "admin_not_verified:unfinished_items")
+  assert.equal((await admin([other])).counts.skipped, 2)
+  assert.deepEqual(k.gh.writes, ["POST issues/1/comments", "PATCH issues/1"])
+  assert.equal((await report("done")).ok, true)
+})
+
+test("standalone comments require update except on our own issues; earlier comments still count", async (t) => {
+  const k = await kitchen(t)
+  k.gh.addIssue({ title: "Old" })
+  await k.dispatch([adminNode()])
+  const { admin, report } = k.cook()
+  const op = { type: "issue", number: 1, comment: "A note" }
+  assert.equal((await admin([op])).reason, "update_not_allowed")
+  await admin([issue(2)])
+  assert.equal((await admin([{ ...op, number: 2 }])).ok, true)
+  assert.equal((await report("done")).ok, true)
+  await k.worker.tick()
+  await k.dispatch([adminNode({ allow: ["update"] }, "n1", "o2")], "o2")
+  const second = k.cook("dispatch:o2:n1")
+  assert.equal((await second.admin([{ ...close, comment: "No" }])).reason, "close_not_allowed")
+  assert.equal((await second.admin([op])).counts.updated, 1)
+  await second.admin([{ ...op, comment: "Another" }])
+  assert.equal((await second.admin([op])).items[0].commentUrls.length, 2)
+  k.gh.comments[1].body = "edited"
+  assert.equal((await second.report("done")).github.items[0].reason, "changed_since:comment")
+})
+
+test("unchanged issues can finish; a reason-only correction and reopen replace old expectations", async (t) => {
+  const k = await kitchen(t)
+  const old = k.gh.addIssue({ title: "Old", state: "closed", state_reason: "completed" })
+  await k.dispatch([adminNode({ allow: ["close"] })])
+  const { admin, report } = k.cook()
+  assert.equal((await admin([close])).counts.skipped, 1)
+  assert.deepEqual(k.gh.writes, [])
+  assert.equal((await report("done")).ok, true)
+  await k.worker.tick()
+  assert.equal((await k.node()).state, "done")
+  await k.dispatch([adminNode({ allow: ["close"] }, "n1", "o2")], "o2")
+  const second = k.cook("dispatch:o2:n1")
+  await second.admin([{ ...close, stateReason: "not_planned" }])
+  assert.equal(old.state_reason, "not_planned")
+  await second.admin([{ ...close, state: "open" }])
+  old.state_reason = "reopened"
+  assert.equal((await second.admin([])).items[0].stateReason, undefined)
+  assert.equal((await second.report("done")).ok, true)
+})
+
+test("invalid comments and reasons, PRs and transferred issues never trigger writes", async (t) => {
+  const k = await kitchen(t)
+  k.gh.addIssue({ title: "PR", pull_request: {} })
+  k.gh.addIssue({ title: "Moved", html_url: "https://github.com/other/place/issues/2" })
+  await k.dispatch([adminNode({ allow: ["close", "update"] })])
+  const { admin } = k.cook()
+  for (const fields of [{ comment: " " }, { comment: "x".repeat(65536) }, { stateReason: "duplicate" },
+    { state: "open", stateReason: "completed" }, { type: "milestone", comment: "X" }, { type: "milestone", stateReason: "completed" }]) {
+    assert.equal((await admin([{ ...close, ...fields }])).code, "invalid")
+  }
+  assert.equal((await admin([issue(3, { comment: "X" })])).code, "invalid")
+  const res = await admin([1, 2].map((number) => ({ ...close, number, comment: "X" })))
+  assert.deepEqual(res.items.map((i) => i.reason), ["is_a_pull_request", "outside_station_repository"])
+  assert.deepEqual(k.gh.writes, [])
+})
 
 test("an admin order creates a milestone and seven issues while every worktree slot is taken", async (t) => {
   const k = await kitchen(t, { max: 1 })
