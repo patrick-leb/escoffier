@@ -32,6 +32,7 @@ const fields = new Map([
   ["release", ["orderId", "nodeId"]],
   ["cancel", ["orderId", "nodeId", "rev", "rebind", "reason"]],
   ["retry", ["orderId", "nodeId", "rev", "rebind", "reason"]],
+  ["resume", ["orderId", "nodeId", "rev", "sessionID", "reason"]],
   ["put", ["space", "key", "version", "data"]],
   ["enqueue", ["taskId", "kind", "target", "payload", "due"]],
   ["lease", ["kind", "target", "worker", "ttl"]],
@@ -107,6 +108,8 @@ export function valid(c) {
     case "cancel":
     case "retry": return slug(c.orderId) && slug(c.nodeId) && integer(c.rev) && typeof c.rebind === "boolean" &&
       typeof c.reason === "string" && c.reason.length > 0 && c.reason.length <= 1000
+    case "resume": return slug(c.orderId) && slug(c.nodeId) && integer(c.rev) &&
+      key(c.sessionID) && typeof c.reason === "string" && c.reason.length > 0 && c.reason.length <= 1000
     case "put": return slug(c.space) && key(c.key) && recordKey(c.space, c.key) &&
       integer(c.version) && c.version >= 0
     case "enqueue": return key(c.taskId) && !c.taskId.startsWith("dispatch:") &&

@@ -435,6 +435,7 @@ export function formatNotificationText(event) {
   if (event.reason) lines.push(`reason: ${event.reason}`)
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
     lines.push(`answer: ${event.answer}`)
+    if (event.taskId) lines.push(`Report checkpoints and final outcome on taskId: ${event.taskId}.`)
     lines.push("Executive Chef answered your escalation. Resume the order using this answer.")
     return lines.join("\n")
   }

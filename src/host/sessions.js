@@ -264,7 +264,7 @@ export async function ensureBoundRoot({
   return { ok: true, sessionID: created.id, binding: readyData, created: true }
 }
 
-export function buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord }) {
+export function buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers = [] }) {
   const { orderId, nodeId, source, brief, allow = [] } = task.payload
   const reportOnly = isDirectSource(source)
   const build = isBuildSource(source)
@@ -283,6 +283,9 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
     `source: ${source}`,
     `mode: ${reportOnly ? "direct-report-only" : build ? "direct-build" : admin ? "admin" : "station-delivery"}`,
     `brief: ${clampString(brief, MAX_BRIEF_LEN)}`,
+    ...(Array.isArray(decisionAnswers) && decisionAnswers.length > 0
+      ? [``, ...decisionAnswers.map((d) => `Executive Chef decision answer (${d.id}): ${d.answer}`)]
+      : []),
     ``,
     `Instructions:`,
     ...(task.id.includes("#")
@@ -409,7 +412,23 @@ export async function submitQueuedStationPrompt({
         boundRecord: landingRecord,
       }).landing
 
-  const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord })
+  const decisionAnswers = preSnap.records
+    .filter((r) => {
+      if (r.space !== "decision" || !r.data) return false
+      const d = r.data
+      if (d.kind !== "human_decision" || d.status !== "consumed" || d.answer === null || d.answer === undefined) return false
+      if (d.orderId !== task.payload.orderId) return false
+      return d.nodeId === null || d.nodeId === undefined || d.nodeId === task.payload.nodeId
+    })
+    .sort((a, b) => (b.data.settledAt ?? b.data.consumedAt ?? 0) - (a.data.settledAt ?? a.data.consumedAt ?? 0))
+    .slice(0, 3)
+    .map((r) => ({
+      id: r.key,
+      answer: clampString(typeof r.data.answer === "string" ? r.data.answer : JSON.stringify(r.data.answer), 2_000),
+    }))
+    .filter((d) => d.answer.length > 0)
+
+  const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers })
   let receipt
   try {
     receipt = await ctx.session.prompt({

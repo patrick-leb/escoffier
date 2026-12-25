@@ -1062,3 +1062,129 @@ test("worker.tick follow-through passes admitWaitingNodes and wakeStations so au
   assert.equal(ft.lastRecoverOk, true)
   assert.equal(snap.orders.find((o) => o.id === "o3").nodes[0].attempt, 2)
 })
+
+test("answerDecision resumes a held failed node on a new task and delivers taskId in notification", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o4", nodes: [{ id: "n1", station: "demo", source: "direct:o4:n1", after: [], brief: "Resume held failed node" }] },
+    head,
+  )
+  await k.tick()
+  const t0 = (await k.pass.read()).tasks.find((x) => x.id === "dispatch:o4:n1")
+  const repFail = await k.invoke(
+    "pass_report",
+    { taskId: t0.id, outcome: "failed", summary: "blocked awaiting human", ref: null },
+    { agent: STATION_AGENT_ID, sessionID: t0.result.sessionID },
+  )
+  assert.equal(repFail.ok, true)
+
+  // Ensure slot is held while node is failed (matches worktree-still-present case)
+  const snapHeld = await k.pass.read()
+  const o4 = snapHeld.orders.find((o) => o.id === "o4")
+  if (!o4.nodes[0].held) {
+    // Re-hold via direct Pass state isn't possible if already released; skip only if direct orders auto-release in setupKitchen.
+    assert.fail("expected failed node to still hold slot before cleanup")
+  }
+
+  const { escalateDecision } = await import("../../src/host/supervisor.js")
+  const { formatNotificationText } = await import("../../src/host/notifications.js")
+  const esc = await escalateDecision({
+    pass: k.pass,
+    state: k.state,
+    now: k.now,
+    stationId: "demo",
+    orderId: "o4",
+    nodeId: "n1",
+    taskId: t0.id,
+    reason: "placement_choice",
+    question: "Which option?",
+  })
+  assert.equal(esc.ok, true)
+
+  const ans = await k.invoke(
+    "pass_recover",
+    { action: "answer", decisionId: esc.decisionId, answer: "Pick option 1" },
+    { agent: HEAD_AGENT_ID, sessionID: head },
+  )
+  assert.equal(ans.ok, true)
+  assert.equal(ans.resumed, true)
+  assert.equal(ans.attempt, 2)
+  assert.equal(ans.taskId, "dispatch:o4:n1#2")
+
+  await drainHeadNotifications({ ctx: k.ctx, pass: k.pass, state: k.state, now: k.now })
+  const snapAfter = await k.pass.read()
+  const orderNotif = snapAfter.records.find(
+    (r) => r.space === NOTIFY_SPACE && r.key === `order:decision:${esc.decisionId}:answered`,
+  )
+  assert.equal(orderNotif.data.taskId, "dispatch:o4:n1#2")
+  assert.match(formatNotificationText({ ...orderNotif.data, kind: "human_decision_answered", recipient: "order" }), /taskId: dispatch:o4:n1#2/)
+
+  // Cook reports done on the resumed taskId -> order transitions to done
+  const repDone = await k.invoke(
+    "pass_report",
+    { taskId: "dispatch:o4:n1#2", outcome: "done", summary: "completed after human answer", ref: null },
+    { agent: STATION_AGENT_ID, sessionID: t0.result.sessionID },
+  )
+  assert.equal(repDone.ok, true)
+  assert.equal((await k.pass.read()).orders.find((o) => o.id === "o4").nodes[0].state, "done")
+})
+
+test("answerDecision reopens an unheld failed node via retry and includes answer in fresh dispatch prompt", async (t) => {
+  const k = await setupKitchen(t, { limit: 1 })
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    { id: "o5", nodes: [{ id: "n1", station: "demo", source: "direct:o5:n1", after: [], brief: "Reopen unheld failed node" }] },
+    head,
+  )
+  await k.tick()
+  const t0 = (await k.pass.read()).tasks.find((x) => x.id === "dispatch:o5:n1")
+  const repFail = await k.invoke(
+    "pass_report",
+    { taskId: t0.id, outcome: "failed", summary: "temp failure", ref: null },
+    { agent: STATION_AGENT_ID, sessionID: t0.result.sessionID },
+  )
+  assert.equal(repFail.ok, true)
+  // Release slot so node is failed + held=false
+  await k.worker.releaseNode({ orderId: "o5", nodeId: "n1" })
+
+  const { escalateDecision } = await import("../../src/host/supervisor.js")
+  const esc = await escalateDecision({
+    pass: k.pass,
+    state: k.state,
+    now: k.now,
+    stationId: "demo",
+    orderId: "o5",
+    nodeId: "n1",
+    taskId: t0.id,
+    reason: "placement_choice",
+    question: "Try again with option B?",
+  })
+  assert.equal(esc.ok, true)
+
+  const ans = await k.invoke(
+    "pass_recover",
+    { action: "answer", decisionId: esc.decisionId, answer: "Yes, use option B" },
+    { agent: HEAD_AGENT_ID, sessionID: head },
+  )
+  assert.equal(ans.ok, true)
+  assert.equal(ans.reopened, true)
+  assert.equal(ans.attempt, 2)
+  assert.equal(ans.taskId, "dispatch:o5:n1#2")
+
+  // Ensure no duplicate ORDER_RECIPIENT notification was enqueued
+  const snapMid = await k.pass.read()
+  assert.equal(
+    snapMid.records.find((r) => r.space === NOTIFY_SPACE && r.key === `order:decision:${esc.decisionId}:answered`),
+    undefined,
+  )
+
+  // Dispatch attempt #2 and verify prompt includes the Executive Chef's answer
+  await k.tick()
+  const t2 = (await k.pass.read()).tasks.find((x) => x.id === "dispatch:o5:n1#2")
+  assert.equal(t2.state, "sent")
+  const messages = await k.ctx.session.context({ sessionID: t2.result.sessionID })
+  const promptText = JSON.stringify(messages)
+  assert.match(promptText, /Executive Chef decision answer/)
+  assert.match(promptText, /Yes, use option B/)
+})

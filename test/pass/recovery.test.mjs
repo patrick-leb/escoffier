@@ -227,3 +227,45 @@ test("cancel and retry need the current revision, a finished hold and a free sou
   assert.deepEqual((await pass.read()).tasks.map(x => [x.id, x.state]),
     [["dispatch:o:a", "superseded"], ["dispatch:other:a", "failed"], ["dispatch:o:a#2", "pending"]])
 })
+
+test("resume reopens a held failed node onto a new active sent task and allows finish(done)", async t => {
+  const {run, reject, pass} = await fixture(t)
+  const rev = async () => (await pass.read()).rev
+  const resumeArgs = async (overrides = {}) => ({
+    orderId: "o", nodeId: "a", rev: await rev(), sessionID: "ses-cook-1", reason: "human answered", ...overrides,
+  })
+  await run("submit", order("o", node("a")))
+  await run("submit", order("other", node("a", [], "web")))
+  await run("reserve", slot("a"))
+  await run("lease", worker)
+  // Reject non-failed node
+  await reject("conflict", "resume", await resumeArgs())
+  await run("settle", {taskId: "dispatch:o:a", fence: 1, state: "failed", due: null, result: {reason: "blocked"}})
+  // Reject stale rev
+  await reject("stale", "resume", await resumeArgs({rev: 1}))
+
+  // Valid resume keeps slot held, supersedes #1, bumps attempt to 2, creates sent #2
+  const resumed = await run("resume", await resumeArgs())
+  assert.equal(resumed.node.state, "reserved")
+  assert.equal(resumed.node.held, true)
+  assert.equal(resumed.node.attempt, 2)
+  assert.equal(resumed.task.id, "dispatch:o:a#2")
+  assert.equal(resumed.task.state, "sent")
+  assert.equal(resumed.task.result.sessionID, "ses-cook-1")
+
+  // finish(done) succeeds on resumed task and marks node done
+  await run("finish", {taskId: "dispatch:o:a#2", state: "done", result: {outcome: "done"}})
+  const snap = await pass.read()
+  assert.equal(snap.orders.find(o => o.id === "o").nodes[0].state, "done")
+  assert.equal(snap.tasks.find(x => x.id === "dispatch:o:a").state, "superseded")
+  assert.equal(snap.tasks.find(x => x.id === "dispatch:o:a#2").state, "done")
+
+  // Reject unheld failed node
+  await run("release", {orderId: "o", nodeId: "a"})
+  await run("submit", order("unheld", node("b", [], "ops")))
+  await run("reserve", slot("b", "unheld"))
+  await run("lease", {...worker, target: "ops"})
+  await run("settle", {taskId: "dispatch:unheld:b", fence: 1, state: "failed", due: null, result: {reason: "blocked"}})
+  await run("release", {orderId: "unheld", nodeId: "b"})
+  await reject("conflict", "resume", await resumeArgs({orderId: "unheld", nodeId: "b"}))
+})
