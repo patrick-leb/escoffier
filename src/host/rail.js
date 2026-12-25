@@ -441,12 +441,15 @@ function sanitizeAutomations(raw) {
 }
 
 export function collectRailAutomations({ snap, policy, state }) {
-  const rawJobs = policy?.jobs ?? []
-  if (!Array.isArray(rawJobs) || rawJobs.length === 0) return []
+  const rawJobs = policy?.jobs
+  if (!Array.isArray(rawJobs)) return undefined
+  const homeHead = policy.profile === "home" && policy.isHeadLocation === true
   const scopedDir = typeof policy?.canonicalDir === "string" && policy.canonicalDir.length > 0 ? policy.canonicalDir : null
-  const jobs = scopedDir
-    ? rawJobs.filter((entry) => entry?.root === scopedDir)
-    : rawJobs
+  const jobs = rawJobs.filter((entry) => {
+    if (!scopedDir) return true
+    if (homeHead) return typeof entry?.root === "string" && entry.root.length > 0
+    return entry?.root === scopedDir
+  })
   if (jobs.length === 0) return []
   const records = new Map((snap?.records ?? []).map((r) => [`${r.space} ${r.key}`, r.data]))
   const get = (space, key) => records.get(`${space} ${key}`)

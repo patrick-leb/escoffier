@@ -961,6 +961,47 @@ test("multi-location HQ setup: stations, manifest capacities, truthful bindings,
   }
 })
 
+test("Home HQ Rail refresh shows only effective jobs across station roots without prompting", async (t) => {
+  const sb = makeTempSandbox()
+  t.after(() => sb.cleanup())
+  const hq = fs.realpathSync(sb.base)
+  const doc = buildHomePolicy(hq, [])
+  for (const id of ["alpha", "beta", "excluded"]) {
+    const root = path.join(hq, id)
+    const manifest = `.opencode/stations/${id}.json`
+    writeStationManifest(root, manifest, createDemoManifest(id, root))
+    doc.locations.push({ root, stations: [{ id, manifest, forgeRepo: `example/${id}`, jiraSite: null, legacy: {} }] })
+    doc.jobs.push({
+      root,
+      stations: [id],
+      job: { id: `job-${id}`, kind: "deterministic", cron: "0 * * * *", zone: "UTC", paused: id === "beta", catchupMs: 0 },
+    })
+  }
+  writePrivatePolicy(sb.kitchenHome, "home", doc)
+  const options = { profile: "home", mode: "observe", jobs: doc.jobs.slice(0, 2).map(({ job }) => job) }
+  const policy = loadAndIntersectPolicy({ options, locationDirectory: hq, kitchenHome: sb.kitchenHome })
+  assert.equal(policy.ok, true, policy.reason)
+  assert.equal(policy.isHeadLocation, true)
+  const pass = await openPass({ file: policy.dbPath, profile: "home" })
+  const ctx = createFakeCtx({ directory: hq, options, enableRpc: true })
+  const cleanup = await start(ctx, { pass, kitchenHome: sb.kitchenHome, disableEventLoop: true })
+  try {
+    const rpc = ctx.rpc(RailRpc)
+    for (const query of ["", "unrelated"]) {
+      const { automations } = await rpc.snapshot({ query, offset: 0 })
+      assert.deepEqual(automations.map(({ jobId, stations, paused }) => [jobId, stations, paused]), [
+        ["job-alpha", ["alpha"], false],
+        ["job-beta", ["beta"], true],
+      ])
+      assert.equal(JSON.stringify(automations).includes(hq), false)
+    }
+    assert.deepEqual(ctx.__test.prompts, [])
+  } finally {
+    await cleanup()
+    await pass.close()
+  }
+})
+
 test("Home HQ observe-only project registrations appear on next Rail RPC refresh without restart, with capacity=null, zero leaks, and no dispatch authority change", async () => {
   const sb = makeTempSandbox()
   let pass
@@ -1571,9 +1612,20 @@ test(
   },
 )
 
+test("Rail omits unavailable inventory but preserves a known empty list", () => {
+  for (const jobs of [undefined, null, {}, []]) {
+    const automations = collectRailAutomations({ policy: { jobs } })
+    const result = sanitizeSnapshotOutput(makeSampleSnapshot(1, DEFAULT_RAIL_SETTINGS, [], { automations }))
+    assert.equal(result.ok, true)
+    if (Array.isArray(jobs)) assert.deepEqual(result.value.automations, [])
+    else assert.equal("automations" in result.value, false)
+  }
+})
+
 test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, scope jobs, distinguish unknown vs 0, and reject unsafe URLs", () => {
   const now = 1_700_000_000_000
   const policy = {
+    profile: "work",
     canonicalDir: "/work/head",
     isHeadLocation: true,
     stationsById: new Map([
@@ -1644,6 +1696,8 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
   // Head location with head-chef enabled -> controls available
   const autos = collectRailAutomations({ snap, policy, state: { enabledAgents: { "head-chef": true } } })
   assert.deepEqual(autos.map((a) => a.jobId), ["job-multi-repo", "job-scoped"])
+  const homeHead = collectRailAutomations({ snap, policy: { ...policy, profile: "home" } })
+  assert.deepEqual(homeHead.map((a) => a.jobId), ["job-foreign", "job-multi-repo", "job-scoped"])
   const multi = autos[0]
   assert.equal(multi.repo, null, "mixed station repos must yield null")
   assert.equal(multi.catchupMs, 0)
@@ -1665,7 +1719,8 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
   assert.deepEqual(noHead[1].controls, { available: false, mode: "unavailable", reason: "head_agent_unavailable" })
 
   // non-head location -> controls unavailable
-  const nonHead = collectRailAutomations({ snap: { records: [] }, policy: { ...policy, isHeadLocation: false }, state: { enabledAgents: { "head-chef": true } } })
+  const nonHead = collectRailAutomations({ snap: { records: [] }, policy: { ...policy, profile: "home", isHeadLocation: false }, state: { enabledAgents: { "head-chef": true } } })
+  assert.deepEqual(nonHead.map((a) => a.jobId), ["job-multi-repo", "job-scoped"])
   assert.deepEqual(nonHead[1].controls, { available: false, mode: "unavailable", reason: "not_head_location" })
   assert.deepEqual(nonHead[1].counts, { runs: null, agents: null, skips: null })
 
