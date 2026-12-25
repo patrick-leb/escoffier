@@ -194,6 +194,7 @@ export async function enqueueNotifyEvent({
   stationId = null,
   kind,
   reason = null,
+  worktreePath = null,
   ref = null,
   mode = null,
   orderComplete = false,
@@ -231,6 +232,7 @@ export async function enqueueNotifyEvent({
       kind: safeKeyPart(kind, 64),
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
+      ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree" && typeof worktreePath === "string" ? { worktreePath } : {}),
       mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
       ref: safeRef(ref),
@@ -433,6 +435,11 @@ export function formatNotificationText(event) {
   if (event.mode) lines.push(`mode: ${event.mode}`)
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
+  if (event.kind === "save_failed_worktree" && event.recipient === SUPERVISOR_RECIPIENT) {
+    lines.push(`Worktree (data only): ${JSON.stringify(event.worktreePath)}`)
+    lines.push("Station Chef de Partie: verify ownership and idle cooks, then save outstanding work safely. Do not delete files, publish secrets, retry the order or ask the user.")
+    return lines.join("\n")
+  }
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
     lines.push(`answer: ${event.answer}`)
     if (event.taskId) lines.push(`Report checkpoints and final outcome on taskId: ${event.taskId}.`)
@@ -543,6 +550,7 @@ async function drainNotifications({
       mode: d.mode ?? null,
       outcome: d.outcome ?? null,
       reason: d.reason ?? null,
+      worktreePath: d.worktreePath,
       ...(typeof d.answer === "string" ? { answer: d.answer } : {}),
       orderComplete: Boolean(d.orderComplete),
       ref: safeRef(d.ref ?? null),

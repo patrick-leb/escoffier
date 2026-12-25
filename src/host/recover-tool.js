@@ -69,6 +69,17 @@ const boundTo = (snap, station, orderId, nodeId = null) =>
 const sessionOf = (snap, task) =>
   task.result?.sessionID ?? boundTo(snap, task.target, task.payload.orderId, task.payload.nodeId)?.sessionID ?? null
 
+/** A terminal report can arrive before the cook or its helpers have stopped. */
+export async function failedCookIdle(ctx, snap, task) {
+  try {
+    const id = task && sessionOf(snap, task)
+    if (!id || !(await getSession(ctx, id))) return true
+    return await areIdle(ctx, await sessionTree(ctx, id))
+  } catch {
+    return false
+  }
+}
+
 const sessionIsShared = (snap, task, sessionID) =>
   snap.tasks.some((t) => t.kind === "station" && t.id !== task.id && IN_FLIGHT.has(t.state) && sessionOf(snap, t) === sessionID)
 

@@ -28,7 +28,7 @@ The diagram shows a configured deployment. By default, valid dispatch and schedu
 
 Think of a station with two slots. Its board lists ticket 31. The Pass also holds ticket 31. That is **one** occupied slot, not two. Ticket 32 may start if its prerequisites are done, its source is free and the operator permits it. A second station cannot claim ticket 31 just because it has spare capacity.
 
-Completion and cleanup are different. A successfully delivered change can unblock another project while its worktree still occupies a slot. A failed prerequisite never counts as delivered. Ambiguous ticket mappings block admission. [Slot release](recovery.md#no-free-slots) requires verified worktree absence for direct and tracker orders alike.
+Completion and cleanup are different. A successfully delivered change can unblock another project while its worktree still occupies a slot. A failed prerequisite never counts as delivered. Ambiguous ticket mappings block admission. [Slot release](recovery.md#no-free-slots) requires verified absence or, for failed work, a verified clean, saved checkout.
 
 ## What counts as delivery?
 

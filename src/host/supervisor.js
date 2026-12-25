@@ -815,6 +815,12 @@ export async function followThroughTick({
     if (!order || !node) continue
     if (task.state === "superseded" || node.state === "done") continue
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
+    // Backlog failures are suppressed, not retried. The terminal sweep assigns
+    // unsaved work to the station independently of the recovery ladder.
+    if (task.state === "failed" && (
+      (orderId.startsWith("bl-") && node.brief?.startsWith("[ESCOFFIER BACKLOG HANDOFF]")) ||
+      findRecord(snap, "notify", `supervisor:save:${attemptKey(orderId, node)}`)
+    )) continue
     if (!["sent", "uncertain", "failed"].includes(task.state)) continue
 
     // Only act on the current attempt's task.

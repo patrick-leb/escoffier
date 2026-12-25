@@ -10,14 +10,15 @@ import {
   sha256Hex,
 } from "./constants.js"
 import { attemptKey } from "../pass/validate.js"
-import { cleanupHostWorktree, collectProfileOccupancy, verifySafeForRelease } from "./board.js"
+import { cleanupHostWorktree, collectProfileOccupancy, verifySafeForRelease, worktreeKey } from "./board.js"
 import {
   ensureAboyeurRoot,
   reconcileUncertainDispatch,
   submitQueuedStationPrompt,
 } from "./sessions.js"
-import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, drainHeadNotifications } from "./notifications.js"
+import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, drainHeadNotifications, enqueueNotifyEvent } from "./notifications.js"
 import { reportProblem } from "./problems.js"
+import { failedCookIdle } from "./recover-tool.js"
 import { STALL_MS, UNCERTAIN_MS, SOUS_ORDER_PREFIX, orderKitchenFixes } from "./sous-chef.js"
 import { SOUS_CHEF_MODEL_AGENT, toModelRef } from "./settings.js"
 import {
@@ -115,6 +116,10 @@ export function nextDeadline(snap, policy, at) {
   }
 
   const orders = new Map(snap.orders.map((o) => [o.id, o]))
+  // Saving a worktree outside Pass does not emit an onWrite wake.
+  if (snap.orders.some(o => o.nodes.some(n => n.held && n.state === "failed" && policy.activeLocalStationIds?.has(n.station)))) {
+    consider(at + 60_000)
+  }
   for (const task of snap.tasks) {
     if (task.state === "leased" && Number.isFinite(task.until)) {
       consider(Math.max(task.until, at + MIN_LEASE_FLOOR_MS))
@@ -1270,13 +1275,32 @@ export function createWorker({
       activeStationOcc = nextOcc.byStation.get(stationReg.id)
     }
 
-    const boardEntry = activeStationOcc?.entriesBySource?.get(node.source)?.entry ?? null
+    const owner = activeStationOcc?.entriesBySource?.get(node.source)
+    const boardEntry = owner?.entry ?? null
+    const failed = !checkOnly && node.state === "failed" ? {
+      orderId, nodeId, source: node.source, ticket: owner?.ticket, fromPass: owner?.fromPass,
+      hasPr: deliveries.some(r => r.data?.ref || r.data?.outcome === "pr-open"),
+      busy: snap.tasks.some(t => t.kind === "station" && !["done", "failed", "superseded"].includes(t.state) &&
+        (t.payload?.source === node.source || t.id.split("#")[0] === taskId)),
+    } : null
+    if (failed) {
+      const task = snap.tasks.find(t => t.id === `dispatch:${attemptKey(orderId, node)}`)
+      if (failed.busy || !(await failedCookIdle(ctx, snap, task))) {
+        return { ok: false, code: "blocked", reason: "active_cooks", worktreePath: boardEntry?.worktreePath }
+      }
+      const collision = [...activeStationOcc.entriesBySource.values()].some(other =>
+        other !== owner && boardEntry?.worktreePath && other.entry?.worktreePath === boardEntry.worktreePath)
+      if (collision || (owner?.fromPass && owner.record.key !== worktreeKey(node.station, node.source))) {
+        return { ok: false, code: "blocked", reason: "unverified_worktree_owner", worktreePath: boardEntry?.worktreePath }
+      }
+    }
 
     const safety = verifySafeForRelease({
       source: node.source,
       stationReg,
       profile: policy.profile,
       boardEntry,
+      failed,
       board: activeStationOcc?.board ?? null,
       boardMissing: Boolean(activeStationOcc?.missing),
       records: activeSnap.records,
@@ -1288,17 +1312,43 @@ export function createWorker({
       listGitWorktrees: deps.listGitWorktrees,
     })
     if (!safety.ok) {
-      return { ok: false, code: "blocked", ...safety }
+      return { ok: false, code: "blocked", worktreePath: safety.path ?? boardEntry?.worktreePath, ...safety }
     }
     if (checkOnly) return { ok: true, mode: safety.mode }
 
-    const relRes = await pass.apply({
+    const release = {
       type: "release",
       id: `release:${attemptKey(orderId, node)}`,
       now: now(),
       orderId,
       nodeId,
-    })
+    }
+    if (failed && owner) {
+      // Retire occupancy and release the Pass hold together, fenced against new attempts.
+      const key = worktreeKey(node.station, node.source)
+      const space = owner.fromPass ? "worktree" : "failed-release"
+      const prior = findRecord(snap, space, key)
+      const boardHash = sha256Hex(JSON.stringify([owner.ticket, boardEntry]))
+      const current = collectProfileOccupancy({
+        stationsById: new Map([[stationReg.id, stationReg]]), profile: policy.profile,
+        kitchenHome, records: snap.records, readBoard: deps.readBoard,
+      })
+      const latest = current.byStation?.get(node.station)
+      if (!latest || JSON.stringify(latest.board) !== JSON.stringify(activeStationOcc.board)) {
+        return { ok: false, code: "blocked", reason: "board_changed" }
+      }
+      const result = await pass.apply({
+        type: "batch", id: `${release.id}:${snap.rev}`, now: release.now,
+        commands: [{
+          type: "put", id: `retire:${key}`, now: release.now, space, key, rev: snap.rev, version: prior?.version ?? 0,
+          data: owner.fromPass
+            ? { ...boardEntry, state: "released", holdReason: null, updatedAt: release.now }
+            : { boardHash, orderId, nodeId },
+        }, release],
+      })
+      return result.ok ? { ok: true, node: result.value[1], mode: safety.mode } : result
+    }
+    const relRes = await pass.apply(release)
     return relRes.ok ? { ok: true, node: relRes.value, mode: safety.mode, ...(didCleanup ? { cleaned: true } : {}) } : relRes
   }
 
@@ -1460,8 +1510,7 @@ export function createWorker({
 
   /**
    * Scans terminal held nodes for stations active at THIS location and releases ONLY those
-   * verified safe by `releaseNode` (direct no-tree or verified absent). Preserves unsafe holds
-   * (dirty, ignored, mismatched, or existing worktrees) untouched.
+   * verified safe by `releaseNode`. A failed checkout is never deleted.
    */
   async function releaseVerifiedTerminalHolds() {
     const policy = getPolicy()
@@ -1478,7 +1527,15 @@ export function createWorker({
         if (res.ok) {
           released.push({ orderId: order.id, nodeId: node.id, station: node.station, mode: res.mode ?? "released" })
         } else {
-          preserved.push({ orderId: order.id, nodeId: node.id, station: node.station, reason: res.reason ?? res.code })
+          const reason = res.reason ?? res.code
+          preserved.push({ orderId: order.id, nodeId: node.id, station: node.station, reason, worktreePath: res.worktreePath })
+          if (node.state === "failed" && res.worktreePath) {
+            const eventKey = `supervisor:save:${attemptKey(order.id, node)}`
+            if (!findRecord(snap, "notify", eventKey)) await enqueueNotifyEvent({
+              pass, now, eventKey, orderId: order.id, nodeId: node.id, stationId: node.station,
+              kind: "save_failed_worktree", reason, worktreePath: res.worktreePath, recipient: SUPERVISOR_RECIPIENT,
+            })
+          }
         }
       }
     }
@@ -1570,13 +1627,13 @@ export function createWorker({
       }
 
       const found = getOrderNode(snap, orderId, nodeId)
-      if (!found) {
+      if (!found || (source && source !== found.node.source)) {
         // Fail closed: never auto-unlock when the handed-off order/node is missing.
         await reportOnce(`job:${rec.key}`, "lock_missing_order", "handed_off_order_missing")
         continue
       }
-      const isTerminalReleased = (found.node.state === "done" || found.node.state === "failed") && !found.node.held
-      if (!isTerminalReleased) {
+      // A retained worktree consumes station capacity, not the single running job.
+      if (found.node.state !== "done" && found.node.state !== "failed") {
         if (adoptedFromBacklog) {
           await pass.apply({
             type: "put",

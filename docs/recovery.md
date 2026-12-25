@@ -101,11 +101,11 @@ An admin order that stopped keeps its receipts. Ask Head Chef to [retry it](#can
 
 ## No free slots
 
-Each tick reconciles `sent` and `uncertain` tasks, checks terminal holds at active local stations, then considers new admissions. Both `done` and `failed` nodes can release a slot. **Direct and tracker work both require positive evidence that no associated worktree remains.** A direct report-only order has no bypass.
+Each tick, including the first after restart, reconciles `sent` and `uncertain` tasks, checks terminal holds at active local stations, then considers new admissions. Both `done` and `failed` nodes can release a slot after verified absence. A direct report-only order has no bypass.
 
-1. Check the kitchen home, station, source and [ticket mappings](recipes.md#reconcile-a-legacy-ticket). A matching active board entry retains the hold even if the directory is gone (`board_entry_still_active`) or clean (`supervised_cleanup_required`).
+1. Check the kitchen home, station, source and [ticket mappings](recipes.md#reconcile-a-legacy-ticket). For a failed node without a PR, the worker can retire an owned Pass worktree or an `ESCALATED`/`FAILED` legacy entry once cooks stop. The checkout must be absent or clean, including ignored files, with any local branch tip reachable from a cached `origin` ref. The worker releases the slot without deleting the checkout, deleting the branch or editing the board.
 2. A missing board or archived ticket alone proves nothing. The worker checks source mappings, board history, candidate paths, the station worktree directory and Git worktree registrations. A matching orphan, unsafe symlink or unverifiable inspection can keep the slot occupied. A pure direct order can release without a board **after** the absence checks pass.
-3. Check for active cooks and preserve local changes. Complete supervised cleanup, reconcile Git and finalize the board, then check the next tick. Never delete board entries to make space. The worker does not force cleanup.
+3. If a failed checkout needs attention, the worker sends the path and reason to the station Chef de Partie to save the work. It rechecks local failed holds within a minute. Never delete board entries to make space. A retained hold still counts against station capacity.
 
 ## Missed briefing
 

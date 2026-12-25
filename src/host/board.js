@@ -13,6 +13,7 @@ import {
   isPlainObject,
   isValidSource,
   sanitizeSlug,
+  sha256Hex,
 } from "./constants.js"
 import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
 import { isPathInside, safeRealpath } from "./policy.js"
@@ -444,6 +445,9 @@ export function collectStationOccupancy({
     if (!resolved.ok) return resolved
     // Authoritative Pass worktree record exists for this source: ignore legacy board.json entry.
     if (passManagedSources.has(resolved.source)) continue
+    // A read-only legacy board may still show the exact failed attempt we retired.
+    const receipt = records?.find(r => r.space === "failed-release" && r.key === worktreeKey(stationReg.id, resolved.source))
+    if (receipt?.data?.boardHash === sha256Hex(JSON.stringify([ticket, entry]))) continue
     if (!isValidSource(resolved.source)) {
       return { ok: false, reason: "invalid_resolved_board_source", ticket, source: resolved.source }
     }
@@ -512,7 +516,7 @@ function defaultInspectWorktreeGit(worktreePath) {
   }).trim()
   const status = execFileSync(
     "git",
-    ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+    ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
     {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -613,6 +617,47 @@ function inspectExistingTreePath({
   }
 }
 
+// Retire the slot, not the files or branch. Even a writer racing the final
+// inspection cannot lose work. Only the owning repo's linked checkout qualifies.
+function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome }) {
+  const { worktreePath, branch } = entry
+  const slug = sanitizeSlug(failed.ticket)
+  const refuse = reason => ({ ok: false, reason, worktreePath })
+  if (!slug || slug === "." || slug === ".." || !path.isAbsolute(worktreePath) ||
+      path.basename(worktreePath) !== slug || branch !== `chef/${sanitizeSlug(stationReg.id)}/${slug}` ||
+      (expectedBranch && branch !== expectedBranch) ||
+      (entry.orderId && entry.orderId !== failed.orderId) || (entry.nodeId && entry.nodeId !== failed.nodeId) ||
+      (entry.source && entry.source !== failed.source) || (entry.stationId && entry.stationId !== stationReg.id) ||
+      !(failed.fromPass ? ["active", "held"] : ["ESCALATED", "FAILED"]).includes(entry.state)) {
+    return refuse("unverified_worktree_owner")
+  }
+  if (entry.pr || entry.prUrl || failed.hasPr) return refuse("pr_present")
+  if ((entry.activeCooks ?? 0) !== 0) return refuse("active_cooks")
+  const parent = safeRealpath(stationWorktreesDir) ?? stationWorktreesDir
+  if (![stationWorktreesDir, parent].includes(path.dirname(worktreePath))) return refuse("unregistered_worktree_path")
+  const check = inspectExistingTreePath({
+    worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome, inspectGit: defaultInspectWorktreeGit,
+  })
+  if (!check.absent && !check.clean) return check
+  try {
+    const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
+    const ref = `refs/heads/${branch}`
+    const head = git("for-each-ref", "--format=%(objectname)", ref)
+    if (!head && check.absent) return check
+    if (!/^[0-9a-f]{40,64}$/.test(head) || (expectedHead && head !== expectedHead)) return refuse("unverified_branch_head")
+    if (!git("--no-replace-objects", "for-each-ref", `--contains=${head}`, "--format=%(refname)", "refs/remotes/origin/")) return refuse("unpushed_commits")
+    if (!check.absent) {
+      const treeGit = (...args) => defaultRunGit(["-C", worktreePath, ...args]).trim()
+      if (!fs.lstatSync(path.join(worktreePath, ".git")).isFile() ||
+          treeGit("rev-parse", "--path-format=absolute", "--git-common-dir") !== git("rev-parse", "--path-format=absolute", "--git-common-dir") ||
+          treeGit("rev-parse", "HEAD") !== head || /^[a-zS] /m.test(treeGit("ls-files", "-v"))) return refuse("unverified_worktree_git")
+    }
+    return { ok: true, absent: check.absent }
+  } catch {
+    return refuse("unverifiable_worktree_git")
+  }
+}
+
 function collectSourceEvidence({ source, stationReg, profile, records, board }) {
   const persistedTicketRecords = new Map()
   const mappedTickets = new Set()
@@ -698,7 +743,7 @@ function collectSourceEvidence({ source, stationReg, profile, records, board }) 
 /**
  * Verifies whether a terminal node can safely release its Pass slot.
  * NEVER invokes forced worktree cleanup (`cleanupWorktree` / `git branch -D` / `rm -rf`).
- * Requires positive filesystem absence verification for both tracker and direct sources:
+ * Requires positive absence verification except for an owned, saved failed checkout:
  * checks active board entries, archived board history, ticket/legacy mappings, worktree
  * directories, symlinks (including dangling symlinks), orphan dirty worktrees, and git worktree list.
  */
@@ -716,13 +761,14 @@ export function verifySafeForRelease({
   kitchenHome,
   inspectGit = defaultInspectWorktreeGit,
   listGitWorktrees = defaultListGitWorktrees,
+  failed = null,
 }) {
   if (!stationReg?.id || !kitchenHome) {
     return { ok: false, reason: "unverifiable_release_context" }
   }
 
-  // 1. Active board entry ALWAYS blocks release (never release while active on board)
-  if (boardEntry) {
+  // 1. Only a verified failed attempt can retire an active entry.
+  if (boardEntry && !failed) {
     const worktreePath = boardEntry.worktreePath
     if (!worktreePath || typeof worktreePath !== "string") {
       return { ok: false, reason: "unverifiable_board_entry" }
@@ -775,6 +821,17 @@ export function verifySafeForRelease({
     }
   }
 
+  let retainedPath = null
+  if (failed && boardEntry) {
+    if (typeof boardEntry.worktreePath !== "string") return { ok: false, reason: "unverifiable_board_entry" }
+    const result = verifyFailedTree({ stationReg, boardEntry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome })
+    if (!result.ok) return result
+    if (!result.absent) {
+      retainedPath = safeRealpath(boardEntry.worktreePath)
+      if (!retainedPath) return { ok: false, reason: "worktree_changed" }
+    }
+  }
+
   // 4. Positive absence check on EVERY archived board.history worktreePath for this source
   for (const archivedPath of ev.archivedWorktreePaths) {
     const check = inspectExistingTreePath({
@@ -800,6 +857,7 @@ export function verifySafeForRelease({
   if (stationDirProbe.exists) {
     for (const slug of ev.candidateSlugs) {
       const candidatePath = path.join(stationWorktreesDir, slug)
+      if (retainedPath && safeRealpath(candidatePath) === retainedPath) continue
       const check = inspectExistingTreePath({
         worktreePath: candidatePath,
         stationReg,
@@ -835,6 +893,7 @@ export function verifySafeForRelease({
       }
 
       const lower = name.toLowerCase()
+      if (retainedPath && safeRealpath(entryPath) === retainedPath) continue
       if (ev.candidateSlugs.has(lower)) {
         const check = inspectExistingTreePath({
           worktreePath: entryPath,
@@ -879,10 +938,15 @@ export function verifySafeForRelease({
     return { ok: false, reason: gitList?.reason ?? "unverifiable_git_worktree_list" }
   }
   const realRepoRoot = safeRealpath(stationReg.root) ?? stationReg.root
+  let registered = false
   for (const wt of gitList.entries || []) {
     if (!wt?.path) continue
     const realWt = safeRealpath(wt.path) ?? wt.path
     if (realWt === realRepoRoot) continue
+    if (retainedPath && realWt === retainedPath && wt.branch === boardEntry.branch) {
+      registered = true
+      continue
+    }
     const wtBase = path.basename(wt.path).toLowerCase()
     const branchPrefix = `chef/${stationSlug}/`
     const branchTicket =
@@ -898,5 +962,8 @@ export function verifySafeForRelease({
     }
   }
 
+  if (retainedPath) return registered
+    ? { ok: true, mode: "verified_saved" }
+    : { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
   return { ok: true, mode: isPureDirectReportOnly ? "direct_no_tree" : "verified_absent" }
 }

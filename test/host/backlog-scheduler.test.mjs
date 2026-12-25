@@ -1,4 +1,5 @@
 import assert from "node:assert/strict"
+import { execFileSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -29,7 +30,8 @@ import { start } from "../../src/host/index.js"
 import { bindProviders } from "../../src/host/providers.js"
 import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { RailRpc } from "../../src/rail/rpc.js"
-import { createWorker } from "../../src/host/worker.js"
+import { createWorker, nextDeadline } from "../../src/host/worker.js"
+import { formatNotificationText } from "../../src/host/notifications.js"
 import {
   createDemoManifest,
   createFakeCtx,
@@ -519,7 +521,7 @@ test("suppression prevents re-picking failed/claim-conflict/suppressed issues", 
   assert.equal(res.skips.suppressed, 2)
 })
 
-test("persistent jobrun lock stays active across restart until node is terminal AND released", async (t) => {
+test("persistent jobrun lock stays active across restart until terminal, independent of cleanup", async (t) => {
   const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
   const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
   const gh = makeGhRouter({ issues: [makeIssue(77)] })
@@ -566,14 +568,14 @@ test("persistent jobrun lock stays active across restart until node is terminal 
   assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
   assert.equal(ghCalls, callsAfterRun1)
 
-  // Finish task while simulating worktree STILL present -> hold stays -> lock stays active
+  // A terminal hold counts against capacity, but not against job concurrency.
   const wtDir = path.join(sb.kitchenHome, "worktrees", STATION_ID, "gh-77")
   fs.mkdirSync(wtDir, { recursive: true })
   await pass.apply({ type: "finish", id: "fin-1", now: NOW + 2000, taskId: `dispatch:${orderId}:n1`, state: "done", result: { outcome: "done" } })
   await worker2.tick()
   snap = await pass.read()
   assert.equal(snap.orders[0].nodes[0].held, true)
-  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+  assert.equal(snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
 
   // Remove worktree -> releaseVerifiedTerminalHolds releases slot -> releaseBacklogLocks clears lock
   fs.rmSync(wtDir, { recursive: true, force: true })
@@ -586,6 +588,93 @@ test("persistent jobrun lock stays active across restart until node is terminal 
   const blRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
   assert.equal(blRec.data.state, "done")
 })
+
+for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
+  test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
+    const { pass, policy, manifest, sb, realRepo } = await createPassFixture(t)
+    const safe = ["clean", "absent", "pass"].includes(scenario)
+    manifest.maxConcurrentWorktrees = safe ? 1 : 2
+    const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308)] })
+    const worker = (id, ledger = pass) => createWorker({
+      ctx, pass: ledger, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: id,
+      deps: { disableTimer: true, enableSupervisors: true, jobHandlers: {
+        [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+      } },
+    })
+    const run = (id) => pass.apply({ type: "enqueue", id, now: NOW, taskId: `job:${id}`, kind: "job", target: JOB_ID, payload: { runId: id }, due: NOW })
+    await run("first")
+    await worker("first").tick()
+    const orderId = makeBacklogOrderId(JOB_ID, 1307)
+    const taskId = `dispatch:${orderId}:n1`
+    assert.ok((await pass.apply({ type: "finish", id: "failed", now: NOW, taskId, state: "failed", result: {} })).ok)
+    const tree = path.join(sb.kitchenHome, "worktrees", STATION_ID, "1307")
+    const branch = `chef/${STATION_ID}/1307`
+    const git = (dir, ...args) => execFileSync("git", ["-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
+    git(realRepo, "init", "-b", "main")
+    fs.writeFileSync(path.join(realRepo, ".gitignore"), ".env\n")
+    git(realRepo, "add", ".gitignore")
+    git(realRepo, "commit", "-m", "base")
+    git(realRepo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    if (scenario !== "absent") git(realRepo, "worktree", "add", "-b", branch, tree)
+    if (scenario === "ignored") fs.writeFileSync(path.join(tree, ".env"), "secret")
+    if (scenario === "dirty") fs.appendFileSync(path.join(tree, ".gitignore"), "local")
+    if (scenario === "untracked") fs.writeFileSync(path.join(tree, "local"), "work")
+    if (scenario === "unpushed") git(tree, "commit", "--allow-empty", "-m", "local")
+    if (scenario === "symlink") {
+      fs.renameSync(tree, `${tree}-other`)
+      fs.symlinkSync(`${tree}-other`, tree)
+    }
+    const board = path.join(sb.kitchenHome, "state", STATION_ID, "board.json")
+    fs.mkdirSync(path.dirname(board), { recursive: true })
+    const entry = { state: "ESCALATED", branch, worktreePath: tree }
+    if (scenario === "active") entry.activeCooks = 1
+    if (scenario === "foreign") entry.orderId = "other"
+    if (scenario === "busy") ctx.session.wait = async () => { throw new Error("cannot prove idle") }
+    if (scenario === "pass") {
+      const source = `github:${REPO}#1307`
+      assert.ok((await pass.apply({
+        type: "put", id: "managed", now: NOW, space: "worktree", key: `${STATION_ID}:${source}`, version: 0,
+        data: { ...entry, stationId: STATION_ID, source, orderId, nodeId: "n1", ticket: "1307", state: "held" },
+      })).ok)
+    }
+    const raw = JSON.stringify({ active: { 1307: entry } })
+    fs.writeFileSync(board, raw)
+    if (scenario === "clean") {
+      // A competing Pass write invalidates the proof, without retiring occupancy.
+      const raced = await worker("race", {
+        read: () => pass.read(),
+        async apply(cmd) {
+          await pass.apply({ type: "put", id: "race", now: NOW, space: "health", key: "race", version: 0, data: {} })
+          return pass.apply(cmd)
+        },
+      }).releaseNode({ orderId, nodeId: "n1" })
+      assert.equal(raced.code, "stale")
+      assert.equal((await pass.read()).records.some(r => r.space === "failed-release"), false)
+    }
+    await run("next")
+    await worker("restart").tick()
+    const snap = await pass.read()
+    assert.equal(snap.orders.find(o => o.id === orderId).nodes[0].held, !safe)
+    assert.equal(snap.records.find(r => r.space === "jobrun").data.handedOffOrderId, makeBacklogOrderId(JOB_ID, 1308))
+    assert.equal(snap.tasks.filter(r => r.id.startsWith(taskId)).length, 1)
+    assert.equal(snap.records.some(r => r.space === "followthrough" && r.data.orderId === orderId), false)
+    assert.equal(fs.readFileSync(board, "utf8"), raw)
+    assert.equal(fs.existsSync(tree), scenario !== "absent")
+    if (!safe) {
+      const note = snap.records.find(r => r.space === "notify" && r.data.kind === "save_failed_worktree")
+      assert.equal(note.data.recipient, "supervisor")
+      assert.ok(formatNotificationText(note.data).includes(tree))
+      assert.ok(note.data.reason)
+      assert.equal(nextDeadline(snap, policy, NOW), NOW + 60_000)
+      if (scenario === "ignored") {
+        fs.unlinkSync(path.join(tree, ".env"))
+        await worker("saved").tick()
+        assert.equal((await pass.read()).orders.find(o => o.id === orderId).nodes[0].held, false)
+      }
+    }
+  })
+}
 
 test("wakeStations wakes idle station roots with unpaused scheduled jobs and skips paused jobs", async (t) => {
   const { pass, realHead, realRepo, sb } = await createPassFixture(t)

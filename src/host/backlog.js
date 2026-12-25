@@ -919,7 +919,7 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
   if (stateRec?.data?.orderId) {
     const order = snap.orders.find((o) => o.id === stateRec.data.orderId)
     const node = order?.nodes?.find((n) => n.id === (stateRec.data.nodeId ?? "n1"))
-    if (node && ((node.state !== "done" && node.state !== "failed") || node.held === true)) {
+    if (node && node.state !== "done" && node.state !== "failed") {
       return {
         blocked: true,
         status: "busy",
@@ -1804,7 +1804,7 @@ export async function preflightBacklogJob({
   } else if (stateRec?.data?.orderId) {
     const order = snap.orders.find((o) => o.id === stateRec.data.orderId)
     const node = order?.nodes?.find((n) => n.id === (stateRec.data.nodeId ?? "n1"))
-    if (node && ((node.state !== "done" && node.state !== "failed") || node.held === true)) {
+    if (node && node.state !== "done" && node.state !== "failed") {
       activeOrderClear = false
     }
     if (!activeOrderClear) blockers.push("active_backlog_order")
