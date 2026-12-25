@@ -18,10 +18,11 @@ const card = (over = {}, ...lists) => ({
   nodes: lists.map((p, i) => ({ id: `n${i + 1}`, station: "demo", state: "sent", progress: p })), ...over,
 })
 
-async function open(cards, opts = {}) {
+async function open(cards, opts = {}, decisions = undefined) {
   let clock = asOf
   let reply = async () => ({ ok: true, status: 200, json: {
     asOf, counts: {}, total: cards.length, cards, stations: [],
+    ...(decisions ? { decisions } : {}),
     settings: { servedRetentionHours: 24, autoRefreshSeconds: 10, showAgent: true, showElapsedTime: true, highlightApprovals: true },
   } })
   const host = createMockGuiHost({ routedSession: { id: "s1", serverId: "local", directory: "/home/kit" }, rpcHandler: () => reply() })
@@ -207,4 +208,117 @@ test("ESCALATED board state does not label prior worktree-ready delivery summary
   const cur = p.steps.find((s) => s.status === "stopped")
   assert.ok(cur, "expected stopped step")
   assert.equal(cur.note, null)
+})
+
+test("active and escalated Rail rows, decision notices, and inspector cards show clickable GitHub issue/PR links and omit empty/admin ones", async () => {
+  const issueUrl = "https://github.com/example/demo/issues/42"
+  const prUrl = "https://github.com/example/demo/pull/7"
+  const escIssueUrl = "https://github.com/example/demo/issues/99"
+  const adminIssueUrl = "https://github.com/example/demo/issues/5"
+
+  const cooking = card(
+    { id: "ORD-COOK", column: "cooking", stage: "running" },
+    progress({
+      activity: null,
+      pr: { number: 7, url: prUrl },
+      links: [{ label: "Issue #42", url: issueUrl }],
+    }),
+  )
+  const escalated = card({
+    id: "ORD-ESC",
+    column: "orders",
+    stage: "failed, needs you",
+    blocked: true,
+    nodes: [{
+      id: "n1",
+      station: "demo",
+      state: "failed",
+      progress: progress({
+        activity: null,
+        pr: null,
+        links: [
+          { label: "Issue #99", url: escIssueUrl },
+          { label: "Issue #99", url: escIssueUrl },
+        ],
+      }),
+    }],
+  })
+  const adminCard = card(
+    { id: "ORD-ADMIN", column: "cooking", stage: "running" },
+    progress({
+      activity: null,
+      facts: ["Admin order: no code changes", "1 created"],
+      links: [{ label: "Issue #5", url: adminIssueUrl }],
+    }),
+  )
+  const bare = card(
+    { id: "ORD-BARE", column: "cooking", stage: "running" },
+    progress({ activity: null, pr: null }),
+  )
+  const served = card(
+    { id: "ORD-DONE", column: "served", stage: "served", nodes: [{ id: "n1", station: "demo", state: "done", progress: progress({ activity: null, pr: { number: 7, url: prUrl }, links: [{ label: "Issue #42", url: issueUrl }] }) }] },
+  )
+  const decisions = [
+    {
+      id: "esc-1",
+      stationId: "demo",
+      orderId: "ORD-ESC",
+      question: "Pick a direction?",
+      options: [{ id: "a", label: "Option A", recommended: true }],
+      createdAt: asOf - 1000,
+      reason: "blocked",
+    },
+  ]
+
+  const { host, render } = await open([cooking, escalated, adminCard, bare, served], {}, decisions)
+  const tree = render()
+
+  // Escalated order is selected first: inspector decision notice & compact GitHub bar show deduplicated Issue #99 (no "Created on GitHub" heading).
+  findByKey(tree, "rail-order-decision-esc-1-link-0").props.onPress({})
+  findByKey(tree, "rail-link-ORD-ESC::n1-0").props.onPress({})
+  assert.equal(findByKey(tree, "rail-link-ORD-ESC::n1-1"), null)
+  assert.equal(collectText(findByKey(tree, "rail-inspector")).includes("Created on GitHub"), false)
+
+  // Non-admin escalated row must keep its real blocked/failed stage subtitle, never "Admin · 1 item".
+  const escRowText = collectText(findByKey(tree, "rail-order-row-ORD-ESC"))
+  assert.equal(escRowText.some((t) => t.startsWith("Admin ·")), false)
+  assert.equal(escRowText.some((t) => /failed/i.test(t)), true, JSON.stringify(escRowText))
+
+  // Triage rows show links for active cooking & escalated orders, and omit them for admin, bare, and served orders.
+  findByKey(tree, "rail-row-link-ORD-COOK-0").props.onPress({})
+  findByKey(tree, "rail-row-link-ORD-COOK-1").props.onPress({})
+  findByKey(tree, "rail-row-link-ORD-ESC-0").props.onPress({})
+  assert.equal(findByKey(tree, "rail-row-link-ORD-ESC-1"), null)
+  assert.equal(findByKey(tree, "rail-row-link-ORD-ADMIN-0"), null)
+  assert.equal(findByKey(tree, "rail-row-link-ORD-BARE-0"), null)
+  assert.equal(findByKey(tree, "rail-row-link-ORD-DONE-0"), null)
+
+  assert.deepEqual(host.openedUrls, [escIssueUrl, escIssueUrl, prUrl, issueUrl, escIssueUrl])
+
+  // Selecting the cooking order shows the escalated decision notice in the triage list WITH its Issue #99 link.
+  findByKey(tree, "rail-order-row-ORD-COOK").props.onPress({})
+  const tree2 = render()
+  findByKey(tree2, "rail-global-decision-esc-1-link-0").props.onPress({})
+  assert.equal(host.openedUrls.at(-1), escIssueUrl)
+
+  // Multi-task order shows deduplicated non-admin issue links inline on the task card.
+  host.dispose()
+  const multi = card(
+    { id: "ORD-MULTI", column: "cooking", stage: "running" },
+    progress({
+      activity: null,
+      pr: { number: 7, url: prUrl },
+      links: [
+        { label: "Issue #42", url: issueUrl },
+        { label: "Issue #42", url: issueUrl },
+      ],
+    }),
+    progress({ activity: null, pr: null }),
+  )
+  const m = await open([multi])
+  const mTree = m.render()
+  findByKey(mTree, "rail-link-ORD-MULTI::n1-0").props.onPress({})
+  assert.equal(findByKey(mTree, "rail-link-ORD-MULTI::n1-1"), null)
+  assert.deepEqual(m.host.openedUrls, [issueUrl])
+  m.host.dispose()
 })

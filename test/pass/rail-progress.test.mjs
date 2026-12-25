@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { parseCookSteps, plainText, projectProgress, pullRequest } from "../../src/rail/progress.js"
+import { githubIssue, parseCookSteps, plainText, projectProgress, pullRequest } from "../../src/rail/progress.js"
 import { projectRail } from "../../src/rail/projection.js"
 
 const PR = { number: 7, url: "https://github.com/example/demo/pull/7" }
@@ -193,4 +193,51 @@ test("board changes and agent activity count as news", async () => {
   assert.equal((await run({ board: { state: "CODING", updatedAt: new Date(now - HOUR).toISOString() } })).card.stage, "running")
   assert.equal((await run(activity("idle", now - 3 * HOUR))).card.stage, "running, no news for 3h")
   assert.equal((await run(activity("active", 0))).card.stage, "running")
+})
+
+test("githubIssue builds safe canonical GitHub issue URLs and rejects spoofed or invalid inputs", () => {
+  const station = { forge: "github", repo: "Example/Demo" }
+  const expected = { label: "Issue #123", url: "https://github.com/example/demo/issues/123" }
+
+  assert.deepEqual(githubIssue({ ...station, issueUrl: "https://github.com/example/demo/issues/123" }), expected)
+  assert.deepEqual(githubIssue({ ...station, issueUrl: "https://github.com/EXAMPLE/DEMO/issues/123/" }), expected)
+  assert.deepEqual(githubIssue({ ...station, issue: "#123" }), expected)
+  assert.deepEqual(githubIssue({ ...station, issue: 123 }), expected)
+  assert.deepEqual(githubIssue({ ...station, ticket: "gh-123" }), expected)
+  assert.deepEqual(githubIssue({ ...station, ticket: "123" }), expected)
+  assert.deepEqual(githubIssue({ ...station, source: "github:example/demo#123" }), expected)
+  assert.deepEqual(githubIssue({ source: "github:Example/Demo#123" }), expected)
+
+  // Non-GitHub forge is rejected unless no repo is provided with an explicit github: source.
+  assert.equal(githubIssue({ forge: "gitlab", repo: "example/demo", issue: "123" }), null)
+  assert.equal(githubIssue({ forge: "gitlab", repo: "example/demo", source: "github:example/demo#123" }), null)
+  assert.deepEqual(githubIssue({ forge: "gitlab", source: "github:example/demo#123" }), expected)
+
+  // Cross-repo spoofing, pull URLs, traversal segments, and invalid numbers are rejected.
+  assert.equal(githubIssue({ ...station, issueUrl: "https://github.com/evil/repo/issues/123" }), null)
+  assert.equal(githubIssue({ ...station, issueUrl: "https://github.com/example/demo/pull/123" }), null)
+  assert.equal(githubIssue({ ...station, issueUrl: "https://github.com/example/demo/issues/123?x=1" }), null)
+  assert.equal(githubIssue({ ...station, source: "github:evil/repo#123" }), null)
+  assert.equal(githubIssue({ ...station, ticket: "PROJ-123" }), null)
+  assert.equal(githubIssue({ repo: "example/demo", ticket: "gh-123" }), null)
+  for (const badRepo of ["../demo", "example/..", "example/.", "a/b/c", "a b/c", "solo"]) {
+    assert.equal(githubIssue({ forge: "github", repo: badRepo, issue: "123" }), null)
+  }
+  for (const badNum of [0, -1, "0", "1234567890", "", null, undefined]) {
+    assert.equal(githubIssue({ ...station, issue: badNum }), null)
+  }
+  assert.equal(githubIssue({}), null)
+})
+
+test("projectProgress includes issue links for non-admin orders, omits when absent, and preserves admin links", () => {
+  const issue = { label: "Issue #42", url: "https://github.com/example/demo/issues/42" }
+  const withIssue = progress({ issue })
+  assert.deepEqual(withIssue.links, [issue])
+
+  const withoutIssue = progress({})
+  assert.equal("links" in withoutIssue, false)
+
+  const admin = [{ status: "created", type: "issue", number: 9, title: "Created", url: "https://github.com/example/demo/issues/9" }]
+  const adminOut = progress({ admin, issue })
+  assert.deepEqual(adminOut.links, [{ label: "Issue #9 Created", url: "https://github.com/example/demo/issues/9" }])
 })
