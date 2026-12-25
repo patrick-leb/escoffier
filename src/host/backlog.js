@@ -1270,7 +1270,7 @@ function findOtherOrderWithSource(snap, source, excludeOrderId) {
   return null
 }
 
-function isTaskLiveOrUncertain(task) {
+export function isTaskLiveOrUncertain(task) {
   if (!task) return false
   // Treat leased (even if expired), sent, and uncertain as live/uncertain because Pass submit is un-fenced.
   return task.state === "leased" || task.state === "sent" || task.state === "uncertain"
@@ -1335,6 +1335,16 @@ export async function reconcilePendingBacklogHandoff({
   const lockTaskId = typeof pendingEntry.lockTaskId === "string" && pendingEntry.lockTaskId.length > 0 ? pendingEntry.lockTaskId : null
   const ts = now()
 
+  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
+    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+  }
+  if (lockTaskId) {
+    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
+    if (isTaskLiveOrUncertain(task)) {
+      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+    }
+  }
+
   if (orderId && findMatchingOrderNode(snap, orderId, nodeId, source)) {
     const promoted = await promotePendingHandoff({
       pass,
@@ -1351,16 +1361,6 @@ export async function reconcilePendingBacklogHandoff({
       nodeId,
       source,
       lockTaskId,
-    }
-  }
-
-  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
-    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
-  }
-  if (lockTaskId) {
-    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
-    if (isTaskLiveOrUncertain(task)) {
-      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
     }
   }
 

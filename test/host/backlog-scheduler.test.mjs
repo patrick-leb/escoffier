@@ -1108,6 +1108,115 @@ test("submit failure with failed rollback surfaces redacted rollback_failed erro
   assert.deepEqual(res, { ok: false, reason: "rollback_failed" })
 })
 
+for (const phase of ["pending_submit", "active"]) {
+  test(`second worker leaves live handoff untouched after submit (${phase})`, async (t) => {
+    const { pass, policy, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+    const gh = makeGhRouter({ issues: [makeIssue(87)] })
+    const options = {
+      ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} },
+      now: () => NOW, kitchenHome: sb.kitchenHome, deps: { disableTimer: true },
+    }
+    const peer = createWorker({ ...options, workerId: "peer" })
+    const lock = (snap) => snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID)
+    const backlog = (snap) => snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
+    let before, after, settlement
+    const ownerPass = {
+      read: () => pass.read(),
+      async apply(cmd) {
+        const result = await pass.apply(cmd)
+        if (cmd.type === "batch" && cmd.id.startsWith("jobrun:settle-handoff:")) settlement = result
+        const boundary = phase === "pending_submit" ? cmd.type === "submit" : cmd.id.startsWith("backlog:promote:")
+        if (boundary && result.ok) {
+          before = await pass.read()
+          await peer.tick()
+          after = await pass.read()
+        }
+        return result
+      },
+    }
+    const owner = createWorker({
+      ...options, pass: ownerPass, workerId: "owner",
+      deps: {
+        disableTimer: true,
+        jobHandlers: {
+          [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+        },
+      },
+    })
+    await pass.apply({ type: "enqueue", id: "enq-live", now: NOW, taskId: "job:live", kind: "job", target: JOB_ID, payload: { runId: "live" }, due: NOW })
+    await owner.tick()
+
+    assert.equal(backlog(before).data.state, phase)
+    assert.equal(before.orders.length, 1)
+    const snap = await pass.read()
+    const health = snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+    assert.equal(settlement.ok, true, `${settlement.code}: ${health?.data.detail}; lock version ${lock(before).version} -> ${lock(after).version}`)
+    assert.deepEqual(lock(after), lock(before))
+    assert.deepEqual(backlog(after), backlog(before))
+    assert.equal(snap.orders.length, 1)
+    assert.equal(lock(snap).data.handedOffOrderId, makeBacklogOrderId(JOB_ID, 87))
+    assert.equal(lock(snap).data.active, true)
+    assert.equal(snap.tasks.find((task) => task.id === "job:live").state, "done")
+    assert.notEqual(health?.data.status, "lock_handoff_unrecorded")
+  })
+}
+
+test("peer preserves a released order until live settlement fails and then recovers the orphan", async (t) => {
+  const { pass, policy, sb } = await createPassFixture(t)
+  const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+  const gh = makeGhRouter({ issues: [makeIssue(87)] })
+  const orderId = makeBacklogOrderId(JOB_ID, 87)
+  const options = {
+    ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} },
+    now: () => NOW, kitchenHome: sb.kitchenHome, deps: { disableTimer: true },
+  }
+  const peer = createWorker({ ...options, workerId: "peer" })
+  let deferred
+  const owner = createWorker({
+    ...options, workerId: "owner",
+    pass: {
+      read: () => pass.read(),
+      async apply(cmd) {
+        if (cmd.type === "batch" && cmd.id.startsWith("jobrun:settle-handoff:")) {
+          await pass.apply({ type: "reserve", id: "res-live", now: NOW, orderId, nodeId: "n1", limit: 1, occupied: [] })
+          const lease = await pass.apply({ type: "lease", id: "lease-live", now: NOW, kind: "station", target: STATION_ID, worker: "station", ttl: 60_000 })
+          await pass.apply({ type: "settle", id: "fin-live", now: NOW, taskId: lease.value.id, fence: lease.value.fence, state: "done", due: null, result: { outcome: "done" } })
+          await peer.tick()
+          deferred = await pass.read()
+          return { ok: false, code: "stale" }
+        }
+        return pass.apply(cmd)
+      },
+    },
+    deps: {
+      disableTimer: true,
+      jobHandlers: {
+        [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+      },
+    },
+  })
+  await pass.apply({ type: "enqueue", id: "enq-live", now: NOW, taskId: "job:live", kind: "job", target: JOB_ID, payload: { runId: "live" }, due: NOW })
+  await owner.tick()
+  assert.equal(deferred.orders[0].nodes[0].state, "done")
+  assert.equal(deferred.orders[0].nodes[0].held, false)
+  const failed = await pass.read()
+  assert.equal(failed.tasks.find((t) => t.id === "job:live").state, "done")
+  assert.equal(failed.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`).data.status, "lock_handoff_unrecorded")
+  assert.equal(failed.records.find((r) => r.space === "jobrun" && r.key === JOB_ID).data.active, true)
+
+  await peer.tick()
+  const recovered = await pass.read()
+  const lock = recovered.records.find((r) => r.space === "jobrun" && r.key === JOB_ID)
+  assert.equal(lock.data.active, false)
+  assert.equal(lock.data.handedOffOrderId, orderId)
+  assert.equal(lock.data.status, "done")
+  const intent = deferred.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
+  assert.equal(intent.data.lockTaskId, "job:live")
+  assert.equal(intent.data.orderId, orderId)
+  assert.equal(recovered.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "done")
+})
+
 test("jobrun:handoff failure records health and releaseBacklogLocks recovers orphaned lock via backlog.lockTaskId", async (t) => {
   const { pass, policy, sb } = await createPassFixture(t)
   const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
