@@ -280,9 +280,9 @@ async function verifyComment(repository, number, receipt) {
 async function ensureComment(repository, number, receipt, comment, beforeWrite) {
   const path = `issues/${number}/comments`
   if (!receipt.author) {
-    receipt.author = await repository.me()
-    if (!receipt.author) throw refuse("missing_github_login")
-    await beforeWrite()
+    const author = await repository.me()
+    if (!author) throw refuse("missing_github_login")
+    await beforeWrite(() => { receipt.author = author })
     const raw = await repository.api("POST", path, { body: comment + marker(receipt.token) }).catch((error) => {
       if (/^github_4(01|03|04|10|22|29)\b/.test(failure(error).reason)) delete receipt.author
       throw error
@@ -514,7 +514,7 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
       }
     }
     if (operations.length === 0) return result()
-    if (Object.keys(items).length + operations.length > MAX_ITEMS) return { ok: false, code: "invalid", reason: "too_many_items", limit: MAX_ITEMS }
+    if (new Set([...Object.keys(items), ...seen]).size > MAX_ITEMS) return { ok: false, code: "invalid", reason: "too_many_items", limit: MAX_ITEMS }
 
     // Written down first, so work cut short by a crash still shows as unfinished.
     for (const op of operations.filter((o) => !o.withdraw)) {
@@ -547,8 +547,9 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
         continue
       }
       // Saved before the write, so a lost answer can be told apart from somebody else's item.
-      const beforeWrite = async () => {
+      const beforeWrite = async (recordIntent) => {
         if (op.comment && (context.signal?.aborted || !(await verifyStationCaller({ ctx, pass, state, taskId, context })).ok)) throw refuse("order_stopped")
+        recordIntent?.()
         old.written = { at: now(), body: sha256Hex(op.body ?? "") }
         await save()
       }

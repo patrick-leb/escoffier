@@ -51,7 +51,10 @@ function fakeGitHub(clock) {
   gh.run = async (args, input) => {
     const [api, endpoint, flag, method, ...rest] = args
     assert.deepEqual([api, flag, rest], ["api", "-X", input === undefined ? [] : ["--input", "-"]])
-    if (endpoint === "user") return JSON.stringify({ login: "Chef-Bot" })
+    if (endpoint === "user") {
+      gh.onLogin?.()
+      return JSON.stringify({ login: "Chef-Bot" })
+    }
     const extMatch = method === "GET" && /^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(endpoint.split("?")[0])
     if (extMatch && extMatch[1].toLowerCase() !== REPO) {
       const ext = gh.externalIssues.get(`${extMatch[1].toLowerCase()}#${Number(extMatch[2])}`)
@@ -164,6 +167,46 @@ const buildNode = (id, order = "o1", after = []) => ({ id, station: "demo", sour
 const issue = (n, extra = {}) => ({ type: "issue", title: `Step ${n}`, body: "Do it\r\n", ...extra })
 
 const close = { type: "issue", number: 1, state: "closed" }
+
+test("cancellation during login leaves the comment safe to post on retry", async (t) => {
+  const k = await kitchen(t)
+  k.gh.addIssue({ title: "Old" })
+  await k.dispatch([adminNode({ allow: ["close"] })])
+  const { admin, who, report } = k.cook()
+  const op = { ...close, comment: "Resolved" }
+  const controller = new AbortController()
+  k.gh.onLogin = () => controller.abort()
+  const stopped = await admin([op], { ...who, signal: controller.signal })
+  assert.equal(stopped.items[0].reason, "order_stopped")
+  assert.deepEqual(k.gh.writes, [])
+  k.gh.onLogin = undefined
+  assert.equal((await admin([op])).ok, true)
+  assert.deepEqual(k.gh.writes, ["POST issues/1/comments", "PATCH issues/1"])
+  assert.equal((await report("done")).ok, true)
+})
+
+test("the 200-item cap counts new receipt keys, not replays in the same batch", async (t) => {
+  const k = await kitchen(t)
+  await k.dispatch([adminNode({ allow: ["close"] })])
+  const { admin } = k.cook()
+  const items = {}
+  for (let number = 1; number <= 199; number++) {
+    const title = `Old ${number}`
+    k.gh.addIssue({ title, state: "closed", state_reason: "completed" })
+    items[`issue#${number}`] = { type: "issue", number, title, status: "skipped", expected: { state: "closed", stateReason: "completed" } }
+  }
+  const seeded = await k.pass.apply({ type: "put", id: "seed-admin", now: k.now(), space: "admin", key: "o1:n1", version: 0, data: { repo: REPO, items } })
+  assert.equal(seeded.ok, true)
+  k.gh.addIssue({ title: "Last" })
+  const last = { ...close, number: 200, comment: "Resolved" }
+  const extra = { ...close, number: 201 }
+  assert.equal((await admin([close, last, extra])).reason, "too_many_items")
+  assert.deepEqual(k.gh.writes, [])
+  assert.equal((await admin([close, last])).ok, true)
+  assert.equal((await admin([close, last])).counts.skipped, 200)
+  assert.equal((await admin([last, extra])).reason, "too_many_items")
+  assert.deepEqual(k.gh.writes, ["POST issues/200/comments", "PATCH issues/200"])
+})
 
 test("close alone allows an explanation, verifies it first and records reason and link", async (t) => {
   const k = await kitchen(t)
