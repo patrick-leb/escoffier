@@ -758,6 +758,21 @@ async function sendCookNudge({ ctx, task, sessionID, nudgeNumber }) {
   return false
 }
 
+function dismissalCovers(record, node) {
+  if (!record) return false
+  // Keep order-only or unreadable dismissals quiet.
+  const ids = record.data?.taskIds
+  if (!Array.isArray(ids) || !ids.length) return true
+  return ids.some(id => {
+    // Older snapshots can spell an attempt as dispatch:order:node:1.
+    const legacy = typeof id === "string" && /^(dispatch:[\w-]+:[\w-]+):([1-9]\d*)$/.exec(id)
+    const target = dispatchTarget(legacy ? legacy[1] : id)
+    if (target?.orderId !== record.key) return true
+    const attempt = legacy ? Number(legacy[2]) : target.attempt
+    return target.nodeId === node.id && attempt >= (node.attempt ?? 1)
+  })
+}
+
 /**
  * Executes one cheapest-first autonomous follow-through step per stuck local station node.
  * Fails closed to escalate-only when `deps` is omitted, `deps.verifyConsent` is installed,
@@ -798,13 +813,13 @@ export async function followThroughTick({
     const order = ordersById.get(orderId)
     const node = order?.nodes.find((n) => n.id === nodeId)
     if (!order || !node) continue
-    if (findRecord(snap, "dismissed", orderId)) continue
     if (task.state === "superseded" || node.state === "done") continue
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
     if (!["sent", "uncertain", "failed"].includes(task.state)) continue
 
     // Only act on the current attempt's task.
     if (task.id !== `dispatch:${attemptKey(orderId, node)}`) continue
+    if (dismissalCovers(findRecord(snap, "dismissed", orderId), node)) continue
 
     if (task.state === "sent") {
       const sessionID = task.result?.sessionID

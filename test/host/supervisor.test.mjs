@@ -482,21 +482,22 @@ async function dismissedKitchen(t, { legacy = false } = {}) {
   const taskIds = ids.map(id => `dispatch:o1:${id}`)
   for (const id of taskIds) await fail(id)
   await k.tick()
+  const storedIds = legacy ? taskIds.map(id => `${id}:1`) : taskIds
   if (legacy) {
     const put = await k.pass.apply({ type: "put", id: "legacy", now: k.now(), space: "dismissed",
-      key: "o1", version: 0, data: { taskIds } })
+      key: "o1", version: 0, data: { taskIds: storedIds } })
     assert.ok(put.ok, JSON.stringify(put))
   } else {
     await recover("dismiss")
   }
   const step = async (retryState) => {
     const snap = await k.pass.read()
-    assert.deepEqual(snap.records.find(r => r.space === "dismissed" && r.key === "o1").data.taskIds, taskIds)
+    assert.deepEqual(snap.records.find(r => r.space === "dismissed" && r.key === "o1").data.taskIds, storedIds)
     const state = id => snap.tasks.find(task => task.id === id)?.state
     assert.equal(state(taskIds[0]), retryState ? "superseded" : "failed")
     assert.equal(state(taskIds[1]), "failed")
     assert.equal(state("dispatch:o1:n1#2"), retryState)
-    return followThroughTick({ ...k, deps: {}, cooldownMs: 0, readActivity: async () => ({ lastAt: 0 }) })
+    return followThroughTick({ ...k, deps: {}, readActivity: async () => ({ lastAt: 0 }) })
   }
   return { ...k, step, fail, retry: async () => { await recover("retry"); await k.tick() } }
 }
@@ -506,6 +507,28 @@ test("follow-through leaves dismissed failures quiet without a later attempt", a
   const before = await k.pass.read()
   assert.deepEqual((await k.step()).actions, [])
   assert.deepEqual(await k.pass.read(), before)
+})
+
+test("follow-through keeps dismissals without usable task IDs quiet", async t => {
+  const k = await dismissedKitchen(t)
+  await k.retry()
+  let version = 1
+  for (const data of [{ orderId: "o1" }, { taskIds: [] }, { taskIds: ["unknown"] }]) {
+    const put = await k.pass.apply({ type: "put", id: `legacy:${version}`, now: k.now(), space: "dismissed",
+      key: "o1", version: version++, data })
+    assert.ok(put.ok, JSON.stringify(put))
+    const result = await followThroughTick({ ...k, deps: {}, readActivity: async () => ({ lastAt: 0 }) })
+    assert.deepEqual(result.actions, [])
+  }
+})
+
+test("follow-through notifies the supervisor about an uncertain retry after the quiet period", async t => {
+  const k = await dismissedKitchen(t)
+  k.ctx.session.prompt = async () => { throw new Error("Ambiguous send") }
+  await k.retry()
+  assert.deepEqual((await k.step("uncertain")).actions, [])
+  k.clock.t += 60 * 60_000
+  assert.deepEqual((await k.step("uncertain")).actions, [{ orderId: "o1", nodeId: "n1", step: "notify_supervisor" }])
 })
 
 test("follow-through nudges a stalled retry but not its dismissed sibling", async t => {
@@ -526,6 +549,8 @@ for (const [step, summary, legacy] of [
     await k.fail("dispatch:o1:n1#2", summary)
     await k.tick()
     const first = await k.step("failed")
+    assert.deepEqual((await k.step("failed")).actions, [], "retry respects the supervisor cooldown")
+    k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1
     const second = await k.step("failed")
     assert.deepEqual([...first.actions, ...second.actions].map(a => [a.nodeId, a.step]),
       [["n1", "notify_supervisor"], ["n1", step]])
