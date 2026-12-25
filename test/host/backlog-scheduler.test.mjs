@@ -1108,6 +1108,60 @@ test("submit failure with failed rollback surfaces redacted rollback_failed erro
   assert.deepEqual(res, { ok: false, reason: "rollback_failed" })
 })
 
+for (const phase of ["pending_submit", "active"]) {
+  test(`second worker leaves live handoff untouched after submit (${phase})`, async (t) => {
+    const { pass, policy, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
+    const gh = makeGhRouter({ issues: [makeIssue(87)] })
+    const options = {
+      ctx, pass, service: {}, product: {}, policy, state: { policy, enabledAgents: {} },
+      now: () => NOW, kitchenHome: sb.kitchenHome, deps: { disableTimer: true },
+    }
+    const peer = createWorker({ ...options, workerId: "peer" })
+    const lock = (snap) => snap.records.find((r) => r.space === "jobrun" && r.key === JOB_ID)
+    const backlog = (snap) => snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
+    let before, after, settlement
+    const ownerPass = {
+      read: () => pass.read(),
+      async apply(cmd) {
+        const result = await pass.apply(cmd)
+        if (cmd.type === "batch" && cmd.id.startsWith("jobrun:settle-handoff:")) settlement = result
+        const boundary = phase === "pending_submit" ? cmd.type === "submit" : cmd.id.startsWith("backlog:promote:")
+        if (boundary && result.ok) {
+          before = await pass.read()
+          await peer.tick()
+          after = await pass.read()
+        }
+        return result
+      },
+    }
+    const owner = createWorker({
+      ...options, pass: ownerPass, workerId: "owner",
+      deps: {
+        disableTimer: true,
+        jobHandlers: {
+          [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+        },
+      },
+    })
+    await pass.apply({ type: "enqueue", id: "enq-live", now: NOW, taskId: "job:live", kind: "job", target: JOB_ID, payload: { runId: "live" }, due: NOW })
+    await owner.tick()
+
+    assert.equal(backlog(before).data.state, phase)
+    assert.equal(before.orders.length, 1)
+    const snap = await pass.read()
+    const health = snap.records.find((r) => r.space === "health" && r.key === `job:${JOB_ID}`)
+    assert.equal(settlement.ok, true, `${settlement.code}: ${health?.data.detail}; lock version ${lock(before).version} -> ${lock(after).version}`)
+    assert.deepEqual(lock(after), lock(before))
+    assert.deepEqual(backlog(after), backlog(before))
+    assert.equal(snap.orders.length, 1)
+    assert.equal(lock(snap).data.handedOffOrderId, makeBacklogOrderId(JOB_ID, 87))
+    assert.equal(lock(snap).data.active, true)
+    assert.equal(snap.tasks.find((task) => task.id === "job:live").state, "done")
+    assert.notEqual(health?.data.status, "lock_handoff_unrecorded")
+  })
+}
+
 test("jobrun:handoff failure records health and releaseBacklogLocks recovers orphaned lock via backlog.lockTaskId", async (t) => {
   const { pass, policy, sb } = await createPassFixture(t)
   const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })
