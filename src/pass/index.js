@@ -3,7 +3,7 @@ import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
-import { attemptKey, bindingKey, envelope, isAdmin, nodeBindingKey, valid } from "./validate.js"
+import { attemptKey, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -131,12 +131,24 @@ function reconcileQuestions(db, profile) {
     .run(`reconcile:${randomUUID()}`, "reconcile", now, createHash("sha256").update(receipt).digest("hex"), receipt).lastInsertRowid
 }
 
+function decisionOrder(db, data) {
+  if (data?.kind === "human_decision") return data.orderId
+  if (data?.proposal?.action === "answer_decision" && typeof data.proposal.payload?.decisionId === "string")
+    return db.prepare("SELECT json_extract(data,'$.orderId') AS id FROM records WHERE space='decision' AND key=?")
+      .get(data.proposal.payload.decisionId)?.id
+  if (["cancel_node", "retry_node", "dismiss_node"].includes(data?.proposal?.action))
+    return data.proposal.payload?.orderId
+}
+
 function put(db, {space, key, version, data, now, rev}) {
   if (rev != null && rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
   const old = db.prepare("SELECT version,data FROM records WHERE space=? AND key=?").get(space, key)
   if ((old?.version ?? 0) !== version) return fail("stale")
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
+  const target = space === "decision" ? decisionOrder(db, data) : space === "dismissed" ? key : null
+  if (typeof target === "string" && db.prepare("SELECT json_extract(body,'$.replacedBy') AS successor FROM orders WHERE id=?").get(target)?.successor)
+    return fail("stale")
   if (space === "decision" && data?.kind === "human_decision") {
     const {profile} = db.prepare("SELECT profile FROM metadata").get()
     if (!inDecisionProfile(data, profile)) return fail("conflict")
@@ -199,7 +211,7 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
     saveOrder(db, touchOrder(order, now))
     return ok(node)
   }
-  if (node.state !== "waiting") return fail("conflict")
+  if (order.replacedBy || node.state !== "waiting") return fail("conflict")
   const {station, source, brief, allow} = node
   const slots = new Set(occupied)
   for (const {nodes} of all) {
@@ -273,6 +285,7 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  if (order.replacedBy) return fail("conflict")
   const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(`dispatch:${attemptKey(orderId, node)}`)
   const task = row && decode(row)
   const bKey = nodeBindingKey(order, node) ?? bindingKey(node.station, orderId)
@@ -303,6 +316,7 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  if (order.replacedBy) return fail("conflict")
   if (node.state !== "failed" || !node.held || all.some(o => o.nodes.some(other =>
     other !== node && other.source === node.source && (other.held || other.state === "done")))) return fail("conflict")
   const oldTaskId = `dispatch:${attemptKey(orderId, node)}`
@@ -327,15 +341,36 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
 function execute(db, c) {
   switch (c.type) {
     case "submit": {
+      const replaces = c.order.replaces ?? []
+      const all = replaces.length ? orders(db) : []
+      const error = replacementError(all, replaces)
+      if (error) return {ok: false, ...error}
       const order = {
         id: c.order.id,
+        ...(replaces.length ? {replaces} : {}),
         createdAt: c.now,
         updatedAt: c.now,
         nodes: c.order.nodes.map(n => ({...n, state: "waiting", held: false})),
       }
       const {changes} = db.prepare("INSERT INTO orders VALUES (?,?) ON CONFLICT(id) DO NOTHING")
         .run(order.id, JSON.stringify(order))
-      return changes ? ok(order) : fail("conflict")
+      if (!changes) return fail("conflict")
+      if (replaces.length) {
+        // Keep attempts, reports and holds intact. Only release may still
+        // change the old nodes; a successor's outcome never reopens them.
+        const ids = new Set(replaces)
+        for (const old of all) {
+          if (ids.has(old.id)) saveOrder(db, touchOrder({...old, replacedBy: order.id}, c.now))
+        }
+        const pending = db.prepare("SELECT key,data FROM records WHERE space='decision' AND json_extract(data,'$.status')='pending'").all()
+        const {profile} = db.prepare("SELECT profile FROM metadata").get()
+        for (const row of pending) {
+          const data = JSON.parse(row.data)
+          if (inDecisionProfile(data, profile) && ids.has(decisionOrder(db, data)))
+            supersede(db, {key: row.key, data}, "order_replaced", c.now)
+        }
+      }
+      return ok(order)
     }
     case "reserve":
     case "release": return admission(db, c)

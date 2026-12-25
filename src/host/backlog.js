@@ -692,7 +692,7 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
 
   for (const order of snapshot.orders ?? []) {
     const isBacklogOrder = backlogOrderIds.has(order.id)
-    const isDismissedOrder = dismissedOrderIds.has(order.id)
+    const isDismissedOrder = order.replacedBy || dismissedOrderIds.has(order.id)
     for (const node of order.nodes ?? []) {
       if (typeof node.source === "string") {
         tracked.add(node.source)

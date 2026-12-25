@@ -281,6 +281,7 @@ export const RailRpc = Rpc.define({
                 id: { type: "string" },
                 column: { type: "string", enum: ["orders", "cooking", "served"] },
                 stage: { type: "string" },
+                replacedBy: { type: "string" },
                 stations: {
                   type: "array",
                   items: { type: "string" },

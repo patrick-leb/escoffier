@@ -132,7 +132,7 @@ export function nextDeadline(snap, policy, at) {
   }
 
   for (const rec of snap.records) {
-    if (rec.space === "notify" && rec.data?.status === "retrying") {
+    if (rec.space === "notify" && rec.data?.status === "retrying" && !orders.get(rec.data.orderId)?.replacedBy) {
       const nextAt = rec.data.nextAttemptAt
       if (Number.isFinite(nextAt) && nextAt > at) consider(nextAt)
     }
@@ -223,6 +223,7 @@ export function createWorker({
     const blocked = []
 
     for (const order of snap.orders) {
+      if (order.replacedBy) continue
       for (const node of order.nodes) {
         if (node.state !== "waiting") continue
         if (!arePredecessorsDone(order, node)) continue

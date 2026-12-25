@@ -96,7 +96,7 @@ export function RailBoard(props: RailBoardProps) {
   const flattened = createMemo(() => flattenCardsToTaskItems(snapshot()?.cards ?? []))
   const visibleItems = createMemo(() =>
     queryMode() === "live"
-      ? flattened().items.filter((item: any) => !item.dismissed)
+      ? flattened().items.filter((item: any) => !item.dismissed && item.phase !== "replaced")
       : flattened().items,
   )
   const displayedItems = createMemo(() => {

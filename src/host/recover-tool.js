@@ -128,6 +128,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
   /** Checks that change nothing. They run before consent and again after it. */
   async function inspect(snap, { orderId, nodeId, action }) {
     const order = snap.orders.find((o) => o.id === orderId)
+    if (order?.replacedBy) return refuse("order_replaced", `Check pass_status for ${order.replacedBy} instead.`)
     const node = order?.nodes.find((n) => n.id === nodeId)
     if (!node) return { ok: false, code: "missing", reason: "node_not_found" }
     const taskId = `dispatch:${attemptKey(orderId, node)}`

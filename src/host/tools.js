@@ -37,11 +37,12 @@ import { createProgressTool } from "./progress-tool.js"
 import { createEscalateTool } from "./supervisor.js"
 import { createKnowledgeTool } from "./knowledge.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
-import { isDismissed } from "../rail/progress.js"
+import { githubIssue, isDismissed } from "../rail/progress.js"
+import { issueWarnings } from "./issue-warnings.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
 import { inDecisionProfile } from "../pass/decisions.js"
 import { matchesRepo } from "./providers.js"
-import { bindingKey, nodeBindingKey } from "../pass/validate.js"
+import { bindingKey, nodeBindingKey, replacementError, validReplacements } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
@@ -170,7 +171,10 @@ export function validateOrderAgainstPolicy(order, policy) {
     if (!isPlainObject(node)) {
       return { ok: false, reason: "invalid_node_shape" }
     }
-    const { allow, mode, landing, source: rawSource, ...plain } = node
+    const { allow, mode, landing, issue, source: rawSource, ...plain } = node
+    if (issue !== undefined && (!Number.isSafeInteger(issue) || !githubIssue({
+      issue, repo: policy.stationsById.get(node.station)?.forgeRepo, forge: policy.manifestsById?.get(node.station)?.forge?.type,
+    }))) return { ok: false, reason: "invalid_github_issue" }
     if (!hasExactKeys(plain, ["id", "station", "after", "brief"])) {
       return { ok: false, reason: "invalid_node_shape" }
     }
@@ -239,6 +243,7 @@ export function validateOrderAgainstPolicy(order, policy) {
       id: node.id,
       station: node.station,
       source: nodeSource,
+      ...(issue !== undefined ? { issue } : {}),
       after: [...node.after],
       brief,
       ...(allow?.length > 0 ? { allow: [...allow] } : {}),
@@ -418,11 +423,14 @@ export async function registerTools({
         const dismissals = new Map(snap.records.filter((r) => r.space === "dismissed").map((r) => [r.key, r.data]))
         const orders = (orderId ? snap.orders.filter((o) => o.id === orderId) : snap.orders).map((o) => ({
           id: o.id,
-          ...(isDismissed(o, dismissals.get(o.id)) ? { dismissed: true } : {}),
+          ...(o.replaces ? { replaces: o.replaces } : {}),
+          ...(o.replacedBy ? { replacedBy: o.replacedBy, state: "replaced" } : {}),
+          ...(isDismissed(o, dismissals.get(o.id)) ? { dismissed: true, dismissalReason: dismissals.get(o.id).reason } : {}),
           nodes: o.nodes.map((n) => ({
             id: n.id,
             station: n.station,
             source: n.source,
+            ...(n.issue ? { issue: n.issue } : {}),
             after: n.after,
             state: n.state,
             held: n.held,
@@ -550,13 +558,16 @@ export async function registerTools({
     })
 
     // 2. pass_plan
+    const issueSchema = { type: "integer", minimum: 1, maximum: 999999999, description: "Related GitHub issue in this station's repository. Metadata only; does not claim it." }
     editor.add({
       name: "pass_plan",
       description:
-        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Each node's source sets its mode: build:<orderId>:<nodeId> changes code and ends in a pull request (Home only); admin:<orderId>:<nodeId> creates or changes issues and milestones in the station's own GitHub repository, with no code change or pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
+        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Always list failed or parked predecessors in replaces for follow-ups. Read warnings and dismissal reasons before dispatch. Each node's source sets its mode: build:<orderId>:<nodeId> changes code and ends in a pull request (Home only); admin:<orderId>:<nodeId> creates or changes issues and milestones in the station's own GitHub repository, with no code change or pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
       input: {
         type: "object",
         properties: {
+          replaces: { type: "array", items: { type: "string" }, uniqueItems: true, description: "Prior order IDs to retire atomically at dispatch. Never stops running work." },
+          issue: issueSchema,
           order: {
             type: "object",
             properties: {
@@ -568,6 +579,7 @@ export async function registerTools({
                   properties: {
                     id: { type: "string" },
                     station: { type: "string" },
+                    issue: issueSchema,
                     source: { type: "string" },
                     mode: { type: "string", enum: ["build", "report", "admin"] },
                     landing: { type: "string", enum: ["pull-request", "merge"] },
@@ -676,6 +688,7 @@ export async function registerTools({
                 source: `${MODE_SOURCES[input.mode]}:${oid}:${nid}`,
                 after: depsByStation.get(st),
                 brief,
+                ...(input.issue === undefined ? {} : { issue: input.issue }),
                 ...(input.allow === undefined ? {} : { allow: input.allow }),
                 ...(input.landing === undefined ? {} : { landing: input.landing }),
               }
@@ -693,8 +706,15 @@ export async function registerTools({
         }
 
         const order = validated.order
+        const replaces = input.replaces === undefined ? [] : input.replaces
+        if (!validReplacements(replaces, order.id)) return jsonContent({ ok: false, code: "invalid", reason: "invalid_replaces" })
+        const snap = await pass.read()
+        const error = replacementError(snap.orders, replaces)
+        if (error) return jsonContent({ ok: false, ...error })
+        if (replaces.length) order.replaces = [...replaces]
         const unclaimable = unclaimableNode(order, policy, deps)
         if (unclaimable) return jsonContent(unclaimable)
+        const warnings = issueWarnings({ order, snap, policy, kitchenHome, readBoard: deps.readBoard })
 
         const proposalId = `prop-order-${order.id}-${now()}-${++proposalSeq}`
         const stations = [...new Set(order.nodes.map((n) => n.station))]
@@ -715,7 +735,7 @@ export async function registerTools({
             ...(validated.nodeLandings ? { nodeLandings: validated.nodeLandings } : {}),
           },
           policyRev: policy.policyRev,
-          summary,
+          summary: replaces.length ? `${summary}; replaces ${replaces.join(", ")}` : summary,
           ttlMs: deps.consentTtlMs,
         })
 
@@ -728,8 +748,10 @@ export async function registerTools({
           orderId: order.id,
           stations,
           modes,
+          replaces,
+          warnings,
           expiresAt: frozen.proposal.expiresAt,
-          nextAction: `Present scope, mode (build, report or admin, with any allow permissions) and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
+          nextAction: `Read warnings and dismissal reasons first. Present scope, predecessors, mode (build, report or admin, with any allow permissions) and digest to Executive Chef, then call pass_dispatch({ proposalId: "${frozen.proposalId}" }).`,
         })
       },
     })
@@ -793,7 +815,7 @@ export async function registerTools({
           order,
         })
         if (!submitRes.ok) {
-          return jsonContent({ ok: false, code: submitRes.code, reason: "order_submit_failed" })
+          return jsonContent({ ...submitRes, reason: submitRes.reason ?? "order_submit_failed", dispatched: 0 })
         }
 
         await recordOrderOrigin({
@@ -847,6 +869,7 @@ export async function registerTools({
           orderId: order.id,
           proposalId,
           digest: consent.digest,
+          replaces: order.replaces ?? [],
           admitted: admission.admitted,
           blocked: admission.blocked,
           ...(landingBindingWarnings.length > 0 ? { landingBindingWarnings } : {}),

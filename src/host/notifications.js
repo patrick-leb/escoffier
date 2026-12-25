@@ -620,6 +620,11 @@ async function drainNotifications({
     const existing = notifyRecords.get(event.eventKey) ?? null
     const existingStatus = existing?.data?.status ?? null
     if (existingStatus && TERMINAL_NOTIFY_STATUSES.has(existingStatus)) continue
+    if (event.orderId && snap.orders.some(o => o.id === event.orderId && o.replacedBy)) {
+      await persistNotify(existing, event, { status: "skipped", reason: "order_replaced" })
+      stats.skipped++
+      continue
+    }
     if (
       existingStatus === "retrying" &&
       Number.isFinite(existing.data.nextAttemptAt) &&

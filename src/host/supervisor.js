@@ -410,6 +410,8 @@ export async function escalateDecision({
     if (target.orderId !== orderId || target.nodeId !== nodeId)
       return { ok: false, code: "stale", reason: "decision_attempt_changed" }
   }
+  if (snap.orders.some(o => o.id === orderId && o.replacedBy))
+    return { ok: false, code: "stale", reason: "order_replaced" }
   const node = decisionNode(snap.orders, { orderId, nodeId })
   if (node) {
     taskId ??= `dispatch:${attemptKey(orderId, node)}`
@@ -699,9 +701,11 @@ export function evaluateFollowThrough({ task, followRecord, strictConsent = true
 /** Earliest future follow-through cooldown deadline for `worker.js`'s `nextDeadline`. */
 export function nextFollowThroughDeadline(snap, at) {
   if (!snap || !Array.isArray(snap.records)) return null
+  const retired = new Set(snap.orders?.filter(o => o.replacedBy).map(o => o.id))
   let earliest = Infinity
   for (const rec of snap.records) {
     if (rec.space !== FOLLOW_THROUGH_SPACE) continue
+    if (retired.has(rec.data?.orderId ?? rec.key?.split(":")[0])) continue
     if (rec.data?.escalated === true) continue
     const nextAt = rec.data?.nextActionAt
     if (!Number.isFinite(nextAt)) continue
@@ -812,7 +816,7 @@ export async function followThroughTick({
     if (!orderId || !nodeId) continue
     const order = ordersById.get(orderId)
     const node = order?.nodes.find((n) => n.id === nodeId)
-    if (!order || !node) continue
+    if (!order || order.replacedBy || !node) continue
     if (task.state === "superseded" || node.state === "done") continue
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
     if (!["sent", "uncertain", "failed"].includes(task.state)) continue

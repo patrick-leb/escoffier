@@ -509,7 +509,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   let noneStarted = true
   const sentNewsAt = []
   const startTimes = []
-  const needsApproval = pendingApprovalOrderIds.has(order.id)
+  const replacedBy = isSafeSlug(order.replacedBy) ? order.replacedBy : null
+  const needsApproval = !replacedBy && pendingApprovalOrderIds.has(order.id)
   const orderDismissal = news.dismissals.get(order.id)
   const doneUnheldIds = new Set(
     order.nodes
@@ -538,7 +539,9 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
         !needsApproval &&
         Array.isArray(orderDismissal?.taskIds) &&
         orderDismissal.taskIds.includes(id)
-      const classified = classifyNodeLane({
+      const classified = replacedBy ? {
+        lane: "served", phase: "replaced", stage: `replaced by ${replacedBy}`, dismissed: false,
+      } : classifyNodeLane({
         nodeState: state,
         held: node.held === true,
         needsApproval: needsApproval && state !== "done" && state !== "cancelled",
@@ -557,7 +560,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
         phase: classified.phase,
         nodeStage: classified.stage,
         dependsOn,
-        waitingOn,
+        waitingOn: replacedBy ? [] : waitingOn,
         dismissed: classified.dismissed,
       }
     }
@@ -568,7 +571,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
       label: state === "reserved" ? WAITING_FOR_COOK
         : state === "sent" ? runningLabel(lastNewsAt(order, node, news), asOf)
           : state,
-      ...(holdReason !== null ? { holdReason } : {}),
+      ...(!replacedBy && holdReason !== null ? { holdReason } : {}),
       ...laneMeta,
     })
     // A finished task keeps no send time, so its admission time stands in.
@@ -591,7 +594,10 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
 
   let column
   let stage
-  if (allDone && !hasHeld && !needsApproval && !blocked) {
+  if (replacedBy) {
+    column = "served"
+    stage = `replaced by ${replacedBy}`
+  } else if (allDone && !hasHeld && !needsApproval && !blocked) {
     column = "served"
     // A finished report changed no code; do not let it read as delivered work.
     stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
@@ -630,7 +636,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const stations = [...new Set(projectedNodes.map((n) => n.station))].sort(compareLex)
   const createdAt = isReliableTimestamp(order.createdAt) ? order.createdAt : null
   const updatedAt = isReliableTimestamp(order.updatedAt) ? order.updatedAt : null
-  const cardHoldReason = dismissed
+  const cardHoldReason = dismissed || replacedBy
     ? null
     : (projectedNodes.find((n) => typeof n.holdReason === "string")?.holdReason ??
         ((hasHeld || blocked) ? sanitizeCode(order.holdReason, 64, "redacted_reason") : null))
@@ -644,7 +650,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     createdAt,
     updatedAt,
     needsApproval,
-    blocked: blocked && !dismissed,
+    blocked: blocked && !dismissed && !replacedBy,
+    ...(replacedBy ? { replacedBy } : {}),
     ...(cardHoldReason !== null ? { holdReason: cardHoldReason } : {}),
     ...(evidence ? { startedAt: column === "cooking" && startTimes.length > 0 ? Math.min(...startTimes) : null } : {}),
     // "running" keeps the wire word "sent" for clients that already know it.
@@ -861,7 +868,8 @@ function projectStations({
 
   // Project live active/held/queued work from submitted orders
   for (const order of validOrders) {
-    const orderNeedsApproval = pendingApprovalOrderIds.has(order.id)
+    const replaced = isSafeSlug(order.replacedBy)
+    const orderNeedsApproval = !replaced && pendingApprovalOrderIds.has(order.id)
     const orderUpdatedAt = isReliableTimestamp(order.updatedAt)
       ? order.updatedAt
       : isReliableTimestamp(order.createdAt)
@@ -878,7 +886,7 @@ function projectStations({
         const entry = ensureStation(node.station, null)
         // Shown, but not counted: capacity is worktrees.
         if (isAdminNode(node)) entry.adminCount += 1
-        const status = toAssignmentStatus(nodeState)
+        const status = replaced ? "held" : toAssignmentStatus(nodeState)
         const blocked = status === "failed" || status === "uncertain"
         entry.active.push({
           orderId: order.id,
@@ -893,7 +901,7 @@ function projectStations({
         if (orderNeedsApproval) {
           entry.needsApproval = true
         }
-      } else if (nodeState === "waiting") {
+      } else if (!replaced && nodeState === "waiting") {
         const entry = ensureStation(node.station, null)
         entry.queuedCount += 1
         if (orderNeedsApproval) {
@@ -1028,6 +1036,7 @@ export async function projectRail({
   }
 
   const inScopeOrderIds = new Set([...submittedOrderIds, ...pendingOrderProposals.keys()])
+  for (const card of allCards) if (card.replacedBy) inScopeOrderIds.delete(card.id)
   const decisions = collectHumanDecisions(records, asOf, registeredStations, { profile, inScopeOrderIds })
 
   const projectedStations = projectStations({
@@ -1049,7 +1058,7 @@ export async function projectRail({
   let filtered
   if (!isHistory) {
     filtered = allCards.filter((card) => {
-      if (card.stage === "dismissed") return false
+      if (card.replacedBy || card.stage === "dismissed") return false
       if (card.column !== "served") return true
       if (card.updatedAt === null) return true
       return asOf - card.updatedAt <= retentionMs

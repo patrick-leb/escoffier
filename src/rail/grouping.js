@@ -422,7 +422,9 @@ export function flattenCardsToTaskItems(cards) {
       const activity = progress?.activity ?? null
       const activeVerified = isActiveVerified(activity)
 
-      const classified = hasServerLane
+      const classified = card.replacedBy
+        ? { lane: "served", phase: "replaced", stage: `replaced by ${card.replacedBy}`, blocked: false, activeVerified: false, dismissed: false }
+        : hasServerLane
         ? {
             lane: node.lane,
             phase: node.phase,
@@ -507,6 +509,10 @@ export function flattenCardsToTaskItems(cards) {
       }
       orderSummaries.set(item.orderId, summary)
     }
+    if (item.phase === "replaced") {
+      summary.progressLabel = "replaced"
+      continue
+    }
     if (item.dismissed) {
       summary.dismissed += 1
       continue
@@ -520,6 +526,7 @@ export function flattenCardsToTaskItems(cards) {
   }
 
   for (const summary of orderSummaries.values()) {
+    if (summary.progressLabel) continue
     if (summary.total === 0 && summary.dismissed > 0) {
       summary.progressLabel = `${summary.dismissed} dismissed`
     } else {
