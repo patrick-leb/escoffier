@@ -21,6 +21,7 @@ import {
   isDirectSource,
   isPlainObject,
   isSafeId,
+  isSafeProposalId,
   isValidSource,
 } from "./constants.js"
 import { collectProfileOccupancy } from "./board.js"
@@ -751,7 +752,7 @@ export async function registerTools({
         if (!auth.ok) return jsonContent(auth)
 
         const proposalId = input?.proposalId
-        if (!isSafeId(proposalId)) {
+        if (!isSafeProposalId(proposalId)) {
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_proposal_id" })
         }
 
