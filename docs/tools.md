@@ -167,8 +167,8 @@ An admin order can always create issues and milestones, and change the ones it c
 
 | `allow` | Also lets the station |
 |---|---|
-| `"update"` | Change issues and milestones that already exist: title, text, labels, assignees, milestone, due date, dependencies |
-| `"close"` | Close or reopen issues and milestones |
+| `"update"` | Comment on existing issues or change title, text, labels, assignees, milestone, due date or dependencies |
+| `"close"` | Close or reopen issues and milestones. Closing an issue may include a reason and a comment without `update`. |
 
 Head Chef adds these only when you asked for that kind of change. They are part of the proposal and its digest, and they cannot change after dispatch. Nothing can be deleted.
 
@@ -178,10 +178,10 @@ Head Chef adds these only when you asked for that kind of change. They are part 
 - **Order:** other nodes can wait for it with `after`, and it can wait for a build or a report.
 - **Repository:** always the station's registered one. The station cannot name another.
 - **No duplicates:** the host keeps a receipt for each item. Work sent again, also after a retry, updates the item it made before. If someone else already has an open issue, or any milestone, with the same title, it is left alone and listed as skipped.
-- **Done:** `pass_report` accepts `done` only after the host has read every item again on GitHub and found it as requested. An order that changed or found nothing cannot be done.
-- **Result:** `pass_status` lists each item with its number, link and status, and the counts. You get [the usual notification](notifications.md).
+- **Done:** `pass_report` checks GitHub again, including close reasons and comments. Already-correct items count even if every item was skipped. Empty, entirely withdrawn, pending or failed work cannot pass.
+- **Result:** `pass_status` lists each item with its number, link and status, plus `stateReason` and `commentUrl` when applicable (`commentUrls` for multiple comments). You get [the usual notification](notifications.md).
 
-**Limits:** 200 items per order. Same-title detection covers the newest 1,000 issues and pull requests, plus everything the order made itself. Priorities are labels, and GitHub creates a label it does not know. Projects boards, comments and label editing are not supported.
+**Limits:** 200 items per order. Same-title detection covers the newest 1,000 issues and pull requests, plus everything the order made itself. Priorities are labels, and GitHub creates a label it does not know. Projects boards and label editing are not supported.
 
 ## Cancel or retry a stuck node
 
@@ -249,9 +249,15 @@ For an admin order, `outcome` is `done` or `failed` and `ref` is `null`. The evi
 | `number`, `title`, `body` | Which item, its title, and its text or description |
 | `withdraw` | `true` drops a receipt that was a mistake, such as a wrong number. Only with its number or title, and only if nothing exists on GitHub for it or this order wrote nothing to it. It stays listed as withdrawn. |
 | `state` | `open` or `closed`; needs a `number` and `allow: ["close"]` |
+| `stateReason` | Only when closing an issue: `completed` (default) or `not_planned` |
+| `comment` | Nonblank text on a numbered issue. The host scrubs secrets and rejects oversized comments (65,536 characters including the hidden retry marker). |
 | `milestone` | Issues: the exact title of a milestone, `null` to remove it |
 | `labels`, `assignees`, `blockedBy` | Issues: the whole list. `blockedBy` accepts same-repo issue numbers (`42`) or cross-repo references (`"owner/repo#42"`) for registered sibling stations. |
 | `dueOn` | Milestones: `YYYY-MM-DD`, or `null` |
+
+For example, `{"type":"issue","number":17,"state":"closed","stateReason":"not_planned","comment":"We retired this feature."}` posts and verifies the comment **before** closing. Omit `state` and `stateReason` to comment without closing. Other edits still need `update` unless this order created the issue.
+
+Retry with the same comment text. Each distinct scrubbed comment is posted once per issue per order. After a lost reply, the host checks up to 1,000 comments for the authenticated author, text and hidden marker. If it cannot confirm the post, it stops rather than posting again or closing.
 
 The host builds every GitHub request itself, reads each item back, and answers with `counts` and `items`. An empty list shows the receipts so far. There is no field for a repository, a URL or a command.
 
