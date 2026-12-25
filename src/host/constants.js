@@ -28,7 +28,7 @@ export const VALID_REPORT_OUTCOMES = new Set([
   "done",
   "failed",
 ])
-export const TERMINAL_OUTCOMES = new Set(["done", "failed"])
+export const TERMINAL_OUTCOMES = new Set(["done", "failed", "parked"])
 
 export const MAX_CATCHUP_MS = 86_400_000
 export const MAX_INTAKE_ITEMS = 100

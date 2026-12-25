@@ -195,7 +195,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (task?.state === "leased" && task.until > now()) {
       return refuse("dispatch_in_progress", "The prompt is being sent right now. Ask again after retryAt.", { retryAt: task.until })
     }
-    if (IN_FLIGHT.has(task?.state) && TERMINAL_OUTCOMES.has(findRecord(snap, "delivery", taskId)?.data?.outcome)) {
+    const report = findRecord(snap, "delivery", taskId)?.data
+    if (IN_FLIGHT.has(task?.state) && (report?.ticket?.status === "pending" || TERMINAL_OUTCOMES.has(report?.outcome))) {
       return refuse("report_already_received", "The station has already reported. Its next tick records the result; check pass_status.")
     }
     if (action === "retry") {

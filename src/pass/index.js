@@ -2,13 +2,13 @@ import { createHash, randomUUID } from "node:crypto"
 import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
-import { isSaveAssignment, noRetryReason } from "./failures.js"
+import { isSaveAssignment, skipInvestigation, ticketReported } from "./failures.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
 import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoff, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
-const terminal = state => state === "done" || state === "failed"
+const terminal = state => state === "done" || state === "failed" || state === "parked"
 const decode = row => JSON.parse(row.body)
 const orders = db => db.prepare("SELECT body FROM orders ORDER BY rowid").all().map(decode)
 
@@ -174,6 +174,18 @@ function put(db, {space, key, version, data, now, rev}) {
   if (rev != null && rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
   const old = db.prepare("SELECT version,data FROM records WHERE space=? AND key=?").get(space, key)
   if ((old?.version ?? 0) !== version) return fail("stale")
+  if (space === "delivery" && data?.ticket?.status) {
+    const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(key)
+    const task = row && decode(row)
+    if (task?.kind !== "station" || !["sent", "leased", "uncertain"].includes(task.state) ||
+        task.target !== data.stationId || task.payload.source !== data.source || key !== data.taskId) return fail("stale")
+  }
+  // A slow session lookup must not revive an old nudge or correction after
+  // verification. Saving a checkout remains independent of ticket status.
+  if (space === "notify" && data?.status === "sending" && data.taskId && !isSaveAssignment(data)) {
+    const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(data.taskId)
+    if (row && ticketReported(JSON.parse(row.data))) return fail("stale")
+  }
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
   if (space === "decision" && decisionOrders(db, data).some(id => replaced(db, id)) ||
@@ -294,13 +306,19 @@ function transition(db, c) {
     if (task.kind !== "station" || task.state !== "sent") return fail("conflict")
   } else if (task.state !== "uncertain") return fail("conflict")
 
+  if (c.state === "parked" || c.result?.ticket?.status === "verified") {
+    const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(task.id)
+    const receipt = row && JSON.parse(row.data)
+    if (task.kind !== "station" || receipt?.ticket?.status !== "verified" ||
+        receipt.outcome !== c.state || receipt.ticket.outcome !== c.result?.ticket?.outcome) return fail("conflict")
+  }
   if (task.kind === "station" && terminal(c.state)) {
     const {orderId, nodeId} = task.payload
     const order = decode(db.prepare("SELECT body FROM orders WHERE id=?").get(orderId))
     const node = order.nodes.find(n => n.id === nodeId)
     if (!node?.held || node.state !== "reserved") throw new Error("Broken dispatch reservation")
     node.state = c.state
-    if (c.state === "done") closeQuestions(db, orderId, node, "completed", c.now)
+    if (c.state === "done" || c.state === "parked") closeQuestions(db, orderId, node, "completed", c.now)
     saveOrder(db, touchOrder(order, c.now))
   } else if (task.kind === "station") {
     touchOrderById(db, task.payload?.orderId, c.now)
@@ -333,6 +351,8 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
   const old = db.prepare("SELECT version,data FROM records WHERE space='binding' AND key=?").get(bKey)
   if (rebind && !old) return fail("missing")
   if (type === "cancel") {
+    const delivery = task && db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(task.id)
+    if (delivery && ticketReported(JSON.parse(delivery.data))) return fail("conflict")
     if (terminal(node.state) || task?.state === "leased" && task.until > now) return fail("conflict")
     node.state = "failed" // a held slot still waits for the verified release
     if (task) saveTask(db, {...task, state: "failed", worker: null, until: null,
@@ -393,8 +413,10 @@ function execute(db, c) {
         const task = row && decode(row)
         // An early report can arrive before the uncertain dispatch is settled.
         const delivery = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(c.ifTask.id)
+        const follow = db.prepare("SELECT data FROM records WHERE space='followthrough' AND key=?")
+          .get(`${task?.payload?.orderId}:${task?.payload?.nodeId}`)
         if (task?.kind !== "station" || task.state !== c.ifTask.state ||
-            noRetryReason(task, delivery && JSON.parse(delivery.data)) ||
+            skipInvestigation(task, delivery && JSON.parse(delivery.data), follow && JSON.parse(follow.data)) ||
             replaced(db, task.payload.orderId) ||
             db.prepare("SELECT 1 FROM records WHERE space='dismissed' AND key=?").get(task.payload.orderId))
           return fail("stale")

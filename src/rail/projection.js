@@ -1,7 +1,7 @@
 import { lastReports, parkedAttempts } from "../pass/failures.js"
 import { classifyNodeLane } from "./grouping.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
-import { attemptKey, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
+import { attemptKey, githubIssue, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
 import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
 const SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/
@@ -471,9 +471,9 @@ function projectNodeState(node, task) {
   return "waiting"
 }
 
-function nodeProgress(order, node, state, task, news) {
+function nodeProgress(order, node, state, task, news, disposition) {
   const id = taskIdOf(order, node)
-  const { admin = null, board = null, pr = null, issue = null, prState, landing, activity = null } = news.evidence.get(id) ?? {}
+  const { admin = null, board = null, pr = null, issue = null, prState, landing, activity = null } = news.evidence?.get(id) ?? {}
   const label = state === "sent" ? runningLabel(lastNewsAt(order, node, news), news.asOf) : "running"
   const delivery = news.deliveries.get(id)
   const result = task?.result
@@ -482,6 +482,17 @@ function nodeProgress(order, node, state, task, news) {
   const summary = state === "cancelled" ? result?.note : delivery?.summary || recorded
   const parked = !order.replacedBy && news.parked.get(id)
   const lastReport = news.reports.get(id.split("#")[0]) ?? result?.summary
+  if (disposition) {
+    const link = githubIssue({ source: node.source }) ??
+      githubIssue({ forge: "github", repo: delivery?.ticket?.issue?.repo, issue: node.issue }) ?? issue
+    const reason = sanitizePlainText(lastReport, 300, "No report recorded.")
+    return {
+      claimed: false, title: sanitizePlainText(board?.title, 120, null), activity: null, pr,
+      steps: [{ text: disposition.stage, status: disposition.phase === "resolved-without-change" ? "completed" : "pending", note: reason }],
+      facts: delivery?.ticket?.work === "preserved" ? ["Work preserved"] : [],
+      ...(link ? { links: [link] } : {}),
+    }
+  }
   return projectProgress({
     report: typeof node.source === "string" && node.source.startsWith("direct:"),
     build: typeof node.source === "string" && node.source.startsWith("build:"),
@@ -529,25 +540,35 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
 
     const id = taskIdOf(order, node)
     const task = stationTasks.get(id) ?? null
-    const state = projectNodeState(node, task)
-    const parked = !replacedBy && state === "failed" ? news.parked.get(id) : null
+    const ticket = news.deliveries.get(id)?.ticket
+    const parked = !replacedBy && (node.state === "failed" || node.state === "parked") ? news.parked.get(id) : null
+    const pending = ticket?.status === "pending" && node.state === "reserved"
+    const resolved = ticket?.status === "verified" && node.state === "done"
+    const state = parked ? "parked" : pending ? "verifying" : projectNodeState(node, task)
+    const disposition = parked || pending || resolved ? {
+      phase: parked ? "parked" : pending ? "verifying" : "resolved-without-change",
+      lane: node.held ? "cooking" : "served",
+      stage: pending ? "unverified · checking GitHub" :
+        (parked ? `Parked (${parked})` : "resolved without change") + (node.held ? " · slot held" : ""),
+      dismissed: false,
+    } : null
     const holdReason = resolveNodeHoldReason(node, state, task, evidence?.get(id)?.board ?? null)
-    const progress = evidence ? nodeProgress(order, node, state, task, news) : undefined
+    const progress = evidence || disposition ? nodeProgress(order, node, state, task, news, disposition) : undefined
     let laneMeta = {}
-    if (evidence) {
-      const ev = evidence.get(id) ?? {}
+    if (evidence || disposition) {
+      const ev = evidence?.get(id) ?? {}
       const dependsOn = Array.isArray(node.after) ? node.after.filter(isSafeSlug) : []
       const waitingOn = dependsOn.filter((dep) => !doneUnheldIds.has(dep))
       const nodeDismissed =
-        state === "failed" &&
+        node.state === "failed" &&
         node.held !== true &&
         !needsApproval &&
         Array.isArray(orderDismissal?.taskIds) &&
         orderDismissal.taskIds.includes(id)
       const classified = replacedBy ? {
         lane: "served", phase: "replaced", stage: `replaced by ${replacedBy}`, dismissed: false,
-      } : classifyNodeLane({
-        nodeState: state,
+      } : disposition && !nodeDismissed ? disposition : classifyNodeLane({
+        nodeState: nodeDismissed ? "failed" : state,
         held: node.held === true,
         needsApproval: needsApproval && state !== "done" && state !== "cancelled",
         dismissed: nodeDismissed,
@@ -563,7 +584,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
         progress,
         lane: classified.lane,
         phase: classified.phase,
-        nodeStage: parked && !nodeDismissed ? `parked (${parked})` : classified.stage,
+        nodeStage: classified.stage,
         dependsOn,
         waitingOn: replacedBy ? [] : waitingOn,
         dismissed: classified.dismissed,
@@ -573,7 +594,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
       id: node.id,
       station: node.station,
       state,
-      label: parked ? `Parked (${parked})`
+      label: disposition ? disposition.stage
         : state === "reserved" ? WAITING_FOR_COOK
         : state === "sent" ? runningLabel(lastNewsAt(order, node, news), asOf)
           : state,
@@ -595,7 +616,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const allDone = projectedNodes.every((n) => n.state === "done")
   const blocked = hasFailed || hasUncertain
 
-  const nothingActive = !hasHeld && projectedNodes.every((n) => ["done", "waiting", "failed", "cancelled"].includes(n.state))
+  const nothingActive = !hasHeld && projectedNodes.every((n) => ["done", "waiting", "failed", "cancelled", "parked"].includes(n.state))
   const dismissed = nothingActive && !needsApproval && isDismissed(order, news.dismissals.get(order.id))
 
   let column
@@ -606,7 +627,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   } else if (allDone && !hasHeld && !needsApproval && !blocked) {
     column = "served"
     // A finished report changed no code; do not let it read as delivered work.
-    stage = order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
+    stage = projectedNodes.every(n => n.phase === "resolved-without-change") ? "resolved without change"
+      : order.nodes.every((n) => typeof n.source === "string" && n.source.startsWith("direct:"))
       ? "report delivered"
       : order.nodes.every(isAdminNode) ? "admin done" : "served"
   } else if (dismissed) {
@@ -615,8 +637,10 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   } else if (hasFailed && nothingActive) {
     // Nobody cooks it any more, and unlike served work it must not expire unseen.
     column = "orders"
-    stage = order.nodes.every(n => n.state !== "failed" || news.parked.has(taskIdOf(order, n)))
-      ? "failed, parked" : "failed, needs you"
+    stage = "failed, needs you"
+  } else if (nothingActive && projectedNodes.some(n => n.state === "parked")) {
+    column = "served"
+    stage = "parked"
   } else if (nothingActive && !needsApproval && projectedNodes.some((n) => n.state === "cancelled")) {
     column = projectedNodes.some((n) => n.state === "waiting") ? "orders" : "served"
     stage = "cancelled"
@@ -628,6 +652,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     column = "cooking"
     if (hasFailed) stage = "failed"
     else if (hasUncertain) stage = "uncertain"
+    else if (projectedNodes.length === 1 && ["parked", "verifying", "resolved-without-change"].includes(projectedNodes[0].phase)) stage = projectedNodes[0].nodeStage
     else if (needsApproval) stage = "awaiting-approval"
     else if (allRawDone && hasHeld) stage = "held"
     else if (sentNewsAt.length > 0) {
@@ -893,7 +918,9 @@ function projectStations({
         const entry = ensureStation(node.station, null)
         // Shown, but not counted: capacity is worktrees.
         if (isAdminNode(node)) entry.adminCount += 1
-        const status = replaced ? "held" : toAssignmentStatus(nodeState)
+        const id = taskIdOf(order, node)
+        const status = replaced || news.parked.has(id) || news.deliveries.get(id)?.ticket?.status === "pending"
+          ? "held" : toAssignmentStatus(nodeState)
         const blocked = status === "failed" || status === "uncertain"
         entry.active.push({
           orderId: order.id,

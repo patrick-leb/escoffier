@@ -67,7 +67,7 @@ test("Rail documentation matches committed Desktop 2.6.7 GUI, live Stations, TUI
     ["Report excerpts are shown", /report excerpts \(up to 300 characters\)/],
     ["Node privacy contract", /\{id, station, state\}/],
     ["Omitted fields privacy contract", /no sources, no task records, no slot holds and no agent or session bindings/i],
-    ["Only successful completions served; failures stay visible", /Only successful completions are served; failures stay visible/],
+    ["Parking is neutral; failures stay visible", /Served includes parked tickets; failures stay visible.*Parking is neutral/],
     ["Legacy updatedAt null retention", /Legacy retention \(`updatedAt: null`\)/],
     ["60-card page size and page-local approval/blocked indicators", /60 cards per page[\s\S]*page-local/],
     ["No source search", /no source search/i],

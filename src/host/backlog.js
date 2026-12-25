@@ -564,7 +564,7 @@ function compareBacklogIssues(a, b, { order = "oldest", priorityRanks }) {
   return Date.parse(a.created_at) - Date.parse(b.created_at) || a.number - b.number
 }
 
-function buildExcludedLabels(manifest, extraLabels) {
+export function buildExcludedLabels(manifest, extraLabels) {
   const excluded = new Set(DEFAULT_EXCLUDED_LABELS)
   for (const label of [manifest?.intake?.claimLabel, manifest?.intake?.blockedLabel]) {
     if (typeof label === "string" && label.trim().length > 0) {
@@ -831,8 +831,8 @@ export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
     "",
     "Workflow:",
     `1. Verify claim ownership before starting work (open, unassigned, exact repo ${repo}, claim label applied, no blocked label). If unavailable or already claimed, report claim-conflict and stop.`,
-    "2. Assess relevance first: close the issue ONLY if verified obsolete or already resolved with concrete evidence.",
-    "3. If ambiguous or a product decision is needed, leave it for a human (apply needs-human), do NOT guess, and record suppression so repeat pickup is suppressed.",
+    "2. Assess relevance first: close the issue ONLY if verified obsolete or already resolved with concrete evidence. Comment why, close with a reason and report resolved-without-change.",
+    "3. If information is missing, comment what is needed, leave it open, apply needs-info or needs-human and report parked. Interrupt only for security or product purpose.",
     "4. Otherwise execute normal build and landing per station rules (including farm/train and review holds).",
   ].join("\n")
 }

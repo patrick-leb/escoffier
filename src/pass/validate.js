@@ -30,7 +30,7 @@ export function backlogJob(order) {
 
 export function runningHandoff(orders, job, latest, except = null) {
   return orders.find(o => o.id !== except && (o.id === latest || backlogJob(o) === job) &&
-    o.nodes.some(n => n.state !== "done" && n.state !== "failed"))
+    o.nodes.some(n => !["done", "failed", "parked"].includes(n.state)))
 }
 
 // Admin orders have no worktree, so they never share slots with the work that does.
@@ -115,10 +115,10 @@ export function replacementError(orders, ids) {
     const order = byId.get(orderId)
     if (!order) return {code: "missing", reason: "unknown_predecessor", orderId}
     if (order.replacedBy) return {code: "conflict", reason: "already_replaced", orderId, replacedBy: order.replacedBy}
-    const active = order.nodes.find(n => !["failed", "done", "waiting"].includes(n.state))
+    const active = order.nodes.find(n => !["failed", "done", "parked", "waiting"].includes(n.state))
     if (active) return {code: "blocked", reason: "predecessor_running", orderId, nodeId: active.id,
       nextAction: `Order ${orderId} still has active work. Wait for ${active.id} to stop before replacing it.`}
-    if (!order.nodes.some(n => n.state === "failed"))
+    if (!order.nodes.some(n => n.state === "failed" || n.state === "parked"))
       return {code: "conflict", reason: "predecessor_not_failed", orderId}
   }
 }
@@ -200,8 +200,8 @@ export function valid(c) {
     case "resolve":
       if (!key(c.taskId) || !(c.result === null || object(c.result) &&
           Buffer.byteLength(JSON.stringify(c.result)) <= 65536)) return false
-      if (c.type === "finish") return ["done", "failed"].includes(c.state)
-      if (c.type === "resolve") return ["pending", "sent", "done", "failed"].includes(c.state)
+      if (c.type === "finish") return ["done", "failed", "parked"].includes(c.state)
+      if (c.type === "resolve") return ["pending", "sent", "done", "failed", "parked"].includes(c.state)
       return integer(c.fence) && c.fence >= 0 && (c.state === "pending"
         ? integer(c.due) && c.due >= c.now
         : ["sent", "done", "failed", "uncertain"].includes(c.state) && c.due === null)

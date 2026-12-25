@@ -1,5 +1,5 @@
 import { attemptKey, backlogJob, bindingKey } from "../pass/validate.js"
-import { noRetryReason } from "../pass/failures.js"
+import { MAX_AUTO_RECOVERS, noRetryReason, ticketReported } from "../pass/failures.js"
 import { decisionCategory, decisionNode, dispatchTarget, inDecisionProfile, pendingQuestion } from "../pass/decisions.js"
 import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
@@ -25,7 +25,7 @@ import { verifyDelivery } from "./tools.js"
 
 export const SUPERVISOR_TOKEN_CAP = DEFAULT_HQ_AUTOCOMPACT_TOKENS
 export const MAX_IDLE_NUDGES = 2
-export const MAX_AUTO_RECOVERS = 3
+export { MAX_AUTO_RECOVERS }
 export const FOLLOW_THROUGH_COOLDOWN_MS = 5 * 60_000
 export const EXTERNAL_MERGE_BACKOFF_MS = Object.freeze([
   5 * 60_000,
@@ -400,7 +400,7 @@ export async function escalateDecision({
   if (!pass || !state?.policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
   if (category !== undefined && decisionCategory({ category }) === "uncategorized") {
     return { ok: false, code: "invalid", reason: "invalid_escalation_category",
-      nextAction: "Decide this yourself or park with a failed pass_report. Escalate only security or a change to the product goal." }
+      nextAction: "Decide this yourself or park a linked issue with a missing-information comment and a no-pickup label. Escalate only security or a change to the product goal." }
   }
   const safeReason = clampString(reason, MAX_REASON_LEN)
   if (!safeReason) return { ok: false, code: "invalid", reason: "invalid_escalate_reason" }
@@ -425,7 +425,8 @@ export async function escalateDecision({
     if (taskId !== `dispatch:${attemptKey(orderId, node)}` || (stationId && stationId !== node.station)) {
       return { ok: false, code: "stale", reason: "decision_attempt_changed" }
     }
-    if (node.state === "done" && !(node.held && safeReason === "external_merge_unverified")) {
+    if (ticketReported(findRecord(snap, "delivery", taskId)?.data) || node.state === "parked" ||
+        node.state === "done" && !(node.held && safeReason === "external_merge_unverified")) {
       return { ok: false, code: "stale", reason: "decision_node_completed" }
     }
   }
@@ -654,6 +655,7 @@ export function createEscalateTool({ pass, state, now }) {
 }
 
 export function evaluateFollowThrough({ task, followRecord, strictConsent = true, delivery = null }) {
+  if (ticketReported(delivery?.data)) return { step: "done", reason: "ticket_disposition" }
   const data = followRecord?.data ?? {}
   if (data.parkReason) return { step: "done", reason: "already_parked" }
   const reason = noRetryReason(task, delivery?.data)
@@ -689,6 +691,7 @@ export function nextFollowThroughDeadline(snap, at, profile = null) {
     if (!Number.isFinite(nextAt)) continue
     const node = decisionNode(snap.orders ?? [], rec.data)
     const taskId = node ? `dispatch:${attemptKey(rec.data.orderId, node)}` : rec.data.lastTaskId
+    if (ticketReported(findRecord(snap, "delivery", taskId)?.data)) continue
     const question = pendingQuestion(snap, rec.data, taskId, profile, at)
     // An answer wakes the worker via Pass. Otherwise wait for expiry, not a spent cooldown.
     if (question && !Number.isSafeInteger(question.expiresAt)) continue
@@ -723,6 +726,7 @@ function canNudge(snap, task, profile, at) {
     current?.state === "sent" && current.result?.sessionID === task.result.sessionID &&
     !dismissalCovers(findRecord(snap, "dismissed", orderId), node) &&
     !pendingQuestion(snap, task.payload, task.id, profile, at) &&
+    !noRetryReason(current, findRecord(snap, "delivery", task.id)?.data) &&
     !TERMINAL_OUTCOMES.has(findRecord(snap, "delivery", task.id)?.data?.outcome)
 }
 
@@ -814,6 +818,7 @@ export async function followThroughTick({
     const node = order?.nodes.find((n) => n.id === nodeId)
     if (!order || order.replacedBy || !node) continue
     if (task.state === "superseded" || node.state === "done") continue
+    if (ticketReported(findRecord(snap, "delivery", task.id)?.data)) continue
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
     if (!["sent", "uncertain", "failed"].includes(task.state)) continue
 

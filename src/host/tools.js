@@ -1,4 +1,5 @@
-import { NO_RETRY_REASONS, parkedAttempts, terminalResult } from "../pass/failures.js"
+import { NO_RETRY_REASONS, parkedAttempts, terminalResult, ticketReported } from "../pass/failures.js"
+import { linkedIssue, reportTicket, TICKET_OUTCOMES } from "./ticket.js"
 import {
   ABOYEUR_AGENT_ID,
   HEAD_AGENT_ID,
@@ -43,7 +44,7 @@ import { issueWarnings } from "./issue-warnings.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { matchesRepo } from "./providers.js"
-import { bindingKey, nodeBindingKey, replacementError, validReplacements } from "../pass/validate.js"
+import { attemptKey, bindingKey, nodeBindingKey, replacementError, validReplacements } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
@@ -421,6 +422,18 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_node_id" })
         }
 
+        const parked = parkedAttempts(snap.records)
+        const deliveries = new Map(
+          snap.records.filter((r) => r.space === "delivery" && r.data?.taskId === r.key).map((r) => [r.key, r.data]),
+        )
+        const nodeStatus = (order, node) => {
+          const id = `dispatch:${attemptKey(order.id, node)}`
+          const ticket = deliveries.get(id)?.ticket
+          const state = parked.has(id) && node.state === "failed" ? "parked" : node.state
+          const issue = ticket?.issue ?? (state === "parked" && linkedIssue(node,
+            policy.stationsById.get(node.station), policy.manifestsById.get(node.station)))
+          return { state, ...(issue ? { issueUrl: issue.url } : {}), ...(ticket ? { ticketOutcome: ticket.outcome, verification: ticket.status } : {}) }
+        }
         const dismissals = new Map(snap.records.filter((r) => r.space === "dismissed").map((r) => [r.key, r.data]))
         const orders = (orderId ? snap.orders.filter((o) => o.id === orderId) : snap.orders).map((o) => ({
           id: o.id,
@@ -433,14 +446,11 @@ export async function registerTools({
             source: n.source,
             ...(n.issue ? { issue: n.issue } : {}),
             after: n.after,
-            state: n.state,
+            ...nodeStatus(o, n),
             held: n.held,
           })),
         }))
 
-        const deliveries = new Map(
-          snap.records.filter((r) => r.space === "delivery" && r.data?.taskId === r.key).map((r) => [r.key, r.data]),
-        )
         const selected = snap.tasks.filter(
           (t) => (!orderId || t.payload?.orderId === orderId) && (!nodeId || t.payload?.nodeId === nodeId),
         )
@@ -456,23 +466,23 @@ export async function registerTools({
             const receipts = orderId && isAdminSource(source) ? adminReceipts(snap, order, node) : null
             return receipts ? { github: receipts } : {}
           }
-          const { outcome, summary = "", ref = null, reportedAt } = data
-          const failure = data.noRetryReason ? { noRetryReason: data.noRetryReason } : {}
+          const { summary = "", ref = null, reportedAt } = data
+          const outcome = parked.has(task.id) ? "parked" : data.outcome
+          const detail = data.ticket ? { ticket: data.ticket } : data.noRetryReason ? { noRetryReason: data.noRetryReason } : {}
           const admin = isAdminSource(data.source) ? { github: data.evidence } : {}
-          if (fullReports) return { report: { outcome, reportedAt, ref, summary, ...failure, ...admin } }
-          if (summary.length <= SUMMARY_PREVIEW_LEN) return { report: { outcome, summary, ...failure } }
+          if (fullReports) return { report: { outcome, reportedAt, ref, summary, ...detail, ...admin } }
+          if (summary.length <= SUMMARY_PREVIEW_LEN) return { report: { outcome, summary, ...detail } }
           previewed = true
           const preview = summary.slice(0, SUMMARY_PREVIEW_LEN).toWellFormed()
-          return { report: { outcome, preview, summaryLength: summary.length, ...failure } }
+          return { report: { outcome, preview, summaryLength: summary.length, ...detail } }
         }
 
-        const parked = parkedAttempts(snap.records)
         const tasks = selected
           .map((t) => ({
             id: t.id,
             kind: t.kind,
             target: t.target,
-            state: t.state,
+            state: t.state === "failed" && parked.has(t.id) ? "parked" : t.state,
             due: t.due,
             attempt: t.attempt,
             reason: t.result?.reason ?? null,
@@ -563,11 +573,11 @@ export async function registerTools({
     })
 
     // 2. pass_plan
-    const issueSchema = { type: "integer", minimum: 1, maximum: 999999999, description: "Related GitHub issue in this station's repository. Metadata only; does not claim it." }
+    const issueSchema = { type: "integer", minimum: 1, maximum: 999999999, description: "Related GitHub issue in this station's repository. Links a build for verified ticket outcomes; does not claim it." }
     editor.add({
       name: "pass_plan",
       description:
-        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Always list failed or parked predecessors in replaces for follow-ups. Read warnings and dismissal reasons before dispatch. Each node's source sets its mode: build:<orderId>:<nodeId> changes code and ends in a pull request (Home only); admin:<orderId>:<nodeId> creates or changes issues and milestones in the station's own GitHub repository, with no code change or pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
+        "Validate an order DAG (or route product areas) and freeze a consent-gated proposal with canonical digest. Always list failed or parked predecessors in replaces for follow-ups. Read warnings and dismissal reasons before dispatch. Each node's source sets its mode: build:<orderId>:<nodeId> ends in a pull request or a verified linked issue outcome (Home only); admin:<orderId>:<nodeId> creates or changes issues and milestones in the station's own GitHub repository, with no code change or pull request (Home only); direct:<orderId>:<nodeId> is report-only and can never change files. When routing by product and areas, set mode instead.",
       input: {
         type: "object",
         properties: {
@@ -1018,7 +1028,8 @@ export async function registerTools({
 
         const snap = await pass.read()
         const text = service?.briefing
-          ? service.briefing({ ...snap, profile: state.policy.profile }, now())
+          ? service.briefing({ ...snap, profile: state.policy.profile,
+              issueRepos: new Map([...state.policy.stationsById].map(([id, reg]) => [id, reg.forgeRepo])) }, now())
           : `Escoffier (${state.policy.profile}) rev=${snap.rev} orders=${snap.orders.length} tasks=${snap.tasks.length}`
 
         const notes = []
@@ -1504,15 +1515,16 @@ export async function registerTools({
     // 9. pass_report (bound station chef-de-partie ONLY)
     editor.add({
       name: "pass_report",
-      description: "Report station dispatch checkpoint or terminal outcome strictly from the bound station root session.",
+      description: "Report from the bound station root. For a linked GitHub build or backlog issue only, use resolved-without-change after closing with an explanation or parked when open, missing information and labeled against pickup. Use ref null, declare work and copy the exact explanation comment into summary. Use failed for real failures.",
       input: {
         type: "object",
         properties: {
           taskId: { type: "string" },
           outcome: {
             type: "string",
-            enum: ["claimed", "claim-conflict", "worktree-ready", "pr-open", "done", "failed"],
+            enum: [...VALID_REPORT_OUTCOMES, ...TICKET_OUTCOMES],
           },
+          work: { type: "string", enum: ["none", "preserved"], description: "Required only for ticket outcomes. Save and push outstanding work before reporting preserved." },
           noRetryReason: {
             type: "string", enum: NO_RETRY_REASONS,
             description: "Failed only: external or already explained, and neither retry nor kitchen investigation can help.",
@@ -1551,11 +1563,14 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "denied", reason: "caller_not_station_chef" })
         }
 
-        const { taskId, outcome, summary, ref, noRetryReason } = input || {}
+        const { taskId, outcome, summary, ref, noRetryReason, work } = input || {}
+        const ticket = TICKET_OUTCOMES.includes(outcome)
+        if (ticket ? ref !== null : work !== undefined)
+          return jsonContent({ ok: false, code: "invalid", reason: ticket ? "ticket_requires_null_ref" : "unexpected_work" })
         if (noRetryReason !== undefined && (outcome !== "failed" || !NO_RETRY_REASONS.includes(noRetryReason))) {
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_no_retry_reason" })
         }
-        if (typeof taskId !== "string" || !taskId.startsWith("dispatch:") || !VALID_REPORT_OUTCOMES.has(outcome)) {
+        if (typeof taskId !== "string" || !taskId.startsWith("dispatch:") || !(ticket || VALID_REPORT_OUTCOMES.has(outcome))) {
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_report_args" })
         }
         if (typeof summary !== "string") {
@@ -1625,6 +1640,13 @@ export async function registerTools({
         const source = task.payload?.source ?? ""
         const existingDelivery = findRecord(snap, "delivery", taskId)
         const existingData = existingDelivery?.data ?? null
+        if (ticketReported(existingData)) {
+          const saved = existingData.ticket
+          if (saved.outcome !== outcome || saved.work !== work || existingData.summary !== safeSummary)
+            return jsonContent({ ok: false, code: "conflict", reason: "ticket_report_already_received" })
+          return jsonContent({ ok: true, idempotent: true, taskId, outcome: existingData.outcome, ticket: saved,
+            finished: TERMINAL_OUTCOMES.has(task.state), held: Boolean(orderNode?.held) })
+        }
         const exactSameDelivery = (expectedOutcome) =>
           Boolean(
             existingData &&
@@ -1668,6 +1690,12 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "conflict", reason: "node_not_in_flight" })
         }
 
+        if (ticket && !TERMINAL_OUTCOMES.has(existingData?.outcome)) {
+          const result = await reportTicket({ pass, policy: state.policy, settings: state.settings, order, task, node: orderNode, prior: existingDelivery,
+            outcome, summary: safeSummary, work, run: deps.adminForge, releaseNode: worker.releaseNode, now })
+          if (result.ok) wakeHead(state.policy.headRoot)
+          return jsonContent(result)
+        }
         const directReportOnly = isDirectSource(source)
         const build = isBuildSource(source)
         const admin = isAdminSource(source)
@@ -1866,6 +1894,7 @@ export async function registerTools({
             stationId,
             source,
             outcome: verifiedOutcome,
+            ...(existingData?.ref || existingData?.hadPr ? { hadPr: true } : {}),
             summary: safeSummary,
             ...(noRetryReason ? { noRetryReason } : {}),
             ref,

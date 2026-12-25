@@ -1,4 +1,4 @@
-import { noRetryReason } from "../pass/failures.js"
+import { skipInvestigation } from "../pass/failures.js"
 import fs from "node:fs"
 import path from "node:path"
 import { bindingKey, nodeBindingKey } from "../pass/validate.js"
@@ -64,7 +64,7 @@ async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
   await Promise.all(snap.tasks.map(async (task) => {
     const order = task.kind === "station" ? orders.get(task.payload?.orderId) : null
     if (!order || order.replacedBy || record("dismissed", order.id)) return
-    if (noRetryReason(task, record("delivery", task.id))) return
+    if (skipInvestigation(task, record("delivery", task.id), record("followthrough", `${order.id}:${task.payload.nodeId}`))) return
     // An order also changes when its slot is freed, so the time of the report comes first.
     const quietFor = at - (record("delivery", task.id)?.reportedAt ?? order.updatedAt)
     const node = order.nodes.find((n) => n.id === task.payload?.nodeId)

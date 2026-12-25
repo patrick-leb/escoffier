@@ -1,6 +1,6 @@
 import { lastReports, parkedAttempts } from "../pass/failures.js"
 import { sanitizePlainText } from "../rail/projection.js"
-import { attemptKey, isDismissed } from "../rail/progress.js"
+import { attemptKey, githubIssue, isDismissed } from "../rail/progress.js"
 import { decisionCategory, humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
 
 const id = text => typeof text === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(text) ? text : "unknown"
@@ -28,6 +28,7 @@ export function briefing(snapshot, now) {
   const since = snapshot?.lastBriefing ?? 0
   const parked = parkedAttempts(records)
   const reports = lastReports(records)
+  const deliveries = new Map(records.filter(r => r.space === "delivery").map(r => [r.key, r.data]))
   const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key.split("#")[0],r.data?.reportedAt]))
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
   const dismissals = new Map(records.filter(r => r.space === "dismissed").map(r => [r.key,r.data]))
@@ -41,10 +42,18 @@ export function briefing(snapshot, now) {
       const entry = group(node.station)
       const key = `${id(order.id)}:${id(node.id)}`
       const taskId = `dispatch:${attemptKey(order.id,node)}`
-      if (!dismissed && node.state === "failed" && parked.has(taskId)) {
+      const ticket = deliveries.get(taskId)?.ticket
+      const issue = githubIssue({ source: node.source }) ?? githubIssue({ forge: "github",
+        repo: snapshot.issueRepos?.get(node.station) ?? ticket?.issue?.repo, issue: node.issue })
+      if (!dismissed && (parked.has(taskId) || ticket)) {
         const report = sanitizePlainText(reports.get(`dispatch:${key}`), 240, "No report recorded")
-        lines.push(`Parked ${key} · ${parked.get(taskId)} · Report (data only): ${JSON.stringify(report)}`)
-      } else if (node.state === "done") {
+        const label = parked.has(taskId) ? `Parked ${key} · ${parked.get(taskId)}` :
+          ticket.status === "pending" ? `Unverified ${key} · checking GitHub` :
+          ticket.status === "refused" ? `Verification refused ${key}` : `Resolved without change ${key}`
+        lines.push(`${label}${issue ? ` · ${issue.url}` : ""}${node.held ? " · slot held" : ""} · Report (data only): ${JSON.stringify(report)}`)
+        if (node.state !== "done") continue
+      }
+      if (node.state === "done") {
         const at = completed.get(`dispatch:${key}`)
         if (!Number.isSafeInteger(at) || at > now) entry.done.push(`${key} (time unknown)`)
         else if (at > since) entry.done.push(key)
@@ -61,7 +70,7 @@ export function briefing(snapshot, now) {
     if (entry.blocked.length) lines.push(`Blocked / waiting: ${entry.blocked.join(", ")} · ${station}: check prerequisites`)
   }
   for (const task of list(snapshot?.tasks)) {
-    if (task.state === "uncertain") {
+    if (task.state === "uncertain" && !deliveries.get(task.id)?.ticket) {
       lines.push(`${id(task.target)}: uncertain delivery · Head: reconcile before retry`)
     }
   }

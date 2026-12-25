@@ -28,6 +28,7 @@ import {
 } from "../../src/host/backlog.js"
 import { SAFE_ID_RE } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
+import { reportTicket } from "../../src/host/ticket.js"
 import { bindProviders } from "../../src/host/providers.js"
 import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { RailRpc } from "../../src/rail/rpc.js"
@@ -347,6 +348,8 @@ test("runBacklogJob skips timeline-linked open PR and selects next oldest eligib
   const brief = order.nodes[0].brief
   assert.match(brief, /UNTRUSTED DATA/)
   assert.match(brief, /needs-human/)
+  assert.match(brief, /close with a reason and report resolved-without-change/)
+  assert.match(brief, /leave it open.*report parked/)
   assert.doesNotMatch(brief, /SECRET_UNTRUSTED_TITLE|SECRET_UNTRUSTED_BODY/)
 
   const stateRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
@@ -593,6 +596,43 @@ test("persistent jobrun lock stays active across restart until terminal, indepen
   assert.equal(blRec.data.state, "done")
 })
 
+test("a verified parked handoff frees the only slot, unlocks its job and serves the next issue", async t => {
+  const { pass, policy, manifest, sb, realRepo } = await createPassFixture(t)
+  manifest.maxConcurrentWorktrees = 1
+  const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+  const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308)] })
+  let clock = NOW
+  const now = () => ++clock
+  const worker = createWorker({ workerId: "ticket", ctx, pass, policy, state: { policy, enabledAgents: {} }, now,
+    kitchenHome: sb.kitchenHome, deps: { disableTimer: true, jobHandlers: {
+      [JOB_ID]: args => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+    } } })
+  const runJob = async id => {
+    await pass.apply({ type: "enqueue", id, now: NOW, taskId: `job:${id}`, kind: "job", target: JOB_ID, payload: { runId: id }, due: NOW })
+    await worker.tick()
+  }
+  await runJob("first")
+  const snap = await pass.read()
+  const order = snap.orders[0]
+  const task = snap.tasks.find(t => t.kind === "station")
+  const url = `https://github.com/${REPO}/issues/1307`
+  const summary = "Missing: which device?"
+  const run = async args => JSON.stringify(args.at(-1).includes("comments")
+    ? [{ id: 1, body: summary, html_url: `${url}#issuecomment-1` }]
+    : { number: 1307, html_url: url, state: "open", labels: ["deferred"] })
+  const settings = { backlog: { [JOB_ID]: { skipLabels: ["deferred"] } } }
+  const result = await reportTicket({ pass, policy, settings, task, node: order.nodes[0], order, outcome: "parked",
+    summary, work: "none", run, releaseNode: worker.releaseNode, now })
+  assert.equal(result.finished, true, JSON.stringify(result))
+  await worker.tick()
+  const ended = await pass.read()
+  assert.equal(ended.records.find(r => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
+  assert.equal(ended.records.find(r => r.space === "backlog" && r.key === JOB_ID).data.state, "parked")
+  await runJob("next")
+  const next = makeBacklogOrderId(JOB_ID, 1308)
+  assert.equal((await pass.read()).tasks.find(t => t.id === `dispatch:${next}:n1`)?.state, "sent")
+})
+
 for (const replace of [false, true]) {
   test(`restart after recovery limit: parked → ${replace ? "replaced" : "next backlog admission"}`, async t => {
     const { pass, policy, manifest, sb, realRepo, dir } = await createPassFixture(t)
@@ -641,6 +681,15 @@ for (const replace of [false, true]) {
       assert.equal(after.tasks.find(task => task.id === `dispatch:${next}:n1`)?.state, "sent")
       assert.deepEqual(after.records.find(r => r.space === "followthrough" && r.key === key), marker)
       assert.equal(after.records.some(r => r.space === "decision"), false)
+      if (!replace) {
+        const rail = await projectRail({ pass: ledger, now: NOW, evidence: new Map(), stations: [{ id: STATION_ID, capacity: 1 }] })
+        const card = rail.cards.find(c => c.id === orderId)
+        assert.equal(card.column, "served")
+        assert.equal(card.blocked, false)
+        assert.equal(card.nodes[0].phase, "parked")
+        assert.equal(card.nodes[0].progress.links[0].url, `https://github.com/${REPO}/issues/1307`)
+        assert.doesNotMatch(JSON.stringify(card), /failed|needs you/)
+      }
       if (replace) {
         const rail = await projectRail({ pass: ledger, now: NOW, query: "*", evidence: new Map(), stations: [{ id: STATION_ID, capacity: 1 }] })
         const card = rail.cards.find(c => c.id === orderId)

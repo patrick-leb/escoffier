@@ -518,7 +518,9 @@ export function flattenCardsToTaskItems(cards) {
       continue
     }
     summary.total += 1
-    if (item.lane === "served") summary.done += 1
+    if (item.lane === "served") {
+      if (item.phase !== "parked") summary.done += 1
+    }
     else if (item.lane === "cooking") summary.cooking += 1
     else summary.orders += 1
     if (item.blocked) summary.blocked += 1

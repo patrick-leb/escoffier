@@ -339,7 +339,7 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
           { label: "Explore cook inspecting demo", state: "active" },
           { label: "Report verified & slot released", state: "pending" }
         ],
-        note: "If anything fails, it stays in Cooking while holding a slot or active siblings, then moves to Orders (failed or parked) once unheld—never hidden in Served."
+        note: "Failures stay in Cooking while holding a slot or active siblings, then move to Orders. Parked tickets go to Served after the slot is free."
       }
     },
     {
@@ -376,7 +376,7 @@ Queued   → OpenCode accepted the prompt; no finding has arrived yet.`,
           { label: "Explore cook reported finding", state: "done" },
           { label: "Report delivered · slot released", state: "done" }
         ],
-        note: "Only successful completions enter Served. Run /rail in OpenCode Terminal or open Escoffier Rail in Desktop to inspect live cards or searchable history."
+        note: "Served includes parked tickets. Only resolved tickets count as done. Run /rail in OpenCode Terminal or open Escoffier Rail in Desktop to inspect live cards or searchable history."
       }
     }
   ];

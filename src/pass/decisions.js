@@ -34,7 +34,7 @@ export function obsoleteReason(data, node, task, dismissal) {
       return "later_attempt"
     return null // An unknown/mismatched task is not proof of obsolescence.
   }
-  if (node.state === "done" && !node.held) return "completed"
+  if (node.state === "parked" || node.state === "done" && !node.held) return "completed"
   if (node.state === "failed") {
     // Cancelling a waiting node is the only failure without a dispatch.
     if (task?.result?.reason === "cancelled" || !task) return "cancelled"

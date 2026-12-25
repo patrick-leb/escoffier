@@ -747,6 +747,14 @@ function inspectExistingTreePath({
   }
 }
 
+function branchSafety(git, head, failed) {
+  const containing = ref => git("--no-replace-objects", "for-each-ref", `--contains=${head}`, "--format=%(refname)", ref)
+  if (!containing("refs/remotes/origin/")) return "unpushed_commits"
+  const base = `refs/remotes/origin/${failed.baseBranch}`
+  if (failed.work === "none" && containing(base) !== base) return "declare_unmerged_work_preserved"
+  return null
+}
+
 // Retire the slot, not the files or branch. Even a writer racing the final
 // inspection cannot lose work. Only the owning repo's linked checkout qualifies.
 function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome }) {
@@ -782,9 +790,9 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
           treeGit("rev-parse", "--path-format=absolute", "--git-common-dir") !== git("rev-parse", "--path-format=absolute", "--git-common-dir") ||
           treeGit("rev-parse", "HEAD") !== head || /^[a-zS] /m.test(treeGit("ls-files", "-v"))) return refuse("unverified_worktree_git")
     }
-    const unsaved = dirty ? check.reason :
-      !git("--no-replace-objects", "for-each-ref", `--contains=${head}`, "--format=%(refname)", "refs/remotes/origin/") ? "unpushed_commits" : null
-    return { ok: true, absent: check.absent, unsaved }
+    const unsaved = dirty ? check.reason : branchSafety(git, head, failed)
+    if (unsaved === "declare_unmerged_work_preserved") return refuse(unsaved)
+    return { ok: true, absent: check.absent, unsaved, saved: !unsaved }
   } catch {
     return refuse("unverifiable_worktree_git")
   }
@@ -955,11 +963,13 @@ export function verifySafeForRelease({
 
   let retainedPath = null
   let unsaved = null
+  let savedBranch = false
   if (failed && boardEntry) {
     if (typeof boardEntry.worktreePath !== "string") return { ok: false, reason: "unverifiable_board_entry" }
     const result = verifyFailedTree({ stationReg, boardEntry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome })
     if (!result.ok) return result
     unsaved = result.unsaved
+    savedBranch = result.saved
     if (!result.absent) {
       retainedPath = safeRealpath(boardEntry.worktreePath)
       if (!retainedPath) return { ok: false, reason: "worktree_changed" }
@@ -1097,7 +1107,27 @@ export function verifySafeForRelease({
   }
 
   if (retainedPath && !registered) return { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
+  // Removing a checkout does not remove its branch. A no-change report must
+  // account for matching local-only commits even with no active board entry.
+  if (failed?.work && lstatSafe(path.join(stationReg.root, ".git")).exists) {
+    const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
+    try {
+      for (const slug of ev.candidateSlugs) {
+        const branch = `chef/${stationSlug}/${slug}`
+        if (branch === boardEntry?.branch) continue
+        const head = git("for-each-ref", "--format=%(objectname)", `refs/heads/${branch}`)
+        if (!head) continue
+        if (!/^[0-9a-f]{40,64}$/.test(head)) return { ok: false, reason: "unverified_branch_head" }
+        const reason = branchSafety(git, head, failed)
+        if (reason) return { ok: false, reason, branch }
+        savedBranch = true
+      }
+    } catch {
+      return { ok: false, reason: "unverifiable_worktree_git" }
+    }
+  }
   if (unsaved) return { ok: false, reason: unsaved, worktreePath: boardEntry.worktreePath, needsSave: true }
+  if (failed?.work === "preserved" && !savedBranch) return { ok: false, reason: "preserved_branch_not_verified" }
   if (retainedPath) return { ok: true, mode: "verified_saved" }
   return { ok: true, mode: isPureDirectReportOnly ? "direct_no_tree" : "verified_absent" }
 }

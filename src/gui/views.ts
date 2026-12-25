@@ -164,7 +164,7 @@ export type BadgeTone = "neutral" | "accent" | "subtle" | "warning" | "danger" |
 
 export function stageBadgeVariant(stage: string, column: RailColumn): BadgeTone {
   const s = stage.toLowerCase()
-  if (s.includes("cancel") || s.includes("dismiss") || s.includes("replaced")) return "neutral"
+  if (s.includes("parked") || s.includes("cancel") || s.includes("dismiss") || s.includes("replaced")) return "neutral"
   if (s.includes("fail") || s.includes("error") || s.includes("block") || s.includes("reject")) {
     return "danger"
   }
@@ -985,6 +985,7 @@ function phaseDisplayLabel(phase: string, stage: string): string {
 }
 
 function phaseTextColor(phase: string, lane: RailColumn): string {
+  if (phase === "parked") return "text-weak"
   if (phase === "blocked") return "status-danger"
   if (phase === "awaiting-approval" || phase === "ci-wait" || phase === "review-wait" || phase === "merge-wait") {
     return "status-warning"
@@ -1104,7 +1105,7 @@ function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSett
   if (order.bucket === "cooking") {
     return ui.frame({ w: 7, h: 7, radius: 4, fill: "accent" })
   }
-  if (order.bucket === "queued") {
+  if (order.bucket === "queued" || order.card.stage === "parked") {
     return ui.frame({ w: 7, h: 7, radius: 4, border: "border-strong", borderWidth: 1 })
   }
   return ui.icon("circle-check", {
@@ -1410,6 +1411,7 @@ function renderPrControl(input: PanelViewInput, key: string, progress: RailProgr
 }
 
 function renderTaskMarker(ui: any, item: RailTaskItem): any {
+  if (item.phase === "parked") return ui.frame({ w: 8, h: 8, radius: 4, border: "border-strong", borderWidth: 1 })
   if (item.lane === "served") {
     return ui.icon("circle-check", { size: 14, color: item.dismissed || item.phase === "replaced" ? "icon-weak" : "status-success" })
   }
@@ -1598,7 +1600,11 @@ function renderInspector(
     }
 
     if (item.progress) {
-      if (item.lane === "served") {
+      if (item.phase === "parked" || item.phase === "resolved-without-change") {
+        bodyChildren.push(renderChecklist(input, item.key, item.progress, {
+          completed: true, suppressClaimedCaption: true, suppressFacts: showGitHubBar, suppressLinks: true,
+        }))
+      } else if (item.lane === "served") {
         bodyChildren.push(
           ui.button({
             key: `rail-checklist-toggle-${item.key}`,

@@ -1,4 +1,4 @@
-import { isSaveAssignment, parkedAttempts } from "../pass/failures.js"
+import { isSaveAssignment, parkedAttempts, ticketReported } from "../pass/failures.js"
 import { decisionCategory } from "../pass/decisions.js"
 import {
   FORGE_REPO_RE,
@@ -71,7 +71,7 @@ export function sourceMode(source) {
 function isOrderCompleteWith(order, nodeId, outcome) {
   if (!order || !Array.isArray(order.nodes) || order.nodes.length === 0) return false
   return order.nodes.every(
-    (n) => n.state === "done" || n.state === "failed" || (n.id === nodeId && TERMINAL_OUTCOMES.has(outcome)),
+    (n) => TERMINAL_OUTCOMES.has(n.state) || (n.id === nodeId && TERMINAL_OUTCOMES.has(outcome)),
   )
 }
 
@@ -288,6 +288,7 @@ export function buildNotificationEvents(snapshot, policy) {
     const order = ordersById.get(orderId) ?? null
     const node = order?.nodes.find((n) => n.id === nodeId) ?? null
     const delivery = deliveriesByTaskId.get(task.id) ?? null
+    if (delivery?.ticket) continue
     const mode = sourceMode(node?.source ?? task.payload?.source ?? "")
 
     if (task.state === "done" || task.state === "failed") {
@@ -328,6 +329,7 @@ export function buildNotificationEvents(snapshot, policy) {
 
   // 2. Durable `delivery` records: terminal (`done` / `failed`) and `claim-conflict`
   for (const d of deliveriesByTaskId.values()) {
+    if (d.ticket) continue
     if (!TERMINAL_OUTCOMES.has(d.outcome) && d.outcome !== "claim-conflict") continue
     const task = tasksById.get(d.taskId)
     const orderId = task?.payload?.orderId
@@ -383,7 +385,7 @@ export function buildNotificationEvents(snapshot, policy) {
     if (event.outcome !== "failed" || !parked.has(event.taskId)) continue
     eventsByKey.delete(key)
     const eventKey = `parked:${event.taskId}`
-    eventsByKey.set(eventKey, { ...event, eventKey, kind: "recovery_parked", reason: parked.get(event.taskId) })
+    eventsByKey.set(eventKey, { ...event, eventKey, kind: "recovery_parked", outcome: "parked", reason: parked.get(event.taskId) })
   }
 
   // 3. Pending async `decision` records explicitly marked for origin notification
@@ -458,6 +460,10 @@ export function formatNotificationText(event) {
   }
   if (event.kind === "recovery_parked") {
     lines.push("Parked. No response needed. Do not restart automatically.")
+    return lines.join("\n")
+  }
+  if (event.kind === "ticket_refused") {
+    lines.push("Ticket outcome refused after GitHub verification. Correct the evidence and report again, or report a real failure.")
     return lines.join("\n")
   }
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
@@ -544,6 +550,17 @@ async function drainNotifications({
   }
 
   const candidates = new Map()
+  // Derive the station correction request from the receipt itself: no second
+  // write to lose on restart, and never wake Head for verification problems.
+  if (canSupervisor) for (const rec of snap.records) {
+    if (rec.space !== "delivery" || rec.data?.ticket?.status !== "refused") continue
+    const task = snap.tasks.find(t => t.id === rec.key)
+    if (!["sent", "uncertain"].includes(task?.state)) continue
+    const eventKey = `ticket-refused:${task.id}:${rec.version}`
+    candidates.set(eventKey, { eventKey, kind: "ticket_refused", recipient: ORDER_RECIPIENT,
+      stationId: task.target, orderId: task.payload.orderId, nodeId: task.payload.nodeId,
+      taskId: task.id, reason: rec.data.ticket.reason })
+  }
   if (canHead) {
     for (const ev of buildNotificationEvents(snap, policy)) {
       candidates.set(ev.eventKey, ev)
@@ -552,6 +569,7 @@ async function drainNotifications({
   for (const rec of notifyRecords.values()) {
     const d = rec.data
     if (!d || d.source !== "explicit") continue
+    if (!isSaveAssignment(d) && d.taskId && ticketReported(findRecord(snap, "delivery", d.taskId)?.data)) continue
     const recipient =
       d.recipient === SUPERVISOR_RECIPIENT
         ? SUPERVISOR_RECIPIENT
@@ -588,7 +606,7 @@ async function drainNotifications({
     const base = existing?.data ?? {
       eventKey: event.eventKey,
       source: "projected",
-      ...(event.recipient === SUPERVISOR_RECIPIENT ? { recipient: SUPERVISOR_RECIPIENT } : {}),
+      ...(event.recipient ? { recipient: event.recipient } : {}),
       orderId: event.orderId ?? null,
       nodeId: event.nodeId ?? null,
       taskId: event.taskId ?? null,
@@ -690,7 +708,8 @@ async function drainNotifications({
       if (event.kind === "save_failed_worktree") {
         const attempt = node && attemptKey(order.id, node)
         const pending = attempt && findRecord(snap, "board-retire", attempt)?.data.state === "pending"
-        if (node?.state !== "failed" || (!node.held && !pending) || event.taskId !== `dispatch:${attempt}`) {
+        if ((node?.state !== "failed" && !findRecord(snap, "delivery", event.taskId)?.data.ticket) ||
+            (!node.held && !pending) || event.taskId !== `dispatch:${attempt}`) {
           await persistNotify(existing, event, { status: "skipped", reason: "stale_save_assignment", nextAttemptAt: null })
           continue
         }

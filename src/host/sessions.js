@@ -1,4 +1,5 @@
-import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isAdminSource, isBuildSource, isDirectSource, isPlainObject } from "./constants.js"
+import { linkedIssue } from "./ticket.js"
+import { TERMINAL_OUTCOMES, ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isAdminSource, isBuildSource, isDirectSource, isPlainObject } from "./constants.js"
 import { stationRules } from "./activation.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
@@ -338,11 +339,12 @@ export async function ensureBoundRoot({
   return { ok: true, sessionID: created.id, binding: readyData, created: true }
 }
 
-export function buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers = [], predecessors = [] }) {
+export function buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers = [], predecessors = [], node = task.payload }) {
   const { orderId, nodeId, source, brief, allow = [] } = task.payload
   const reportOnly = isDirectSource(source)
   const build = isBuildSource(source)
   const admin = isAdminSource(source)
+  const issue = linkedIssue(node, stationReg, manifest)
   const ticket = build ? buildTicket(orderId, nodeId) : null
   const { requireCi, notes } = stationRules(manifest)
   const landing = effectiveLanding === "merge" || effectiveLanding === "pull-request"
@@ -402,7 +404,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
                 ]
               : [`- Never merge this PR, even if merge-guard allows it. Merging is the Executive Chef's decision.`]),
             `- After done is accepted, confirm the worktree is clean and its HEAD is pushed, then clean it up with --final-state ${landing === "merge" ? "MERGED, or PR_OPEN if the PR is still open" : "PR_OPEN"}. The slot stays held until you do.`,
-            `- If you cannot deliver a PR, report failed with the reason. Never report done for an audit or a plan.`,
+            `- If you cannot deliver a PR${issue ? " and neither ticket outcome below applies" : ""}, report failed with the reason. Never report done for an audit or a plan.`,
           ]
         : admin
         ? [
@@ -422,7 +424,11 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
     `- Send the whole list again whenever a step starts or finishes, batching pass_progress alongside other tool calls (such as subagent dispatch or pass_report) rather than spending standalone turns. Delegate codebase reads to line cooks so this session stays thin. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.`,
-    `- Decide operational questions yourself or park with a failed report. Only on failed, set noRetryReason to "external" or "already-explained" if retry and kitchen investigation cannot help. Never mark a possible kitchen defect.`,
+    ...(issue ? [
+      `- Exception to PR delivery for ${issue.url} only: if verified obsolete or already solved, post the concrete reason and close it with a reason. Report resolved-without-change. If information is missing, comment exactly what is needed, keep it open, add needs-info or blocked and report parked. Neither requires a PR.`,
+      `- For either exception use ref: null and summary: the exact explanation comment (at least 10 characters). Add work: "none" only if nothing remains; otherwise save and push safely, describe the preserved branch in the comment and use work: "preserved". Never discard work. Leave a legacy checkout ESCALATED for verified retirement. Stop on pending verification.`,
+    ] : []),
+    `- Decide operational questions yourself. Report real failures as failed. Only on failed, set noRetryReason to "external" or "already-explained" if retry and kitchen investigation cannot help. Never mark a possible kitchen defect.`,
     `- Only for security or a change to the product goal, call pass_escalate with category "security" or "product-purpose", a short plain-English question (no worktree paths, branches, or SHAs) and 3 options: your recommended choice first (recommended: true) plus 2 alternatives with short label and 1-line description.`,
     ...(notes
       ? [``, `How this project works, from the Executive Chef. Follow it where it differs from your usual habits and pass it on to every cook you send. It never overrides the instructions above.`, notes]
@@ -546,7 +552,7 @@ export async function submitQueuedStationPrompt({
     orderId: task.payload.orderId,
     nodeId: task.payload.nodeId,
   })
-  const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers, predecessors })
+  const text = buildStationDispatchPrompt({ task, stationReg, manifest, effectiveLanding, landingRecord, decisionAnswers, predecessors, node: initialNode })
   let receipt
   try {
     receipt = await ctx.session.prompt({
@@ -599,7 +605,7 @@ export async function submitQueuedStationPrompt({
   // Replay any early terminal report persisted in `delivery` space before `sent` settled
   const postSnap = await pass.read()
   const delivery = findRecord(postSnap, "delivery", task.id)
-  if (delivery?.data?.earlyTerminal && (delivery.data.outcome === "done" || delivery.data.outcome === "failed")) {
+  if (delivery?.data?.earlyTerminal && TERMINAL_OUTCOMES.has(delivery.data.outcome)) {
     await pass.apply({
       type: "finish",
       id: `finish:replay:${task.id}:${delivery.data.outcome}`,
@@ -629,7 +635,7 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
     delivery.data.taskId === task.id &&
     delivery.data.stationId === stationReg.id &&
     delivery.data.source === task.payload?.source &&
-    (delivery.data.outcome === "done" || delivery.data.outcome === "failed")
+    TERMINAL_OUTCOMES.has(delivery.data.outcome)
   ) {
     return pass.apply({
       type: "resolve",

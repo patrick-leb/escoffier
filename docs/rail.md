@@ -36,13 +36,13 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 
 | Column | Stages |
 |---|---|
-| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed, needs you`, `failed, parked`, `cancelled` (when later nodes were still waiting for the cancelled one) |
+| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed, needs you`, `cancelled` (when later nodes were still waiting for the cancelled one) |
 | `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting`, `cancelled` (while its slot is still held) |
-| `served` | `dismissed` (History only), `cancelled`, `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
+| `served` | `parked`, `resolved without change`, `dismissed` (History only), `cancelled`, `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
 
 **Waiting for a cook.** An order whose slot is held but which no cook has picked up stays in `orders`, without a chef's name. It moves to `cooking` as soon as any of its nodes has really started. If a later node then waits for a cook, the order stays in `cooking`.
 
-**Failed or parked.** Parked attempts show the reason and a report excerpt without requesting a decision. A failed order stays in `cooking` only while it holds a slot or other nodes are active. After that it moves to `orders`, which is not subject to served retention, and stays there until Head Chef retries it or you ask Head Chef to [dismiss it](tools.md#cancel-or-retry-a-stuck-node). A dismissed order leaves the live board and reads `dismissed` in **History**. A cancelled order was ended on purpose, so it reads `cancelled` and leaves the live board like served work.
+**Failed or parked.** Once the slot is free, parked attempts (including exhausted retries) and issues resolved without change appear in **Served** and **History** with the reason and linked issue when available. Only resolution counts as done. Neither asks for a decision. Pending GitHub verification and retained work keep the slot visible in **Cooking**. A failed order stays in `cooking` only while it holds a slot or other nodes are active. After that it moves to `orders`, which is not subject to served retention, and stays there until Head Chef retries it or you ask Head Chef to [dismiss it](tools.md#cancel-or-retry-a-stuck-node). A dismissed order leaves the live board and reads `dismissed` in **History**. A cancelled order was ended on purpose, so it reads `cancelled` and leaves the live board like served work.
 
 **Running, no news.** After two hours without news, `running` becomes, for example, `running, no news for 3h`. News is a change to the order, a report or checklist update from its cook, a change on the station board, or agent activity. This is a hint only: it does not prove that the cook stopped, it changes no stored state, and the order never moves to `failed` because of it. In an order with several running nodes, the card shows it only when all of them are quiet; each node shows its own silence. An order without timestamps is never marked.
 
@@ -95,8 +95,8 @@ At Home HQ (the registered Head root), the count includes all jobs allowed by th
 
 ## Live board, searchable history and pagination
 
-- **Live board (empty query):** Displays active tasks, **failures** (which stay visible in `orders` once unheld and no sibling nodes remain active; otherwise `cooking`), and recently **served** (successfully completed) cards within `servedRetentionHours`, using balanced column ordering across `orders`, `cooking` and `served`.
-- **Only successful completions are served; failures stay visible.** Failed orders are never placed in `served` and are never hidden by `servedRetentionHours`.
+- **Live board (empty query):** Displays active tasks, **failures** (which stay visible in `orders` once unheld and no sibling nodes remain active; otherwise `cooking`), and recently **served** cards within `servedRetentionHours`, using balanced column ordering across `orders`, `cooking` and `served`.
+- **Served includes parked tickets; failures stay visible.** Parking is neutral. Unparked failures stay outside `served` and are never hidden by `servedRetentionHours`.
 - **Legacy retention (`updatedAt: null`):** Legacy served cards without a reliable `updatedAt` timestamp stay visible on the live board rather than being hidden by `servedRetentionHours`.
 - **Served retention only hides—it never purges.** `servedRetentionHours` is a display filter on the live board only. When a served card ages past the retention window, The Rail hides it from the live view; **no records are deleted, purged or compacted from `pass.sqlite`**. Older served cards remain durable in The Pass and accessible through history.
 - **Searchable history:** Enter `*` for full history across all columns regardless of `servedRetentionHours`, or enter a query (up to 256 characters) for case-insensitive substring matching on card `id`, `column`, `stage`, `agent`, `stations` and node `id`, `station`, `state`, `phase`, `nodeStage`, `progress.title` or PR number (`#6` / `pr #6`). **There is no source search**, because sources are not exposed by The Rail.
