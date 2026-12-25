@@ -8,6 +8,8 @@ import { runAdminForge } from "./admin.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
 import {
   FORGE_REPO_RE,
+  HOME_HEAD_TOOLS,
+  STATION_TOOLS,
   TERMINAL_OUTCOMES,
   buildTicket,
   isBuildSource,
@@ -249,20 +251,29 @@ export async function fileSousSideBugIssue({
   }
 }
 
-function safeToken(value, maxLen = 64) {
-  if (typeof value !== "string") return "unknown"
-  const cleaned = value.trim()
-    .replace(/[^A-Za-z0-9_.:-]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, maxLen)
-  return cleaned.length > 0 ? cleaned : "unknown"
+const PASS_TOOLS = new Set([...HOME_HEAD_TOOLS, ...STATION_TOOLS, "pass_intake_report"])
+const PROVIDER_CODES = new Set(["provider.invalid-request", "provider.error", "provider.rate-limit", "provider.unavailable", "provider.timeout"])
+
+const DELIVERY_LABELS = new Set([
+  "ci-failed", "ci-failing", "ci-pending", "ci-unknown", "ci-not-passed", "missing-pr", "missing-review-evidence",
+  "missing-merge-receipt", "missing-evidence", "station-forge-mismatch", "forge-mismatch", "repo-mismatch",
+  "number-mismatch", "base-mismatch", "head-mismatch", "unresolved-threads", "stale-review-head", "not-mergeable",
+  "internal-review-changes-requested", "internal-review-pending", "internal-review-not-passed", "shared-paths-unaudited",
+  "shared-paths-audit-pending", "shared-paths-audit-stale", "sensitive-paths-unapproved", "sensitive-paths-approval-required",
+  "sensitive-paths-approval-stale", "insufficient-approvals", "external-approval-pending", "board-state-escalated",
+  "board-state-cancelled", "incomplete-merged-evidence", "incomplete-evidence", "malformed-merged-evidence",
+  "malformed-evidence", "closed-unmerged", "ask", "fix", "wait",
+])
+
+// Reconciliation details can contain repository names, file paths and other private values.
+function deliveryReason(detail) {
+  if (typeof detail !== "string" || !detail) return "delivery_not_verified"
+  const label = detail.split(":", 1)[0]
+  return `delivery_not_verified:${DELIVERY_LABELS.has(label) ? label : sha256Hex(label).slice(0, 12)}`
 }
 
-function safeId(value, maxLen = 128) {
-  if (typeof value !== "string") return null
-  const cleaned = value.trim().replace(/[^A-Za-z0-9_.:-]+/g, "-").slice(0, maxLen)
-  return cleaned.length > 0 ? cleaned : null
+function safeId(value) {
+  return typeof value === "string" && value.trim() ? sha256Hex(value.trim()).slice(0, 16) : null
 }
 
 function safeJsonParse(raw) {
@@ -300,20 +311,17 @@ function withReadOnlySqlite(file, requiredTables, fn, { expectedUserVersion = nu
   let db = null
   try {
     db = new DatabaseSync(target, { readOnly: true })
-    try {
-      db.exec("PRAGMA busy_timeout = 1000")
-    } catch {
-      // Ignore if SQLite rejects busy_timeout here.
-    }
+    db.exec("PRAGMA query_only = ON; PRAGMA trusted_schema = OFF; PRAGMA busy_timeout = 0")
     if (expectedUserVersion !== null) {
       const version = db.prepare("PRAGMA user_version").get()?.user_version
       if (version !== expectedUserVersion) return { ok: false, reason: "invalid_schema" }
     }
-    const present = new Set(
-      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => row?.name),
-    )
     for (const table of requiredTables) {
-      if (!present.has(table)) return { ok: false, reason: "invalid_schema" }
+      const info = db.prepare(`PRAGMA main.table_list('${table}')`).get()
+      if (info?.type !== "table" || info.wr || info.ncol > 128 ||
+          db.prepare(`PRAGMA main.table_xinfo('${table}')`).all().some((col) => col.hidden || col.name.toLowerCase() === "_rowid_")) {
+        return { ok: false, reason: "invalid_schema" }
+      }
     }
     return { ok: true, value: fn(db) }
   } catch (error) {
@@ -325,6 +333,12 @@ function withReadOnlySqlite(file, requiredTables, fn, { expectedUserVersion = nu
       // Ignore close errors after read failure.
     }
   }
+}
+
+// Limit the rowid walk before filtering. octet_length checks stored byte sizes without loading large blobs.
+function recentRows(db, table, columns, limit) {
+  const fields = columns.map((name) => `CASE WHEN octet_length(${name}) <= ${name === "data" ? 32768 : 256} THEN ${name} END AS ${name}`)
+  return db.prepare(`SELECT ${fields.join(", ")} FROM ${table} NOT INDEXED ORDER BY _rowid_ DESC LIMIT ?`).all(limit)
 }
 
 /** Resolve the OpenCode SQLite database path without reading or creating it. */
@@ -359,14 +373,14 @@ function classifySubagentMessage(data) {
   if (rawStatus !== null && rawStatus >= 400 && rawStatus <= 599) {
     return {
       kind: "provider_error",
-      code: errorType ? safeToken(errorType, 64) : `http_${rawStatus}`,
+      code: PROVIDER_CODES.has(errorType) ? errorType : `http_${rawStatus}`,
       status: rawStatus,
     }
   }
-  if (errorType === "step_limit" || finishLower === "max_steps" || (errorMessage && STEP_CAP_RE.test(errorMessage))) {
+  if (["step_limit", "steps_limit", "max_steps"].includes(errorTypeLower) || finishLower === "max_steps" || STEP_CAP_RE.test(errorMessage)) {
     return {
       kind: "step_cap",
-      code: errorType ? safeToken(errorType, 64) : "step_limit",
+      code: "step_limit",
       status: null,
     }
   }
@@ -393,28 +407,23 @@ export function detectSubagentErrors({
     try {
       const loaded = readRows({ opencodeDbPath: dbPath, since, limit })
       if (loaded && !Array.isArray(loaded) && loaded.unavailable) {
-        return { findings: [], unavailable: true, reason: safeToken(loaded.reason ?? "db_unreadable", 48) }
+        return { findings: [], unavailable: true, reason: "db_unreadable" }
       }
       if (!Array.isArray(loaded)) {
         return { findings: [], unavailable: true, reason: "invalid_schema" }
       }
-      rows = loaded
+      rows = loaded.slice(0, limit)
     } catch (error) {
       return { findings: [], unavailable: true, reason: dbErrorReason(error) }
     }
   } else {
     const res = withReadOnlySqlite(dbPath, ["session_v2", "session_message"], (db) => {
-      const placeholders = MONITORED_SUBAGENTS.map(() => "?").join(", ")
-      return db.prepare(
-        `SELECT m.id AS message_id, m.session_id AS session_id, m.type AS message_type, m.time_created AS time_created, m.data AS data, s.agent AS agent
-         FROM session_message m
-         JOIN session_v2 s ON s.id = m.session_id
-         WHERE s.parent_id IS NOT NULL
-           AND s.agent IN (${placeholders})
-           AND m.time_created >= ?
-         ORDER BY m.time_created DESC
-         LIMIT ?`,
-      ).all(...MONITORED_SUBAGENTS, since, limit)
+      const agents = new Map()
+      for (const session of recentRows(db, "session_v2", ["id", "agent", "parent_id"], MAX_SENSOR_ROWS)) {
+        if (session.id && session.parent_id && MONITORED_SUBAGENT_SET.has(session.agent)) agents.set(session.id, session.agent)
+      }
+      return recentRows(db, "session_message", ["id", "session_id", "type", "time_created", "data"], limit)
+        .map((row) => ({ ...row, agent: agents.get(row.session_id) }))
     })
     if (!res.ok) return { findings: [], unavailable: true, reason: res.reason }
     rows = res.value
@@ -426,7 +435,7 @@ export function detectSubagentErrors({
   for (const row of rows) {
     if (!row || typeof row.agent !== "string" || !MONITORED_SUBAGENT_SET.has(row.agent)) continue
     const ts = Number(row.time_created)
-    if (!Number.isFinite(ts) || ts < since) continue
+    if (!Number.isFinite(ts) || ts < since || ts > now) continue
     const data = safeJsonParse(row.data)
     if (!data) continue
     const messageType = String(row.message_type ?? row.type ?? data.type ?? "").trim().toLowerCase()
@@ -435,7 +444,7 @@ export function detectSubagentErrors({
     if (!classified) continue
     const sessionId = safeId(row.session_id)
     if (!sessionId) continue
-    const agent = safeToken(row.agent, 32)
+    const agent = row.agent
     const groupKey = `${agent}|${classified.kind}|${classified.code}|${classified.status ?? "none"}`
     const eventId = safeId(row.message_id ?? row.id) ?? `${sessionId}:${ts}`
 
@@ -498,26 +507,23 @@ function extractRefusalFromToolPart(row, since) {
   const data = safeJsonParse(row?.data)
   if (!data) return null
   const name = typeof data.name === "string" ? data.name.trim() : ""
-  if (!name.startsWith("pass_")) return null
+  if (!PASS_TOOLS.has(name)) return null
   const state = isPlainObject(data.state) ? data.state : null
   if (!state) return null
 
-  const tool = safeToken(name, 64)
+  const tool = name
   const callId = safeId(data.callID ?? data.callId ?? row?.part_id ?? row?.id)
   const rawInputTaskId = typeof state.input?.taskId === "string" && state.input.taskId.trim() ? state.input.taskId.trim() : null
 
-  if (state.status === "error") {
+  if (state.error != null) {
     const errMsg = typeof state.error === "string"
       ? state.error
       : typeof state.error?.message === "string"
         ? state.error.message
         : ""
-    const errType = typeof state.error?.type === "string" ? state.error.type.trim() : ""
-    const reason = /Invalid arguments for tool/i.test(errMsg)
-      ? "invalid_arguments"
-      : errType
-        ? safeToken(errType, 64)
-        : "tool_error"
+    const detail = typeof state.error?.type === "string" ? state.error.type : ""
+    if (!/invalid arguments|schema|validation|invalid[_ .-](?:input|arguments|type)|zoderror/i.test(`${detail} ${errMsg}`)) return null
+    const reason = "invalid_arguments"
     return {
       tool,
       code: "schema_error",
@@ -535,13 +541,12 @@ function extractRefusalFromToolPart(row, since) {
     if (!item || typeof item.text !== "string") continue
     const parsed = safeJsonParse(item.text)
     if (!parsed || parsed.ok !== false || typeof parsed.reason !== "string" || !parsed.reason.trim()) continue
-    const code = typeof parsed.code === "string" && parsed.code.trim() ? safeToken(parsed.code.trim(), 64) : "refused"
-    const baseReason = safeToken(parsed.reason.trim(), 64)
-    let reason = baseReason
-    if (baseReason === "delivery_not_verified" && Array.isArray(parsed.reconcile?.reasons)) {
-      const firstReason = parsed.reconcile.reasons.find((r) => typeof r === "string" && r.trim().length > 0)
-      if (firstReason) reason = `delivery_not_verified:${safeToken(firstReason.trim(), 64)}`
-    }
+    const baseReason = parsed.reason.trim()
+    if (baseReason !== "invalid_proposal_id" && baseReason !== "delivery_not_verified") continue
+    const code = baseReason === "delivery_not_verified" ? "blocked" : "invalid"
+    const reason = baseReason === "delivery_not_verified"
+      ? deliveryReason(parsed.reconcile?.reasons?.[0] ?? parsed.reconcile?.action)
+      : baseReason
     const rawTaskId = typeof parsed.taskId === "string" && parsed.taskId.trim()
       ? parsed.taskId.trim()
       : rawInputTaskId
@@ -567,7 +572,7 @@ function extractRefusalsFromPassRecords(records, since) {
     if (!data) continue
     if (r.space === "notify") {
       if (data.kind !== "node_blocked") continue
-      if (typeof data.reason !== "string" || !data.reason.startsWith("delivery_not_verified")) continue
+      if (typeof data.reason !== "string" || data.reason.split(":", 1)[0] !== "delivery_not_verified") continue
       const ts = Number.isFinite(data.at)
         ? data.at
         : Number.isFinite(data.createdAt)
@@ -580,7 +585,7 @@ function extractRefusalsFromPassRecords(records, since) {
       events.push({
         tool: "pass_report",
         code: "blocked",
-        reason: safeToken(data.reason.trim(), 96),
+        reason: deliveryReason(data.reason.split(":")[1]),
         baseReason: "delivery_not_verified",
         source: "pass.sqlite",
         at: ts,
@@ -589,7 +594,7 @@ function extractRefusalsFromPassRecords(records, since) {
       })
     } else if (r.space === "extmerge") {
       if (data.status !== "escalated") continue
-      if (typeof data.lastReason !== "string" || !data.lastReason.startsWith("delivery_not_verified")) continue
+      if (typeof data.lastReason !== "string" || data.lastReason.split(":", 1)[0] !== "delivery_not_verified") continue
       const ts = Number.isFinite(data.lastCheckedAt)
         ? data.lastCheckedAt
         : Number.isFinite(data.updatedAt)
@@ -608,7 +613,7 @@ function extractRefusalsFromPassRecords(records, since) {
       events.push({
         tool: "pass_report",
         code: "blocked",
-        reason: safeToken(data.lastReason.trim(), 96),
+        reason: deliveryReason(data.lastReason.split(":")[1]),
         baseReason: "delivery_not_verified",
         source: "pass.sqlite",
         at: ts,
@@ -640,21 +645,14 @@ export function detectToolRefusals({
 
   const opencodeEvents = []
   const opencodeRes = withReadOnlySqlite(resolveOpencodeDbPath({ opencodeDbPath }), ["session_part"], (db) => (
-    db.prepare(
-      `SELECT p.id AS part_id, p.session_id AS session_id, p.message_id AS message_id, p.time_created AS time_created, p.data AS data
-       FROM session_part p
-       WHERE p.type = 'tool'
-         AND json_extract(p.data, '$.name') LIKE 'pass\\_%' ESCAPE '\\'
-         AND p.time_created >= ?
-       ORDER BY p.time_created DESC
-       LIMIT ?`,
-    ).all(since, limit)
+    recentRows(db, "session_part", ["id", "type", "time_created", "data"], limit)
   ))
   if (!opencodeRes.ok) {
     opencodeUnavailable = true
     unavailableSources.push("opencode.db")
   } else {
     for (const row of opencodeRes.value) {
+      if (row.type !== "tool" || row.time_created > now) continue
       const event = extractRefusalFromToolPart(row, since)
       if (event) opencodeEvents.push(event)
     }
@@ -665,13 +663,7 @@ export function detectToolRefusals({
     passEvents = extractRefusalsFromPassRecords(snap.records, since)
   } else if (typeof passDbPath === "string" && passDbPath.trim().length > 0) {
     const passRes = withReadOnlySqlite(passDbPath, ["records"], (db) => (
-      db.prepare(
-        `SELECT space, key, data
-         FROM records
-         WHERE space IN ('notify', 'extmerge')
-         ORDER BY rowid DESC
-         LIMIT ?`,
-      ).all(limit)
+      recentRows(db, "records", ["space", "key", "data"], limit)
     ), { expectedUserVersion: 1 })
     if (!passRes.ok) {
       passUnavailable = true
@@ -687,7 +679,10 @@ export function detectToolRefusals({
   const groups = new Map()
   // Track delivery_not_verified occurrences by taskId (and unmatched opencode.db pool) to dedupe across sources.
   const dnvByTask = new Map()
+  const seenCalls = new Set()
+  const deliveryKey = (event) => `${event.taskId}:${event.reason}`
   const unmatchedDnvByReason = new Map()
+  const knownDnvByReason = new Map()
 
   const addToGroup = (event) => {
     const groupKey = `${event.tool}|${event.code}|${event.reason}`
@@ -723,34 +718,39 @@ export function detectToolRefusals({
   }
 
   for (const event of opencodeEvents) {
+    if (event.callId && seenCalls.has(event.callId)) continue
+    if (event.callId) seenCalls.add(event.callId)
     const group = addToGroup(event)
     if (event.baseReason !== "delivery_not_verified") continue
     if (event.taskId) {
-      if (!dnvByTask.has(event.taskId)) dnvByTask.set(event.taskId, group)
-    } else {
-      const pool = unmatchedDnvByReason.get(event.reason) ?? []
-      pool.push(group)
-      unmatchedDnvByReason.set(event.reason, pool)
+      dnvByTask.set(deliveryKey(event), group)
+      dnvByTask.set(event.taskId, group)
     }
+    const byReason = event.taskId ? knownDnvByReason : unmatchedDnvByReason
+    const pool = byReason.get(event.reason) ?? []
+    pool.push(group)
+    byReason.set(event.reason, pool)
   }
 
-  for (const event of passEvents) {
-    if (event.baseReason === "delivery_not_verified" && event.taskId && dnvByTask.has(event.taskId)) {
-      touchGroup(dnvByTask.get(event.taskId), event)
-      continue
-    }
-    if (event.baseReason === "delivery_not_verified") {
-      const pool = unmatchedDnvByReason.get(event.reason)
-      if (pool && pool.length > 0) {
-        const matched = pool.shift()
-        touchGroup(matched, event)
-        if (event.taskId && !dnvByTask.has(event.taskId)) dnvByTask.set(event.taskId, matched)
-        continue
+  // Prefer specific notify reasons to generic extmerge echoes for the same task.
+  for (const generic of [false, true]) {
+    for (const event of passEvents) {
+      if (event.at > now || (event.reason === "delivery_not_verified") !== generic) continue
+      const key = deliveryKey(event)
+      const exact = dnvByTask.get(key) ?? (generic ? dnvByTask.get(event.taskId) : null)
+      if (exact) {
+        const pool = knownDnvByReason.get(exact.reason)
+        const index = pool?.indexOf(exact) ?? -1
+        if (index >= 0) pool.splice(index, 1)
       }
-    }
-    const group = addToGroup(event)
-    if (event.baseReason === "delivery_not_verified" && event.taskId) {
-      dnvByTask.set(event.taskId, group)
+      const matched = exact ?? unmatchedDnvByReason.get(event.reason)?.pop()
+        ?? (!event.taskId ? knownDnvByReason.get(event.reason)?.pop() : null)
+      if (matched) touchGroup(matched, event)
+      const group = matched ?? addToGroup(event)
+      if (event.taskId) {
+        dnvByTask.set(key, group)
+        dnvByTask.set(event.taskId, group)
+      }
     }
   }
 

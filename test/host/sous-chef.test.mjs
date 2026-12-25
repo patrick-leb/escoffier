@@ -318,6 +318,7 @@ test("sous-chef model override switches model for sous-* orders only and skips i
   const cleanup = await start(ctx, {
     pass, service, product, now: () => (clock.t += 10), kitchenHome: sb.kitchenHome,
     disableTimer: true, disableEventLoop: true,
+    opencodeDbPath: path.join(dir, "unused-opencode.db"),
     adminForge: async () => JSON.stringify({ permissions: { push: true } }),
   })
   t.after(async () => {
@@ -1035,7 +1036,7 @@ test("detectSubagentErrors counts recurring provider 4xx/5xx and step caps while
   assert.ok(invalidReq)
   assert.equal(invalidReq.count, 2, "assistant+idle pair for one turn must count as 1")
   assert.equal(invalidReq.sessionCount, 2)
-  assert.deepEqual(invalidReq.sampleSessionIds.sort(), ["s-coder-1", "s-coder-2"])
+  assert.deepEqual(invalidReq.sampleSessionIds.sort(), ["s-coder-1", "s-coder-2"].map((id) => sha256Hex(id).slice(0, 16)).sort())
   assert.doesNotMatch(JSON.stringify(invalidReq), /SECRET_BODY|sk-123456/)
 
   const rev503 = byKey.get("subagent_error:cook-reviewer:provider_error:provider.error:503")
@@ -1229,7 +1230,7 @@ test("detectToolRefusals detects pass_* refusals and schema errors, ignores read
   assert.ok(crossSource)
   assert.equal(crossSource.count, 2)
   assert.deepEqual(crossSource.sources, ["opencode.db", "pass.sqlite"])
-  assert.deepEqual(crossSource.sampleTaskIds.sort(), ["task-a", "task-b"])
+  assert.deepEqual(crossSource.sampleTaskIds.sort(), ["task-a", "task-b"].map((id) => sha256Hex(id).slice(0, 16)).sort())
 })
 
 test("detectToolRefusals handles missing/wrong-version DBs cleanly without blocking the other source", (t) => {
@@ -1404,4 +1405,62 @@ test("orderKitchenFixes resolves per-node sessionID via nodeBindingKey alongside
   assert.ok(fix)
   assert.match(fix.nodes[0].brief, new RegExp(taskId))
   assert.match(fix.nodes[0].brief, /OpenCode session ses_per_node_1/)
+})
+
+test("sensor budgets apply before filtering; oversized and malformed payloads are skipped without writes", (t) => {
+  const { file } = makeTempOpencodeDb(t, { populate(db) {
+    db.exec("INSERT INTO session_v2 VALUES ('s', 'parent', 'explore')")
+    const msg = db.prepare("INSERT INTO session_message VALUES (?, 's', 'assistant', 100, ?)")
+    const part = db.prepare("INSERT INTO session_part VALUES (?, 's', 'm', 'tool', 100, ?)")
+    for (const id of ["a", "b", "large", "bad", "noise"]) {
+      const padding = id === "large" ? "x".repeat(40000) : ""
+      const noise = id === "noise" ? "{}" : id === "bad" ? "{" : null
+      msg.run(id, noise ?? JSON.stringify({ padding, error: { status: 500, type: "PRIVATE_TOKEN" } }))
+      part.run(id, noise ?? JSON.stringify({ name: "pass_report", callID: `PRIVATE_TOKEN${id}`, padding,
+        state: { input: { taskId: `PRIVATE_TOKEN${id}` }, content: [{ text: JSON.stringify({ ok: false,
+          reason: "delivery_not_verified", reconcile: { reasons: ["repo-mismatch:PRIVATE_TOKEN"] } }) }] } }))
+    }
+  } })
+  const before = fs.readFileSync(file)
+  for (const detect of [detectSubagentErrors, detectToolRefusals]) {
+    const opts = { opencodeDbPath: file, now: 101, snap: { records: [] } }
+    assert.deepEqual(detect({ ...opts, maxRows: 4 }).findings, [])
+    const { findings } = detect({ ...opts, maxRows: 5 })
+    assert.deepEqual(findings.map((f) => f.count), [2])
+    assert.doesNotMatch(JSON.stringify(findings), /PRIVATE_TOKEN/)
+  }
+  assert.deepEqual(fs.readFileSync(file), before)
+})
+
+test("real exclusive locks and rowid-shadowing schemas fail closed for both sensors", (t) => {
+  const { file } = makeTempOpencodeDb(t)
+  const db = new DatabaseSync(file)
+  t.after(() => db.close())
+  db.exec("BEGIN EXCLUSIVE")
+  const opts = { opencodeDbPath: file }
+  assert.equal(detectSubagentErrors(opts).reason, "db_locked")
+  assert.equal(detectToolRefusals(opts).opencodeUnavailable, true)
+  db.exec("ROLLBACK; ALTER TABLE session_message ADD COLUMN _rowid_ TEXT; ALTER TABLE session_part ADD COLUMN _rowid_ TEXT")
+  assert.equal(detectSubagentErrors(opts).reason, "invalid_schema")
+  assert.equal(detectToolRefusals(opts).opencodeUnavailable, true)
+})
+
+test("Pass fallback counts distinct delivery reasons per task and ignores duplicate calls and runtime errors", (t) => {
+  const { file } = makeTempOpencodeDb(t, { populate(db) {
+    const part = db.prepare("INSERT INTO session_part VALUES (?, 's', 'm', 'tool', 100, ?)")
+    for (const id of ["a", "b"]) {
+      part.run(id, JSON.stringify({ name: "pass_report", callID: "shared", state: { input: { taskId: "t1" },
+        content: [{ text: JSON.stringify({ ok: false, reason: "delivery_not_verified", reconcile: { reasons: ["ci-failed"] } }) }] } }))
+      part.run(`err-${id}`, JSON.stringify({ name: "pass_dispatch", state: { status: "error", error: "network timeout" } }))
+    }
+  } })
+  const records = ["t1", "t2"].flatMap((taskId) => ["ci-failed", "missing-review-evidence"].map((label) => ({
+    space: "notify", data: { taskId, kind: "node_blocked", reason: `delivery_not_verified:${label}`, createdAt: 100 },
+  })))
+  const anonymous = { ...records[0].data, taskId: null }
+  assert.deepEqual(detectToolRefusals({ opencodeDbPath: file, now: 101, snap: { records: [{ space: "notify", data: anonymous }] } }).findings, [])
+  const result = detectToolRefusals({ opencodeDbPath: file, now: 101, snap: { records } })
+  assert.deepEqual(result.findings.map((f) => [f.reason, f.count]), [
+    ["delivery_not_verified:ci-failed", 2], ["delivery_not_verified:missing-review-evidence", 2],
+  ])
 })
