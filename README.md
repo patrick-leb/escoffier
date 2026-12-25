@@ -23,6 +23,7 @@ Escoffier is designed to answer three questions across projects: **Who owns this
 | Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
 | Let the kitchen repair itself, with a regression test each time | [Sous Chef](docs/sous-chef.md) |
 | Run opt-in deterministic GitHub backlog intake with atomic Pass handoff | [Backlog scheduler](docs/backlog-scheduler.md) |
+| Generate a read-only weekly Kitchen Scorecard digest | [Telemetry digest](docs/telemetry.md) |
 | Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
 | Register a local repo from Home Head Chef | [Conversational onboarding](docs/tools.md#register-a-project) |
 | Review provider access and merge gates | [Safety boundaries](docs/safety.md) |
