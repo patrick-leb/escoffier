@@ -28,9 +28,14 @@ export function backlogJob(order) {
   return /^jobId: ([^\s]+)$/m.exec(brief)?.[1] ?? null
 }
 
-export function runningHandoff(orders, job, latest, except = null) {
-  return orders.find(o => o.id !== except && (o.id === latest || backlogJob(o) === job) &&
+export function runningHandoffs(orders, job, latest, except = null) {
+  const latestIds = Array.isArray(latest) ? new Set(latest.filter(Boolean)) : new Set(latest ? [latest] : [])
+  return orders.filter(o => o.id !== except && (latestIds.has(o.id) || backlogJob(o) === job) &&
     o.nodes.some(n => n.state !== "done" && n.state !== "failed"))
+}
+
+export function runningHandoff(orders, job, latest, except = null) {
+  return runningHandoffs(orders, job, latest, except)[0]
 }
 
 // Admin orders have no worktree, so they never share slots with the work that does.

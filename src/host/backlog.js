@@ -1,4 +1,5 @@
 import { collectProfileOccupancy } from "./board.js"
+import { runningHandoffs } from "../pass/validate.js"
 import {
   FORGE_REPO_RE,
   GITHUB_SOURCE_RE,
@@ -994,7 +995,23 @@ export function buildBacklogStateData(baseData, activeOrders, emptyFields = {}) 
 function isOrderNodeLive(snap, entry) {
   const order = (snap.orders ?? []).find((o) => o.id === entry.orderId)
   const node = order?.nodes?.find((n) => n.id === (entry.nodeId ?? "n1"))
-  return Boolean(node && ((node.state !== "done" && node.state !== "failed") || node.held === true))
+  return Boolean(node && node.state !== "done" && node.state !== "failed")
+}
+
+function collectLiveBacklogOrders(snap, jobId, stateData) {
+  const activeOrders = readBacklogActiveOrders(stateData)
+  const liveById = new Map()
+  for (const entry of activeOrders) {
+    if (entry.state === "active" && isOrderNodeLive(snap, entry)) {
+      liveById.set(entry.orderId, { orderId: entry.orderId, source: entry.source ?? null })
+    }
+  }
+  for (const order of runningHandoffs(snap.orders ?? [], jobId, stateData?.orderId)) {
+    if (!liveById.has(order.id)) {
+      liveById.set(order.id, { orderId: order.id, source: order.nodes?.[0]?.source ?? null })
+    }
+  }
+  return [...liveById.values()]
 }
 
 function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard, effectiveMax = 1 }) {
@@ -1014,7 +1031,7 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
       source: pendingEntry.source ?? null,
     }
   }
-  const liveActive = activeOrders.filter((e) => e.state === "active" && isOrderNodeLive(snap, e))
+  const liveActive = collectLiveBacklogOrders(snap, job.id, stateRec?.data)
   if (liveActive.length >= effectiveMax) {
     const latest = liveActive[liveActive.length - 1]
     return {
@@ -1931,7 +1948,7 @@ export async function preflightBacklogJob({
   if (activeOrders.some((e) => e.state === "pending_submit")) {
     activeOrderClear = false
     blockers.push("pending_submit")
-  } else if (activeOrders.filter((e) => e.state === "active" && isOrderNodeLive(snap, e)).length >= effectiveMax) {
+  } else if (collectLiveBacklogOrders(snap, job.id, stateRec?.data).length >= effectiveMax) {
     activeOrderClear = false
     blockers.push("active_backlog_order")
   }

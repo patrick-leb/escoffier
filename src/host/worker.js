@@ -1749,7 +1749,7 @@ export function createWorker({
             missingOrder = true
             break
           }
-          if ((found.node.state === "done" || found.node.state === "failed") && !found.node.held) {
+          if (found.node.state === "done" || found.node.state === "failed") {
             pruned.push({ ...entry, finalStatus: found.node.state })
           } else {
             remaining.push(entry)
