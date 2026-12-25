@@ -1708,6 +1708,7 @@ export function createWorker({
       const recOutcome = reconciledByJobId.get(rec.key)
       if (recOutcome?.action === "deferred_live_task") {
         // Owning task is still live/leased/sent/uncertain; fail closed and keep lock active.
+        handledBacklogKeys.add(rec.key)
         continue
       }
       const backlogRec = findRecord(snap, "backlog", rec.key)
@@ -1756,7 +1757,11 @@ export function createWorker({
       if (!orderId) {
         // Promotion can precede settlement. Adopting now would invalidate the owner's jobrun CAS.
         const task = snap.tasks.find((t) => t.id === rec.data.taskId)
-        if (isTaskLiveOrUncertain(task)) continue
+        if (isTaskLiveOrUncertain(task)) {
+          // Pruning a released order would erase the fallback link if settlement fails.
+          handledBacklogKeys.add(rec.key)
+          continue
+        }
         if (
           backlogRec?.data?.lockTaskId &&
           backlogRec.data.lockTaskId === rec.data.taskId &&
