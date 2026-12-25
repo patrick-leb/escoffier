@@ -31,9 +31,11 @@ import { start } from "../../src/host/index.js"
 import { bindProviders } from "../../src/host/providers.js"
 import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { RailRpc } from "../../src/rail/rpc.js"
+import { projectRail } from "../../src/rail/projection.js"
 import { createWorker, nextDeadline } from "../../src/host/worker.js"
 import { formatNotificationText } from "../../src/host/notifications.js"
 import { executeRecoverAction } from "../../src/host/recover-tool.js"
+import { followThroughTick, MAX_AUTO_RECOVERS } from "../../src/host/supervisor.js"
 import {
   createDemoManifest,
   createFakeCtx,
@@ -591,6 +593,64 @@ test("persistent jobrun lock stays active across restart until terminal, indepen
   assert.equal(blRec.data.state, "done")
 })
 
+for (const replace of [false, true]) {
+  test(`restart after recovery limit: parked → ${replace ? "replaced" : "next backlog admission"}`, async t => {
+    const { pass, policy, manifest, sb, realRepo, dir } = await createPassFixture(t)
+    manifest.maxConcurrentWorktrees = 1
+    const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const now = () => NOW
+    const state = { policy, enabledAgents: {} }
+    const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308)] })
+    const deps = { disableTimer: true, enableSupervisors: true, jobHandlers: {
+      [JOB_ID]: args => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+    } }
+    const worker = ledger => createWorker({ workerId: ledger === pass ? "first" : "restart", ctx, pass: ledger, policy, state, now, kitchenHome: sb.kitchenHome, deps })
+    const run = (ledger, id) => ledger.apply({ type: "enqueue", id, now: NOW, taskId: `job:${id}`,
+      kind: "job", target: JOB_ID, payload: { runId: id }, due: NOW })
+    await run(pass, "first")
+    await worker(pass).tick()
+    const orderId = makeBacklogOrderId(JOB_ID, 1307)
+    const key = `${orderId}:n1`
+    const taskId = `dispatch:${key}`
+    assert.ok((await pass.apply({ type: "finish", id: "failed", now: NOW, taskId, state: "failed", result: {} })).ok)
+    assert.ok((await pass.apply({ type: "put", id: "limit", now: NOW, space: "followthrough", key, version: 0,
+      data: { orderId, nodeId: "n1", stationId: STATION_ID, lastTaskId: taskId, recovers: MAX_AUTO_RECOVERS } })).ok)
+    // Lose the process between committing the marker and checking the checkout.
+    const stopped = await followThroughTick({ ctx, pass, state, now, deps,
+      worker: { releaseNode: () => { throw new Error("restart") } }, report: (_, err) => assert.equal(err.message, "restart") })
+    assert.equal(stopped.recovered, 0)
+    const before = await pass.read()
+    const marker = before.records.find(r => r.space === "followthrough")
+    assert.equal(marker.data.parkReason, "max_auto_recovers_exceeded")
+    assert.equal(before.orders[0].nodes[0].held, true)
+    await pass.close()
+    const ledger = await openPass({ file: path.join(dir, "pass.sqlite"), profile: "home" })
+    try {
+      const next = replace ? "follow" : makeBacklogOrderId(JOB_ID, 1308)
+      if (replace) {
+        assert.ok((await ledger.apply({ type: "submit", id: "follow", now: NOW, order: {
+          id: next, replaces: [orderId], nodes: [{ id: "n1", station: STATION_ID, source: "direct:follow:n1", after: [], brief: "Follow up" }],
+        } })).ok)
+        assert.equal((await ledger.read()).orders.find(o => o.id === orderId).nodes[0].held, true)
+      } else await run(ledger, "next")
+      await worker(ledger).tick()
+      const after = await ledger.read()
+      const old = after.orders.find(o => o.id === orderId)
+      assert.equal(old.nodes[0].held, false)
+      assert.equal(old.replacedBy, replace ? next : undefined)
+      assert.equal(after.tasks.find(task => task.id === `dispatch:${next}:n1`)?.state, "sent")
+      assert.deepEqual(after.records.find(r => r.space === "followthrough" && r.key === key), marker)
+      assert.equal(after.records.some(r => r.space === "decision"), false)
+      if (replace) {
+        const rail = await projectRail({ pass: ledger, now: NOW, query: "*", evidence: new Map(), stations: [{ id: STATION_ID, capacity: 1 }] })
+        const card = rail.cards.find(c => c.id === orderId)
+        assert.equal(card.nodes[0].nodeStage, "replaced by follow")
+        assert.doesNotMatch(JSON.stringify(card), /Parked/)
+      }
+    } finally { await ledger.close() }
+  })
+}
+
 for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
     const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
@@ -784,6 +844,9 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
       assert.ok(note.data.reason)
       assert.equal(nextDeadline(snap, policy, NOW), NOW + 60_000)
       if (scenario === "dirty") {
+        assert.ok((await pass.apply({ type: "submit", id: "replace", now: NOW, order: {
+          id: "follow", replaces: [orderId], nodes: [{ id: "n1", station: STATION_ID, source: "direct:follow:n1", after: [], brief: "Follow up" }],
+        } })).ok)
         await pass.apply({
           type: "put", id: "unavailable", now: NOW, space: "notify", key: note.key, version: note.version,
           data: { ...note.data, status: "unavailable", updatedAt: NOW - 300_000, reason: "supervisor_not_ready" },

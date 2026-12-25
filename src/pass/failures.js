@@ -1,6 +1,10 @@
 // Only an explicit failed report can rule out both retry and investigation.
 export const NO_RETRY_REASONS = Object.freeze(["external", "already-explained"])
 
+// A successor ends order activity, not the obligation to preserve a held checkout.
+export const isSaveAssignment = event =>
+  event?.kind === "save_failed_worktree" && event.recipient === "supervisor"
+
 export function noRetryReason(task, delivery) {
   const reported = delivery?.outcome === "failed" ? delivery.noRetryReason : null
   const reason = reported ?? (task?.state === "failed" ? task.result?.noRetryReason : null)

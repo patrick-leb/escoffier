@@ -2,8 +2,9 @@ import { createHash, randomUUID } from "node:crypto"
 import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
+import { isSaveAssignment } from "./failures.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
-import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, runningHandoff, valid } from "./validate.js"
+import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoff, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -154,12 +155,31 @@ function reconcileQuestions(db, profile) {
     .run(`reconcile:${randomUUID()}`, "reconcile", now, createHash("sha256").update(receipt).digest("hex"), receipt).lastInsertRowid
 }
 
+function decisionOrders(db, data) {
+  if (data?.kind === "human_decision") return [data.orderId]
+  const {action, payload} = data?.proposal ?? {}
+  if (action === "dispatch_order" && Array.isArray(payload?.order?.replaces)) return payload.order.replaces
+  if (action === "answer_decision" && typeof payload?.decisionId === "string")
+    return [db.prepare("SELECT json_extract(data,'$.orderId') AS id FROM records WHERE space='decision' AND key=?")
+      .get(payload.decisionId)?.id]
+  if (["cancel_node", "retry_node", "dismiss_node"].includes(action)) return [payload?.orderId]
+  return []
+}
+
+function replaced(db, id) {
+  return typeof id === "string" && db.prepare("SELECT json_extract(body,'$.replacedBy') AS successor FROM orders WHERE id=?").get(id)?.successor
+}
+
 function put(db, {space, key, version, data, now, rev}) {
   if (rev != null && rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
   const old = db.prepare("SELECT version,data FROM records WHERE space=? AND key=?").get(space, key)
   if ((old?.version ?? 0) !== version) return fail("stale")
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
+  if (space === "decision" && decisionOrders(db, data).some(id => replaced(db, id)) ||
+      space === "dismissed" && replaced(db, key) ||
+      space === "notify" && data?.status === "sending" && !isSaveAssignment(data) && replaced(db, data.orderId))
+    return fail("stale")
   if (space === "decision" && data?.kind === "human_decision") {
     const {profile} = db.prepare("SELECT profile FROM metadata").get()
     if (!inDecisionProfile(data, profile)) return fail("conflict")
@@ -222,7 +242,7 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
     saveOrder(db, touchOrder(order, now))
     return ok(node)
   }
-  if (node.state !== "waiting") return fail("conflict")
+  if (order.replacedBy || node.state !== "waiting") return fail("conflict")
   const {station, source, brief, allow} = node
   const slots = new Set(occupied)
   for (const {nodes} of all) {
@@ -306,6 +326,7 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  if (order.replacedBy) return fail("conflict")
   const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(`dispatch:${attemptKey(orderId, node)}`)
   const task = row && decode(row)
   const bKey = nodeBindingKey(order, node) ?? bindingKey(node.station, orderId)
@@ -336,6 +357,7 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  if (order.replacedBy) return fail("conflict")
   // Do not supersede the attempt whose manager mutex may still need recovery.
   const retirement = db.prepare("SELECT data FROM records WHERE space='board-retire' AND key=?").get(attemptKey(orderId, node))
   if (retirement && JSON.parse(retirement.data).state === "preparing") return fail("conflict")
@@ -364,15 +386,46 @@ function execute(db, c) {
   switch (c.type) {
     case "submit": {
       if (conflictingHandoff(db, c.order)) return fail("conflict")
+      // A Sous Chef lookup can outlive the attempt that prompted it. Check
+      // that attempt under the same write lock as the new order.
+      if (c.ifTask) {
+        const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(c.ifTask.id)
+        const task = row && decode(row)
+        if (task?.kind !== "station" || task.state !== c.ifTask.state ||
+            replaced(db, task.payload.orderId) ||
+            db.prepare("SELECT 1 FROM records WHERE space='dismissed' AND key=?").get(task.payload.orderId))
+          return fail("stale")
+      }
+      const replaces = c.order.replaces ?? []
+      const all = replaces.length ? orders(db) : []
+      const error = replacementError(all, replaces)
+      if (error) return {ok: false, ...error}
       const order = {
         id: c.order.id,
+        ...(replaces.length ? {replaces} : {}),
         createdAt: c.now,
         updatedAt: c.now,
         nodes: c.order.nodes.map(n => ({...n, state: "waiting", held: false})),
       }
       const {changes} = db.prepare("INSERT INTO orders VALUES (?,?) ON CONFLICT(id) DO NOTHING")
         .run(order.id, JSON.stringify(order))
-      return changes ? ok(order) : fail("conflict")
+      if (!changes) return fail("conflict")
+      if (replaces.length) {
+        // Keep attempts, reports and holds intact. Only release may still
+        // change the old nodes; a successor's outcome never reopens them.
+        const ids = new Set(replaces)
+        for (const old of all) {
+          if (ids.has(old.id)) saveOrder(db, touchOrder({...old, replacedBy: order.id}, c.now))
+        }
+        const pending = db.prepare("SELECT key,data FROM records WHERE space='decision' AND json_extract(data,'$.status')='pending'").all()
+        const {profile} = db.prepare("SELECT profile FROM metadata").get()
+        for (const row of pending) {
+          const data = JSON.parse(row.data)
+          if (inDecisionProfile(data, profile) && decisionOrders(db, data).some(id => ids.has(id)))
+            supersede(db, {key: row.key, data}, "order_replaced", c.now)
+        }
+      }
+      return ok(order)
     }
     case "reserve":
     case "release": return admission(db, c)

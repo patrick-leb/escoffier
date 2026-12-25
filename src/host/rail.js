@@ -679,7 +679,8 @@ export function sanitizeSnapshotOutput(raw) {
 
   const cards = []
   for (const card of raw.cards) {
-    const { startedAt, holdReason: rawCardHoldReason, ...cardRest } = isPlainObject(card) ? card : {}
+    const { startedAt, replacedBy, holdReason: rawCardHoldReason, ...cardRest } = isPlainObject(card) ? card : {}
+    if (replacedBy !== undefined && !isSafeId(replacedBy)) return { ok: false, reason: "invalid_output_replaced_by" }
     if (!hasExactKeys(cardRest, CARD_KEYS)) {
       return { ok: false, reason: "invalid_output_card_shape" }
     }
@@ -763,6 +764,7 @@ export function sanitizeSnapshotOutput(raw) {
       id: card.id,
       column: card.column,
       stage: card.stage,
+      ...(replacedBy ? { replacedBy } : {}),
       stations: [...card.stations],
       agent: showAgent ? card.agent : null,
       createdAt: card.createdAt,
@@ -887,7 +889,7 @@ export function sanitizeSnapshotOutput(raw) {
 }
 
 /** All entries of one station board, found by ticket or by the source they work on. */
-function indexBoard(board, reg, ticketSources, profile) {
+export function indexBoard(board, reg, ticketSources, profile) {
   const byKey = new Map()
   const add = (ticket, entry, active) => {
     if (!isPlainObject(entry) || typeof ticket !== "string") return
@@ -902,7 +904,7 @@ function indexBoard(board, reg, ticketSources, profile) {
 }
 
 /** The entry for this attempt: a closed one must be newer than the attempt and no newer than the order. */
-function findBoardEntry(index, order, node, since) {
+export function findBoardEntry(index, order, node, since) {
   const found = index.get(isBuildSource(node.source) ? `ticket:${buildTicket(order.id, node.id)}` : node.source) ?? []
   if (node.held) {
     const live = found.find((f) => f.active)
@@ -992,7 +994,7 @@ export async function collectRailEvidence({
       const issue = githubIssue({
         forge,
         repo,
-        issue: board?.issue,
+        issue: node.issue ?? board?.issue,
         issueUrl: board?.issueUrl,
         ticket: board?.ticket,
         source: node.source,

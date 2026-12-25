@@ -32,6 +32,10 @@ export function briefing(snapshot, now) {
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
   const dismissals = new Map(records.filter(r => r.space === "dismissed").map(r => [r.key,r.data]))
   for (const order of list(snapshot?.orders)) {
+    if (order.replacedBy) {
+      if (list(order.nodes).length) lines.push(`${id(order.id)} replaced by ${id(order.replacedBy)}`)
+      continue
+    }
     const dismissed = isDismissed({id:order.id,nodes:list(order.nodes)},dismissals.get(order.id))
     for (const node of list(order.nodes)) {
       const entry = group(node.station)

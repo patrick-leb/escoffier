@@ -63,7 +63,7 @@ async function findProblems({ ctx, snap, policy, kitchenHome, at }) {
   const record = (space, key) => snap.records.find((r) => r.space === space && r.key === key)?.data
   await Promise.all(snap.tasks.map(async (task) => {
     const order = task.kind === "station" ? orders.get(task.payload?.orderId) : null
-    if (!order || record("dismissed", order.id)) return
+    if (!order || order.replacedBy || record("dismissed", order.id)) return
     if (noRetryReason(task, record("delivery", task.id))) return
     // An order also changes when its slot is freed, so the time of the report comes first.
     const quietFor = at - (record("delivery", task.id)?.reportedAt ?? order.updatedAt)
@@ -160,7 +160,7 @@ export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, de
   }
 
   const fixes = snap.orders.filter((o) => isSousOrder(o.id))
-  if (fixes.some((o) => o.nodes.some((n) => !TERMINAL_OUTCOMES.has(n.state)))) return { ordered: null, reason: "fix_running" }
+  if (fixes.some((o) => !o.replacedBy && o.nodes.some((n) => !TERMINAL_OUTCOMES.has(n.state)))) return { ordered: null, reason: "fix_running" }
   if (fixes.filter((o) => at - o.createdAt < LOOK_BACK_MS).length >= MAX_FIXES_PER_DAY) return { ordered: null, reason: "daily_limit" }
 
   const known = new Set(fixes.map((o) => o.id))
@@ -180,7 +180,10 @@ export async function orderKitchenFixes({ ctx, pass, state, now, kitchenHome, de
   }, policy)
   if (!checked.ok) return { ordered: null, reason: checked.reason }
 
-  const submitted = await pass.apply({ type: "submit", id: `submit:${id}`, now: at, order: checked.order })
+  const submitted = await pass.apply({
+    type: "submit", id: `submit:${id}`, now: at, order: checked.order,
+    ...(problem.task ? { ifTask: { id: problem.task.id, state: problem.task.state } } : {}),
+  })
   if (!submitted.ok) return { ordered: null, reason: submitted.code }
 
   // Landing before origin: an order with an origin and no landing rule is never landed.

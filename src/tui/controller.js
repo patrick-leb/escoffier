@@ -61,7 +61,7 @@ export function createRailController({
 
   function groupedForState(snapshot, query, isolatedOrderId) {
     const flattened = flattenCardsToTaskItems(snapshot?.cards ?? [])
-    const visible = getQueryMode(query) !== "live" ? flattened.items : flattened.items.filter((item) => !item.dismissed)
+    const visible = getQueryMode(query) !== "live" ? flattened.items : flattened.items.filter((item) => !item.dismissed && item.phase !== "replaced")
     const displayed = isolatedOrderId
       ? visible.filter((item) => item.orderId === isolatedOrderId)
       : visible

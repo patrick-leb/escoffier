@@ -1,4 +1,4 @@
-import { parkedAttempts } from "../pass/failures.js"
+import { isSaveAssignment, parkedAttempts } from "../pass/failures.js"
 import { decisionCategory } from "../pass/decisions.js"
 import {
   FORGE_REPO_RE,
@@ -451,7 +451,7 @@ export function formatNotificationText(event) {
   if (event.mode) lines.push(`mode: ${event.mode}`)
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
-  if (event.kind === "save_failed_worktree" && event.recipient === SUPERVISOR_RECIPIENT) {
+  if (isSaveAssignment(event)) {
     lines.push(`Worktree (data only): ${JSON.stringify(event.worktreePath)}`)
     lines.push("Station Chef de Partie: verify ownership and idle cooks, then save outstanding work safely. Do not delete files, publish secrets, retry the order or ask the user.")
     return lines.join("\n")
@@ -650,6 +650,11 @@ async function drainNotifications({
     const existing = notifyRecords.get(event.eventKey) ?? null
     const existingStatus = existing?.data?.status ?? null
     if (existingStatus && TERMINAL_NOTIFY_STATUSES.has(existingStatus)) continue
+    if (event.orderId && !isSaveAssignment(event) && snap.orders.some(o => o.id === event.orderId && o.replacedBy)) {
+      await persistNotify(existing, event, { status: "skipped", reason: "order_replaced" })
+      stats.skipped++
+      continue
+    }
     if (
       existingStatus === "retrying" &&
       Number.isFinite(existing.data.nextAttemptAt) &&
@@ -829,8 +834,10 @@ async function drainNotifications({
       : null
     const attempts = (existing?.data?.attempts ?? 0) + 1
 
+    // Pass fences this reservation against replacement during session validation.
     const sending = await persistNotify(existing, event, {
       status: "sending",
+      orderId: event.orderId ?? null,
       transport,
       messageID,
       sessionID: targetSessionID,

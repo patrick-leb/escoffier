@@ -3,7 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
-import { HEAD_AGENT_ID, STATION_AGENT_ID, supervisorBindingKey } from "../../src/host/constants.js"
+import { HEAD_AGENT_ID, STATION_AGENT_ID, digestObject, supervisorBindingKey } from "../../src/host/constants.js"
 import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "../../src/host/compaction.js"
 import { start } from "../../src/host/index.js"
 import {
@@ -70,7 +70,7 @@ function attachSynthetic(ctx) {
   return synthetics
 }
 
-async function setupKitchen(t, { limit = 2, deps = {} } = {}) {
+async function setupKitchen(t, { limit = 2, deps = {}, catalog = [] } = {}) {
   const sb = makeTempSandbox("escoffier-supervisor-")
   const repo = path.join(fs.realpathSync(sb.base), "demo")
   fs.mkdirSync(repo, { recursive: true })
@@ -94,7 +94,7 @@ async function setupKitchen(t, { limit = 2, deps = {} } = {}) {
       },
     ],
     jobs: [],
-    catalog: [],
+    catalog,
     jiraReadTools: [],
     slack: { enabled: false, team: null, channels: [] },
   })
@@ -511,6 +511,73 @@ async function dismissedKitchen(t, { legacy = false } = {}) {
   }
   return { ...k, step, fail, retry: async () => { await recover("retry"); await k.tick() } }
 }
+
+test("follow-up planning freezes predecessors, warns on local issues and rechecks every node at dispatch", async t => {
+  const k = await setupKitchen(t, {
+    catalog: [{ product: "Shop", area: "cart", station: "demo", requires: [] }],
+    deps: { verifyClaim: async () => assert.fail("planning must not call a provider") },
+  })
+  const head = { agent: HEAD_AGENT_ID, sessionID: await k.createHeadSession() }
+  const invoke = (tool, args) => k.invoke(tool, args, head)
+  const apply = async (type, fields) => {
+    const result = await k.pass.apply({ type, now: k.now(), id: `op:${k.now()}`, ...fields })
+    assert.ok(result.ok, JSON.stringify(result))
+    return result.value
+  }
+  const first = { id: "a", station: "demo", source: "github:example/demo#7", after: [], brief: "Fix" }
+  const second = { ...first, id: "b", source: "direct:old:b" }
+  await apply("submit", { order: { id: "old", nodes: [first, second] } })
+  const fail = async nodeId => {
+    await apply("reserve", { orderId: "old", nodeId, limit: 2, occupied: [] })
+    const task = await apply("lease", { kind: "station", target: "demo", worker: "w", ttl: 60000 })
+    await apply("settle", { taskId: task.id, state: "failed", fence: task.fence, due: null, result: null })
+  }
+  await fail("a")
+  const route = { product: "Shop", areas: ["cart"], mode: "build", orderId: "next", brief: "See github:example/demo#7" }
+  for (const replaces of ["old", [1], ["old", "old"], ["next"], ["bad id"], null]) {
+    assert.equal((await invoke("pass_plan", { ...route, replaces })).reason, "invalid_replaces")
+  }
+  assert.equal((await invoke("pass_plan", { ...route, replaces: ["absent"] })).reason, "unknown_predecessor")
+  assert.deepEqual((await invoke("pass_plan", route)).warnings, [])
+  const args = { ...route, issue: 7, replaces: ["old"] }
+  const plan = await invoke("pass_plan", args)
+  assert.deepEqual(plan.replaces, ["old"])
+  assert.equal(plan.warnings[0].dismissed, false)
+  const frozen = (await k.pass.read()).records.find(r => r.key === plan.proposalId).data.proposal
+  assert.equal(digestObject(frozen), plan.digest)
+  assert.deepEqual(frozen.payload.order.replaces, ["old"])
+  delete frozen.payload.order.replaces
+  assert.notEqual(digestObject(frozen), plan.digest)
+  await apply("reserve", { orderId: "old", nodeId: "b", limit: 2, occupied: [] })
+  for (const refusal of [
+    await invoke("pass_plan", args),
+    await invoke("pass_dispatch", { proposalId: plan.proposalId }),
+  ]) {
+    assert.equal(refusal.reason, "predecessor_running")
+    assert.equal(refusal.nodeId, "b")
+    assert.match(refusal.nextAction, /old/)
+  }
+  assert.equal((await k.pass.read()).orders.length, 1)
+  const task = await apply("lease", { kind: "station", target: "demo", worker: "w", ttl: 60000 })
+  await apply("settle", { taskId: task.id, state: "failed", fence: task.fence, due: null, result: null })
+  await apply("put", { space: "dismissed", key: "old", version: 0, data: {
+    taskIds: ["dispatch:old:a", "dispatch:old:b"], reason: "wait for upstream",
+  } })
+  const explicit = await invoke("pass_plan", { order: { id: "follow", nodes: [first] }, replaces: ["old"] })
+  assert.equal(explicit.warnings[0].dismissed, true)
+  assert.equal(explicit.warnings[0].dismissalReason, "wait for upstream")
+  const sent = await invoke("pass_dispatch", { proposalId: explicit.proposalId })
+  assert.deepEqual(sent.replaces, ["old"])
+  const status = await invoke("pass_status", { orderId: "old" })
+  assert.equal(status.orders[0].replacedBy, "follow")
+  assert.equal(status.orders[0].nodes[0].held, true)
+  const target = { orderId: "old", nodeId: "a", reason: "late" }
+  assert.equal((await invoke("pass_recover", { ...target, action: "retry" })).reason, "order_replaced")
+  assert.equal((await escalateDecision({ ...k, ...target })).reason, "order_replaced")
+  await apply("put", { space: FOLLOW_THROUGH_SPACE, key: "old:a", version: 0, data: { ...target, nextActionAt: k.now() } })
+  assert.equal(nextFollowThroughDeadline(await k.pass.read(), k.now()), null)
+  assert.deepEqual((await followThroughTick({ ...k, deps: {} })).actions, [])
+})
 
 test("follow-through leaves dismissed failures quiet without a later attempt", async t => {
   const k = await dismissedKitchen(t)
@@ -1272,6 +1339,12 @@ test("pass_escalate accepts structured question and options (putting recommended
   const toolRes = JSON.parse(toolResRaw.content)
   assert.equal(toolRes.ok, true)
 
+  await drainHeadNotifications(k)
+  const notice = k.synthetics.find(s => s.sessionID === head && s.metadata.kind === "human_decision")
+  assert.equal(notice.resume, true)
+  assert.match(notice.text, /category: product-purpose/)
+  assert.match(notice.text, /native question tool/)
+
   const statusRes = await k.invoke("pass_status", {}, { agent: HEAD_AGENT_ID, sessionID: head })
   const dec = statusRes.pendingDecisions.find((d) => d.id === toolRes.decisionId)
   assert.ok(dec)
@@ -1760,12 +1833,17 @@ test("startup retires only supervisor recovery limits for this attempt; legacy q
   const db = new DatabaseSync(file)
   try {
     db.exec("UPDATE records SET data=json_remove(data,'$.category') WHERE space='decision' AND json_extract(data,'$.kind')='human_decision'")
+    const legacyId = "esc-65fb696a07a6e718"
+    db.prepare("UPDATE records SET key=?, data=json_set(data,'$.proposal.proposalId',?) WHERE space='decision' AND key=?")
+      .run(legacyId, legacyId, ids.auto)
+    ids.auto = legacyId
   } finally { db.close() }
   const reopen = async () => (await openPass({ file, profile: "home" })).close()
   await reopen()
   const before = await k.pass.read()
   await reopen()
   assert.deepEqual(await k.pass.read(), before)
+  assert.equal(before.records.find(r => r.space === "followthrough" && r.key === "legacy:auto").data.parkReason, "max_auto_recovers_exceeded")
   assert.equal((await k.invoke("pass_recover", { action: "answer", decisionId: ids.auto, answer: "retry" }, head)).reason, "decision_superseded")
   const status = await k.invoke("pass_status", {}, head)
   assert.deepEqual(status.pendingDecisions.map(d => [d.id, d.category]), [[ids.manual, "uncategorized"]])

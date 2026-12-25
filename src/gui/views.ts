@@ -164,7 +164,7 @@ export type BadgeTone = "neutral" | "accent" | "subtle" | "warning" | "danger" |
 
 export function stageBadgeVariant(stage: string, column: RailColumn): BadgeTone {
   const s = stage.toLowerCase()
-  if (s.includes("cancel") || s.includes("dismiss")) return "neutral"
+  if (s.includes("cancel") || s.includes("dismiss") || s.includes("replaced")) return "neutral"
   if (s.includes("fail") || s.includes("error") || s.includes("block") || s.includes("reject")) {
     return "danger"
   }
@@ -232,7 +232,7 @@ export function renderSidebarSummary(input: SidebarViewInput): any {
   const flattened = snapshot ? flattenCardsToTaskItems(snapshot.cards) : null
   const sidebarItems = flattened
     ? mode === "live"
-      ? flattened.items.filter((item) => !item.dismissed)
+      ? flattened.items.filter((item) => !item.dismissed && item.phase !== "replaced")
       : flattened.items
     : []
   const sidebarCounts = snapshot
@@ -1002,7 +1002,7 @@ function buildOrderListSubtitle(
   quietState: string | null,
   settings: RailSettings,
 ): string {
-  if (tasks.length === 0) return card.stage
+  if (card.replacedBy || tasks.length === 0) return card.stage
   if (tasks.length === 1) {
     const task = tasks[0]
     const stageText = phaseDisplayLabel(task.phase, task.stage)
@@ -1044,7 +1044,7 @@ function groupTasksToOrders(
 ): OrderViewModel[] {
   const tasksByOrder = new Map<string, RailTaskItem[]>()
   for (const item of flattenedItems) {
-    if (mode === "live" && item.dismissed) continue
+    if (mode === "live" && (item.dismissed || item.phase === "replaced")) continue
     const list = tasksByOrder.get(item.orderId)
     if (list) list.push(item)
     else tasksByOrder.set(item.orderId, [item])
@@ -1109,7 +1109,7 @@ function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSett
   }
   return ui.icon("circle-check", {
     size: 12,
-    color: order.card.stage === "dismissed" || order.card.stage === "cancelled" ? "icon-weak" : "status-success",
+    color: order.card.replacedBy || order.card.stage === "dismissed" || order.card.stage === "cancelled" ? "icon-weak" : "status-success",
   })
 }
 
@@ -1411,7 +1411,7 @@ function renderPrControl(input: PanelViewInput, key: string, progress: RailProgr
 
 function renderTaskMarker(ui: any, item: RailTaskItem): any {
   if (item.lane === "served") {
-    return ui.icon("circle-check", { size: 14, color: item.dismissed ? "icon-weak" : "status-success" })
+    return ui.icon("circle-check", { size: 14, color: item.dismissed || item.phase === "replaced" ? "icon-weak" : "status-success" })
   }
   if (item.blocked) {
     return ui.icon("circle-x", { size: 14, color: "status-danger" })
@@ -1441,7 +1441,7 @@ function renderInspector(
   const subtitleParts: string[] = [order.stageLabel]
   if (card.stations.length > 0) subtitleParts.push(card.stations.join(", "))
   if (settings.showAgent && card.agent) subtitleParts.push(card.agent)
-  if (tasks.length > 1) {
+  if (tasks.length > 1 && !card.replacedBy) {
     const blockedSuffix = summary.blocked > 0 ? ` · ${summary.blocked} blocked` : ""
     subtitleParts.push(`${summary.done} of ${summary.total} tasks done${blockedSuffix}`)
   }

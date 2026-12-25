@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto"
-import { terminalResult } from "../pass/failures.js"
+import { isSaveAssignment, terminalResult } from "../pass/failures.js"
 import {
   DEFAULT_LEASE_TTL_MS,
   JIRA_SOURCE_RE,
@@ -146,7 +146,8 @@ export function nextDeadline(snap, policy, at) {
         (policy.isHeadLocation && policy.stationsById?.has(rec.data.stationId)))) {
       consider(at + 60_000)
     }
-    if (rec.space === "notify" && rec.data?.status === "retrying") {
+    if (rec.space === "notify" && rec.data?.status === "retrying" &&
+        (isSaveAssignment(rec.data) || !orders.get(rec.data.orderId)?.replacedBy)) {
       const nextAt = rec.data.nextAttemptAt
       if (Number.isFinite(nextAt) && nextAt > at) consider(nextAt)
     }
@@ -237,6 +238,7 @@ export function createWorker({
     const blocked = []
 
     for (const order of snap.orders) {
+      if (order.replacedBy) continue
       for (const node of order.nodes) {
         if (node.state !== "waiting") continue
         if (!arePredecessorsDone(order, node)) continue
