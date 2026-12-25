@@ -1,4 +1,4 @@
-import { attemptKey, plainText, pullRequest } from "../rail/progress.js"
+import { attemptKey, githubIssue, plainText, pullRequest } from "../rail/progress.js"
 import { bindingKey } from "../pass/validate.js"
 import { readBoardReadOnly, resolveBoardTicketSource } from "./board.js"
 import { onRailChanged } from "./worker.js"
@@ -984,9 +984,18 @@ export async function collectRailEvidence({
         pr: ref?.number ?? board?.pr,
         prUrl: board?.prUrl,
       })
+      const issue = githubIssue({
+        forge,
+        repo,
+        issue: board?.issue,
+        issueUrl: board?.issueUrl,
+        ticket: board?.ticket,
+        source: node.source,
+      })
       const entry = {
         board,
         pr,
+        issue,
         activity: null,
         ...(isAdminSource(node.source) ? { admin: Object.values(record("admin", `${order.id}:${node.id}`)?.items ?? {}) } : {}),
         ...(manifest?.landing !== undefined ? { landing: manifest.landing ?? null } : {}),

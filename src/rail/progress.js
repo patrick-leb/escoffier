@@ -87,6 +87,48 @@ export function pullRequest({ forge, repo, pr, prUrl }) {
   return { number: Number(digits), url: base && (forge === "github" || claimed) ? base + digits : null }
 }
 
+const SAFE_REPO_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
+const GITHUB_ISSUE_SOURCE_RE = /^github:([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+)#([1-9]\d{0,8})$/
+
+function isSafeGitHubRepo(repo) {
+  if (typeof repo !== "string") return false
+  const parts = repo.split("/")
+  if (parts.length !== 2) return false
+  return parts.every((part) => part !== "." && part !== ".." && SAFE_REPO_SEGMENT_RE.test(part))
+}
+
+// The link is always built here from a validated GitHub repository. Links written by an agent are only matched.
+export function githubIssue({ forge, repo, issue, issueUrl, ticket, source } = {}) {
+  const sourceMatch = typeof source === "string" ? GITHUB_ISSUE_SOURCE_RE.exec(source) : null
+  if (forge !== "github" && !(sourceMatch && !repo)) return null
+
+  const candidateRepo = repo || sourceMatch?.[1]
+  if (!isSafeGitHubRepo(candidateRepo)) return null
+  const lowerRepo = candidateRepo.toLowerCase()
+  const base = `https://github.com/${lowerRepo}/issues/`
+
+  const claimedUrl =
+    typeof issueUrl === "string" && issueUrl.toLowerCase().startsWith(base)
+      ? /^([1-9]\d{0,8})\/?$/.exec(issueUrl.slice(base.length))?.[1]
+      : null
+  const issueDigits =
+    typeof issue === "string" || typeof issue === "number"
+      ? /^#?([1-9]\d{0,8})$/.exec(String(issue))?.[1]
+      : null
+  const sourceDigits =
+    sourceMatch && sourceMatch[1].toLowerCase() === lowerRepo
+      ? sourceMatch[2]
+      : null
+  const ticketDigits =
+    forge === "github" && repo && (typeof ticket === "string" || typeof ticket === "number")
+      ? /^(?:gh-)?([1-9]\d{0,8})$/i.exec(String(ticket))?.[1]
+      : null
+
+  const digits = issueDigits ?? claimedUrl ?? sourceDigits ?? ticketDigits
+  if (!digits) return null
+  return { label: `Issue #${digits}`, url: `${base}${digits}` }
+}
+
 function reached({ report, admin, started, state, board, outcome, pr }) {
   const finished = state === "done" || state === "held"
   if (report || admin) return { step: finished ? REPORT_STEPS.length : started ? 1 : 0 }
@@ -128,7 +170,7 @@ function adminResults(items) {
  * @param summary the cook's report, or the recorded reason why the work stopped
  * @param board the station board entry, `outcome` the last delivery report, `cook` the cook's own steps
  */
-export function projectProgress({ report, admin = null, build, started, state, quiet, summary, board, outcome, pr, cook, activity, prState, landing }) {
+export function projectProgress({ report, admin = null, build, started, state, quiet, summary, board, outcome, pr, issue = null, cook, activity, prState, landing }) {
   const at = reached({ report, admin, started, state, board, outcome, pr })
   const delivered = at.step >= (report || admin ? REPORT_STEPS.length : BUILD_STEPS.length + 1)
   const finalLabel = report
@@ -147,6 +189,7 @@ export function projectProgress({ report, admin = null, build, started, state, q
                 ? "Ready for you to merge"
                 : "Delivered"
   const github = admin && adminResults(admin)
+  const issueLinks = !admin && issue?.url && issue?.label ? [issue] : null
   const labels = admin ? ADMIN_STEPS : report ? [...REPORT_STEPS.slice(0, -1), finalLabel] : [...BUILD_STEPS, finalLabel]
   const running = state === "sent" || state === "leased"
   const stopped = state === "failed" || state === "cancelled" || state === "uncertain" || (running && at.stopped === true)
@@ -208,7 +251,7 @@ export function projectProgress({ report, admin = null, build, started, state, q
     ].filter(Boolean),
     title: plainText(board?.title, 120) || null,
     pr,
-    ...(github ? { links: github.links } : {}),
+    ...(github ? { links: github.links } : issueLinks ? { links: issueLinks } : {}),
     ...(prState !== undefined ? { prState } : {}),
     activity: state === "sent" ? activity ?? { state: "unknown", count: 0, lastAt: null, agents: [] } : null,
   }

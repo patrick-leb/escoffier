@@ -208,3 +208,39 @@ test("pass_progress takes a plan only from the cook of a running task and The Ra
     sb.cleanup()
   }
 })
+
+test("collectRailEvidence extracts pr and issue links from active and escalated board entries", async () => {
+  const activeOrder = order("o1")
+  const escalatedOrder = order("o2")
+  const found = await collect({
+    orders: [activeOrder, escalatedOrder],
+    tasks: [sent("dispatch:o1:n1"), sent("dispatch:o2:n1")],
+    readBoard: () => ({
+      ok: true,
+      board: {
+        active: {
+          "o1-n1": { state: "PR_OPEN", pr: "11", issue: "#42" },
+          "o2-n1": { state: "ESCALATED", issueUrl: "https://github.com/example/demo/issues/99", prUrl: "https://github.com/example/demo/pull/12" },
+        },
+        history: [],
+      },
+    }),
+  })
+  assert.deepEqual(found.get("dispatch:o1:n1").pr, { number: 11, url: "https://github.com/example/demo/pull/11" })
+  assert.deepEqual(found.get("dispatch:o1:n1").issue, { label: "Issue #42", url: "https://github.com/example/demo/issues/42" })
+  assert.deepEqual(found.get("dispatch:o2:n1").pr, { number: 12, url: "https://github.com/example/demo/pull/12" })
+  assert.deepEqual(found.get("dispatch:o2:n1").issue, { label: "Issue #99", url: "https://github.com/example/demo/issues/99" })
+
+  // Missing or spoofed issue fields fall back to null without affecting other fields.
+  const partial = await collect({
+    readBoard: () => ({
+      ok: true,
+      board: {
+        active: { "o1-n1": { state: "CODING", issueUrl: "https://github.com/other/repo/issues/99" } },
+        history: [],
+      },
+    }),
+  })
+  assert.equal(partial.get(TASK).issue, null)
+  assert.equal(partial.get(TASK).pr, null)
+})

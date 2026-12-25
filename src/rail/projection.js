@@ -59,6 +59,15 @@ function isReliableTimestamp(value) {
   return Number.isSafeInteger(value) && value >= 0
 }
 
+export function isPendingDecisionExpired(data, nowMs) {
+  if (!isPlainObject(data)) return false
+  if (isPlainObject(data.proposal) && data.kind !== "human_decision") {
+    // Pending approval proposals require a reliable future expiresAt timestamp.
+    return !isReliableTimestamp(data.proposal.expiresAt) || nowMs >= data.proposal.expiresAt
+  }
+  return isReliableTimestamp(data.expiresAt) && nowMs >= data.expiresAt
+}
+
 function isSecretLike(value) {
   SECRET_TOKEN_RE.lastIndex = 0
   SECRET_ASSIGN_RE.lastIndex = 0
@@ -146,7 +155,7 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
     if (!isPlainObject(record) || record.space !== "decision" || !isPlainObject(record.data)) continue
     const data = record.data
     if (data.kind !== "human_decision" || data.status !== "pending") continue
-    if (isReliableTimestamp(data.expiresAt) && now >= data.expiresAt) continue
+    if (isPendingDecisionExpired(data, now)) continue
     if (profile !== null && typeof data.profile === "string" && data.profile !== profile) continue
 
     const id = typeof record.key === "string" && SAFE_DECISION_ID_RE.test(record.key) ? record.key : null
@@ -361,11 +370,12 @@ function collectPendingDecisions(records, now) {
   for (const record of records) {
     if (!isPlainObject(record) || record.space !== "decision" || !isPlainObject(record.data)) continue
     if (record.data.status !== "pending") continue
+    if (record.data.kind === "human_decision") continue
     const proposal = record.data.proposal
     if (!isPlainObject(proposal)) continue
 
     // Require a reliable future expiration timestamp on pending proposals.
-    if (!isReliableTimestamp(proposal.expiresAt) || now >= proposal.expiresAt) continue
+    if (isPendingDecisionExpired(record.data, now)) continue
 
     const payload = proposal.payload
     if (!isPlainObject(payload)) continue
@@ -460,7 +470,7 @@ function projectNodeState(node, task) {
 
 function nodeProgress(order, node, state, task, news) {
   const id = taskIdOf(order, node)
-  const { admin = null, board = null, pr = null, prState, landing, activity = null } = news.evidence.get(id) ?? {}
+  const { admin = null, board = null, pr = null, issue = null, prState, landing, activity = null } = news.evidence.get(id) ?? {}
   const label = state === "sent" ? runningLabel(lastNewsAt(order, node, news), news.asOf) : "running"
   const delivery = news.deliveries.get(id)
   const result = task?.result
@@ -478,6 +488,7 @@ function nodeProgress(order, node, state, task, news) {
     summary,
     outcome: delivery?.outcome,
     pr,
+    issue,
     ...(prState !== undefined ? { prState } : {}),
     ...(landing !== undefined ? { landing } : {}),
     cook: parseCookSteps(news.reported.get(id)?.steps),

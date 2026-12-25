@@ -1009,7 +1009,7 @@ function buildOrderListSubtitle(
     if (settings.highlightApprovals && card.needsApproval) return `Approval · ${stageText}`
     if (quietState) return quietState
     if (task.progress?.pr) return formatPrStatusLabel(task.progress.pr, task.progress.prState)
-    if (task.progress?.links && task.progress.links.length > 0) {
+    if (isAdminTask(task) && task.progress?.links && task.progress.links.length > 0) {
       return `Admin · ${task.progress.links.length} ${task.progress.links.length === 1 ? "item" : "items"}`
     }
     if (task.lane === "served" && task.phase === "report-delivered") return "Report delivered"
@@ -1113,7 +1113,52 @@ function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSett
   })
 }
 
-function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: string): any {
+const isSafeForgeUrl = (url: unknown): url is string =>
+  typeof url === "string" &&
+  url.length <= 300 &&
+  /^https:\/\/(github|gitlab)\.com\/[^\s\u0000-\u001f]+$/.test(url)
+
+const isAdminTask = (task: RailTaskItem): boolean =>
+  Boolean(task.progress?.facts?.some((f) => f.startsWith("Admin order")))
+
+function collectUniqueTaskLinks(task: RailTaskItem): { label: string; url: string }[] {
+  if (isAdminTask(task)) return []
+  const seen = new Set<string>()
+  const out: { label: string; url: string }[] = []
+  for (const link of task.progress?.links ?? []) {
+    if (!link.label || !isSafeForgeUrl(link.url) || seen.has(link.url)) continue
+    seen.add(link.url)
+    out.push(link)
+  }
+  return out
+}
+
+function collectOrderGitHubLinks(tasks: RailTaskItem[]): { label: string; url: string }[] {
+  const seen = new Set<string>()
+  const out: { label: string; url: string }[] = []
+  const add = (label: string, url: string | null | undefined) => {
+    if (!label || !isSafeForgeUrl(url) || seen.has(url)) return
+    seen.add(url)
+    out.push({ label, url })
+  }
+  for (const task of tasks) {
+    if (isAdminTask(task)) continue
+    const pr = task.progress?.pr
+    if (pr?.url) add(formatPrStatusLabel(pr, task.progress?.prState), pr.url)
+    for (const link of collectUniqueTaskLinks(task)) {
+      add(link.label, link.url)
+    }
+  }
+  return out
+}
+
+function renderOpenDecisionNotice(
+  ui: any,
+  decision: RailDecision,
+  keyPrefix: string,
+  input?: PanelViewInput,
+  links: { label: string; url: string }[] = [],
+): any {
   const reasonText = decision.reason ? formatHoldReason(decision.reason) : null
   const scopeParts: string[] = []
   if (keyPrefix !== "rail-order-decision") {
@@ -1130,6 +1175,22 @@ function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: st
       opt.description ? ui.text(opt.description, { size: 11, color: "text-weak", wrap: true }) : null,
     ]),
   )
+  const linkRow =
+    links.length > 0 && input
+      ? ui.row(
+          { ...ROW_WRAP, w: "full", gap: 4 },
+          links.map((link, i) =>
+            ui.button({
+              key: `${keyPrefix}-${decision.id}-link-${i}`,
+              text: link.label,
+              icon: "outline-arrow-up-right",
+              size: "small",
+              variant: "ghost",
+              onPress: input.view.Handler(() => input.onOpenUrl(link.url)),
+            }),
+          ),
+        )
+      : null
   return ui.frame(
     {
       key: `${keyPrefix}-${decision.id}`,
@@ -1154,6 +1215,7 @@ function renderOpenDecisionNotice(ui: any, decision: RailDecision, keyPrefix: st
       ]),
       ui.text(decision.question, { size: 12, color: "text-strong", wrap: true }),
       ...optionRows,
+      linkRow,
       ui.text("Answer in Head Chef", { size: 11, color: "text-weaker" }),
     ],
   )
@@ -1170,6 +1232,10 @@ function renderTriageList(
 ): any {
   const { ui, view, nowMs } = input
   const sections: any[] = []
+  const ordersById = new Map<string, OrderViewModel>()
+  for (const bucket of TRIAGE_BUCKETS) {
+    for (const order of byBucket[bucket]) ordersById.set(order.card.id, order)
+  }
 
   if (globalDecisions.length > 0) {
     sections.push(
@@ -1178,7 +1244,15 @@ function renderTriageList(
           ui.text("Open Decisions", { size: 11, weight: "semibold", color: "status-warning", grow: 1 }),
           ui.text(String(globalDecisions.length), { size: 11, color: "status-warning", mono: true, tabular: true }),
         ]),
-        ...globalDecisions.map((d) => renderOpenDecisionNotice(ui, d, "rail-global-decision")),
+        ...globalDecisions.map((d) =>
+          renderOpenDecisionNotice(
+            ui,
+            d,
+            "rail-global-decision",
+            input,
+            d.orderId ? collectOrderGitHubLinks(ordersById.get(d.orderId)?.tasks ?? []) : [],
+          ),
+        ),
       ]),
     )
   }
@@ -1217,6 +1291,7 @@ function renderTriageList(
       const elapsedLabel = settings.showElapsedTime ? formatElapsed(elapsedSource, nowMs) : ""
       const borderColor = showApproval ? "status-warning" : isBlocked ? "status-danger" : "border-weak"
       const borderWidth = showApproval || isBlocked ? 1 : 0
+      const orderLinks = order.bucket !== "served" ? collectOrderGitHubLinks(order.tasks) : []
 
       return ui.frame(
         {
@@ -1267,6 +1342,21 @@ function renderTriageList(
               },
             ),
           ]),
+          orderLinks.length > 0
+            ? ui.row(
+                { ...ROW_WRAP, w: "full", pl: 18, gap: 4 },
+                orderLinks.map((link, i) =>
+                  ui.button({
+                    key: `rail-row-link-${order.card.id}-${i}`,
+                    text: link.label,
+                    icon: "outline-arrow-up-right",
+                    size: "small",
+                    variant: "ghost",
+                    onPress: view.Handler(() => input.onOpenUrl(link.url)),
+                  }),
+                ),
+              )
+            : null,
         ],
       )
     })
@@ -1439,8 +1529,9 @@ function renderInspector(
       ),
     )
   }
+  const orderLinks = collectOrderGitHubLinks(tasks)
   for (const decision of orderDecisions) {
-    bodyChildren.push(renderOpenDecisionNotice(ui, decision, "rail-order-decision"))
+    bodyChildren.push(renderOpenDecisionNotice(ui, decision, "rail-order-decision", input, orderLinks))
   }
   const anyClaimed = tasks.some((t) => Boolean(t.progress?.claimed))
   const allServed = tasks.every((t) => t.lane === "served")
@@ -1451,8 +1542,11 @@ function renderInspector(
     const toggleKey = defaultOpen ? `closed:${item.key}` : item.key
     const toggled = Boolean(state?.expandedCards.has(toggleKey))
     const expanded = toggled !== defaultOpen
+    const isAdmin = isAdminTask(item)
+    const nonAdminLinks = collectUniqueTaskLinks(item)
+    const showGitHubBar = Boolean(item.progress && (item.progress.pr || nonAdminLinks.length > 0))
 
-    if (item.progress?.pr) {
+    if (showGitHubBar && item.progress) {
       bodyChildren.push(
         ui.frame(
           {
@@ -1467,6 +1561,16 @@ function renderInspector(
           },
           [
             renderPrControl(input, item.key, item.progress),
+            ...nonAdminLinks.map((link, i) =>
+              ui.button({
+                key: `rail-link-${item.key}-${i}`,
+                text: link.label,
+                icon: "outline-arrow-up-right",
+                size: "small",
+                variant: "ghost",
+                onPress: view.Handler(() => input.onOpenUrl(link.url)),
+              }),
+            ),
             item.progress.facts.length > 0
               ? ui.text(item.progress.facts.join(" · "), { ...TEXT_SUBTLE, wrap: true })
               : null,
@@ -1475,7 +1579,7 @@ function renderInspector(
       )
     }
 
-    if (item.progress?.links && item.progress.links.length > 0) {
+    if (isAdmin && item.progress?.links && item.progress.links.length > 0) {
       bodyChildren.push(
         ui.col({ key: `rail-links-${item.key}`, w: "full", gap: 4 }, [
           ui.text("Created on GitHub", { size: 12, weight: "semibold", color: "text-strong" }),
@@ -1511,7 +1615,7 @@ function renderInspector(
             renderChecklist(input, item.key, item.progress, {
               completed: true,
               suppressClaimedCaption: false,
-              suppressFacts: Boolean(item.progress.pr),
+              suppressFacts: showGitHubBar,
               suppressLinks: true,
             }),
           )
@@ -1541,7 +1645,7 @@ function renderInspector(
             renderChecklist(input, item.key, item.progress, {
               completed: false,
               suppressClaimedCaption: true,
-              suppressFacts: Boolean(item.progress.pr),
+              suppressFacts: showGitHubBar,
               suppressLinks: true,
             }),
           )
@@ -1567,6 +1671,7 @@ function renderInspector(
       if (depsDone.length > 0) metaParts.push(`After: ${depsDone.join(", ")}`)
       if (settings.showAgent && item.agent) metaParts.push(item.agent)
       if (item.progress?.pr) metaParts.push(phaseDisplayLabel(item.phase, item.stage))
+      const taskLinks = collectUniqueTaskLinks(item)
 
       const rightDeliverable = item.progress?.pr
         ? renderPrControl(input, item.key, item.progress)
@@ -1608,11 +1713,27 @@ function renderInspector(
             ],
           ),
           ui.text(metaParts.join(" · "), { size: 11, color: "text-weaker", wrap: true }),
+          taskLinks.length > 0
+            ? ui.row(
+                { ...ROW_WRAP, w: "full", gap: 4 },
+                taskLinks.map((link, i) =>
+                  ui.button({
+                    key: `rail-link-${item.key}-${i}`,
+                    text: link.label,
+                    icon: "outline-arrow-up-right",
+                    size: "small",
+                    variant: "ghost",
+                    onPress: view.Handler(() => input.onOpenUrl(link.url)),
+                  }),
+                ),
+              )
+            : null,
           expanded && item.progress
             ? renderChecklist(input, item.key, item.progress, {
                 completed: item.lane === "served",
                 suppressClaimedCaption: true,
                 suppressFacts: true,
+                suppressLinks: taskLinks.length > 0,
               })
             : null,
         ]),

@@ -37,6 +37,7 @@ import { createEscalateTool } from "./supervisor.js"
 import { createKnowledgeTool } from "./knowledge.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
+import { isPendingDecisionExpired } from "../rail/projection.js"
 import { matchesRepo } from "./providers.js"
 import { bindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
@@ -464,8 +465,9 @@ export async function registerTools({
             ...reportOf(t),
           }))
 
+        const nowMs = now()
         const pendingDecisions = snap.records
-          .filter((r) => r.space === "decision" && r.data?.status === "pending")
+          .filter((r) => r.space === "decision" && r.data?.status === "pending" && !isPendingDecisionExpired(r.data, nowMs))
           .map((r) => ({
             id: r.key,
             action: r.data.proposal?.action ?? r.data.kind ?? "unknown",
