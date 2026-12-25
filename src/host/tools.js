@@ -1,3 +1,4 @@
+import { NO_RETRY_REASONS, parkedAttempts, terminalResult } from "../pass/failures.js"
 import {
   ABOYEUR_AGENT_ID,
   HEAD_AGENT_ID,
@@ -39,7 +40,7 @@ import { createKnowledgeTool } from "./knowledge.js"
 import { ADMIN_GRANTS, adminReceipts, adminUnavailable, collectAdminEvidence, createAdminTool, invalidGrants } from "./admin.js"
 import { isDismissed } from "../rail/progress.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
-import { inDecisionProfile } from "../pass/decisions.js"
+import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { matchesRepo } from "./providers.js"
 import { bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
@@ -448,14 +449,16 @@ export async function registerTools({
             return receipts ? { github: receipts } : {}
           }
           const { outcome, summary = "", ref = null, reportedAt } = data
+          const failure = data.noRetryReason ? { noRetryReason: data.noRetryReason } : {}
           const admin = isAdminSource(data.source) ? { github: data.evidence } : {}
-          if (fullReports) return { report: { outcome, reportedAt, ref, summary, ...admin } }
-          if (summary.length <= SUMMARY_PREVIEW_LEN) return { report: { outcome, summary } }
+          if (fullReports) return { report: { outcome, reportedAt, ref, summary, ...failure, ...admin } }
+          if (summary.length <= SUMMARY_PREVIEW_LEN) return { report: { outcome, summary, ...failure } }
           previewed = true
           const preview = summary.slice(0, SUMMARY_PREVIEW_LEN).toWellFormed()
-          return { report: { outcome, preview, summaryLength: summary.length } }
+          return { report: { outcome, preview, summaryLength: summary.length, ...failure } }
         }
 
+        const parked = parkedAttempts(snap.records)
         const tasks = selected
           .map((t) => ({
             id: t.id,
@@ -465,6 +468,7 @@ export async function registerTools({
             due: t.due,
             attempt: t.attempt,
             reason: t.result?.reason ?? null,
+            ...(parked.has(t.id) ? { parkReason: parked.get(t.id) } : {}),
             ...reportOf(t),
           }))
 
@@ -474,6 +478,7 @@ export async function registerTools({
             (r.data.kind !== "human_decision" || inDecisionProfile(r.data, policy.profile)))
           .map((r) => ({
             id: r.key,
+            ...(r.data.kind === "human_decision" ? { category: decisionCategory(r.data) } : {}),
             action: r.data.proposal?.action ?? r.data.kind ?? "unknown",
             reason: r.data.reason ?? null,
             digest: r.data.digest ?? null,
@@ -1485,6 +1490,10 @@ export async function registerTools({
             type: "string",
             enum: ["claimed", "claim-conflict", "worktree-ready", "pr-open", "done", "failed"],
           },
+          noRetryReason: {
+            type: "string", enum: NO_RETRY_REASONS,
+            description: "Failed only: external or already explained, and neither retry nor kitchen investigation can help.",
+          },
           summary: {
             type: "string",
             description: `The complete report, at most ${MAX_SUMMARY_LEN} characters. Longer summaries are refused, never cut.`,
@@ -1519,7 +1528,10 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "denied", reason: "caller_not_station_chef" })
         }
 
-        const { taskId, outcome, summary, ref } = input || {}
+        const { taskId, outcome, summary, ref, noRetryReason } = input || {}
+        if (noRetryReason !== undefined && (outcome !== "failed" || !NO_RETRY_REASONS.includes(noRetryReason))) {
+          return jsonContent({ ok: false, code: "invalid", reason: "invalid_no_retry_reason" })
+        }
         if (typeof taskId !== "string" || !taskId.startsWith("dispatch:") || !VALID_REPORT_OUTCOMES.has(outcome)) {
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_report_args" })
         }
@@ -1598,6 +1610,7 @@ export async function registerTools({
             existingData.source === source &&
             existingData.outcome === expectedOutcome &&
             existingData.summary === safeSummary &&
+            existingData.noRetryReason === noRetryReason &&
             canonicalJson(existingData.ref ?? null) === canonicalJson(ref ?? null),
           )
 
@@ -1648,7 +1661,7 @@ export async function registerTools({
               now: now(),
               taskId,
               state: d.outcome,
-              result: { outcome: d.outcome, summary: d.summary ?? "", ref: d.ref ?? null },
+              result: terminalResult(d),
             })
             if (!finRes.ok) {
               return jsonContent({ ok: false, code: finRes.code, reason: "task_finish_failed" })
@@ -1831,6 +1844,7 @@ export async function registerTools({
             source,
             outcome: verifiedOutcome,
             summary: safeSummary,
+            ...(noRetryReason ? { noRetryReason } : {}),
             ref,
             evidence,
             earlyTerminal,
@@ -1845,7 +1859,7 @@ export async function registerTools({
             now: ts,
             taskId,
             state: verifiedOutcome,
-            result: { outcome: verifiedOutcome, summary: safeSummary, ref },
+            result: terminalResult(deliveryCmd.data),
           }
           const batchRes = await pass.apply({
             type: "batch",

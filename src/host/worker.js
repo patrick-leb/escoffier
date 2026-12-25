@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto"
+import { terminalResult } from "../pass/failures.js"
 import {
   DEFAULT_LEASE_TTL_MS,
   JIRA_SOURCE_RE,
@@ -151,7 +152,7 @@ export function nextDeadline(snap, policy, at) {
     }
   }
 
-  consider(nextFollowThroughDeadline(snap, at))
+  consider(nextFollowThroughDeadline(snap, at, policy.profile))
   consider(nextExternalMergeDeadline(snap, at))
 
   return Number.isFinite(earliest) ? earliest : null
@@ -338,11 +339,7 @@ export function createWorker({
             now: now(),
             taskId: task.id,
             state: delivery.data.outcome,
-            result: {
-              outcome: delivery.data.outcome,
-              summary: delivery.data.summary ?? "",
-              ref: delivery.data.ref ?? null,
-            },
+            result: terminalResult(delivery.data),
           })
           reconciled.push({
             taskId: task.id,

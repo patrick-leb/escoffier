@@ -39,7 +39,7 @@ async function briefing({ pass, service, policy, stations, now, job }, send) {
     .map(entry => entry.job.id))
   const records = snapshot.records.filter(({ space, key, data }) =>
     (["health", "schedule"].includes(space) && jobs.has(key)) ||
-    space === "dismissed" || (space === "delivery" && ids.has(data.stationId)))
+    space === "dismissed" || (["delivery", "followthrough"].includes(space) && ids.has(data.stationId)))
   const scoped = {
     records,
     stations: [...ids].map(id => ({ id, product: policy.catalog.find(c => c.station === id)?.product })),

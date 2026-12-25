@@ -36,13 +36,13 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 
 | Column | Stages |
 |---|---|
-| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed, needs you`, `cancelled` (when later nodes were still waiting for the cancelled one) |
+| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed, needs you`, `failed, parked`, `cancelled` (when later nodes were still waiting for the cancelled one) |
 | `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting`, `cancelled` (while its slot is still held) |
 | `served` | `dismissed` (History only), `cancelled`, `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
 
 **Waiting for a cook.** An order whose slot is held but which no cook has picked up stays in `orders`, without a chef's name. It moves to `cooking` as soon as any of its nodes has really started. If a later node then waits for a cook, the order stays in `cooking`.
 
-**Failed, needs you.** A failed order stays in `cooking` only while it holds a slot or other nodes are active. After that it moves to `orders`, which is not subject to served retention, and stays there until Head Chef retries it or you ask Head Chef to [dismiss it](tools.md#cancel-or-retry-a-stuck-node). A dismissed order leaves the live board and reads `dismissed` in **History**. A cancelled order was ended on purpose, so it reads `cancelled` and leaves the live board like served work.
+**Failed or parked.** Parked attempts show the reason and a report excerpt without requesting a decision. A failed order stays in `cooking` only while it holds a slot or other nodes are active. After that it moves to `orders`, which is not subject to served retention, and stays there until Head Chef retries it or you ask Head Chef to [dismiss it](tools.md#cancel-or-retry-a-stuck-node). A dismissed order leaves the live board and reads `dismissed` in **History**. A cancelled order was ended on purpose, so it reads `cancelled` and leaves the live board like served work.
 
 **Running, no news.** After two hours without news, `running` becomes, for example, `running, no news for 3h`. News is a change to the order, a report or checklist update from its cook, a change on the station board, or agent activity. This is a hint only: it does not prove that the cook stopped, it changes no stored state, and the order never moves to `failed` because of it. In an order with several running nodes, the card shows it only when all of them are quiet; each node shows its own silence. An order without timestamps is never marked.
 

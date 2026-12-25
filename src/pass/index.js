@@ -101,6 +101,28 @@ function predatesTransition(db, {key, data}, node) {
   return false
 }
 
+// Only the old supervisor generated this question. A station can use the same
+// reason code, so require the frozen actor, exact attempt and matching payload.
+function retireRecoveryLimit(db, {key, data}, node, now) {
+  const {orderId, nodeId, taskId, stationId, proposal, reason} = data
+  if (reason !== "max_auto_recovers_exceeded" || data.category != null ||
+      proposal?.actor !== "supervisor" || proposal.proposalId !== key || proposal.action !== "human_decision" ||
+      stationId !== node.station || taskId !== `dispatch:${attemptKey(orderId, node)}` ||
+      !Object.entries({orderId, nodeId, taskId, stationId, reason}).every(([k,v]) => proposal.payload?.[k] === v)) return false
+  const followKey = `${orderId}:${nodeId}`
+  const old = db.prepare("SELECT version,data FROM records WHERE space='followthrough' AND key=?").get(followKey)
+  const follow = old ? JSON.parse(old.data) : {}
+  if (follow.lastTaskId && follow.lastTaskId !== taskId || follow.decisionId && follow.decisionId !== key) return false
+  const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(taskId)
+  const task = row && decode(row)
+  if (!["sent", "uncertain", "failed"].includes(task?.state) || task.target !== stationId) return false
+  // Never stop a live cook on database open. Leave that proof to the local worker.
+  const parked = task.state === "failed" ? {parkReason: reason, parkedAt: now} : {parkPending: true}
+  return put(db, {space: "followthrough", key: followKey, version: old?.version ?? 0,
+    data: {...follow, orderId, nodeId, stationId, lastTaskId: taskId, escalated: false,
+      decisionId: null, nextActionAt: null, ...parked}}).ok
+}
+
 // Records are inserted once, then updated in place. A later question (even
 // one already answered) supersedes an earlier one, independent of clock skew.
 function reconcileQuestions(db, profile) {
@@ -116,7 +138,8 @@ function reconcileQuestions(db, profile) {
     if (!node || data.stationId != null && data.stationId !== node.station) continue
     const current = data.taskId == null || data.taskId === `dispatch:${attemptKey(data.orderId, node)}`
     if (data.status === "pending") {
-      const reason = staleQuestionReason(db, data, node)
+      const reason = staleQuestionReason(db, data, node) ??
+        (current && retireRecoveryLimit(db, record, node, now) ? "recovery_parked" : null)
       if (reason || current && (seen.has(node) || predatesTransition(db, record, node))) {
         supersede(db, record, reason ?? (seen.has(node) ? "replaced" : "later_transition"), now)
         closed.push(key)

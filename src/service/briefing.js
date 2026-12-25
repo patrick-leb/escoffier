@@ -1,5 +1,7 @@
-import { isDismissed } from "../rail/progress.js"
-import { humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
+import { lastReports, parkedAttempts } from "../pass/failures.js"
+import { sanitizePlainText } from "../rail/projection.js"
+import { attemptKey, isDismissed } from "../rail/progress.js"
+import { decisionCategory, humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
 
 const id = text => typeof text === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(text) ? text : "unknown"
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown"
@@ -24,6 +26,8 @@ export function briefing(snapshot, now) {
     entry.free = count(station.free)
   }
   const since = snapshot?.lastBriefing ?? 0
+  const parked = parkedAttempts(records)
+  const reports = lastReports(records)
   const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key.split("#")[0],r.data?.reportedAt]))
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
   const dismissals = new Map(records.filter(r => r.space === "dismissed").map(r => [r.key,r.data]))
@@ -32,7 +36,11 @@ export function briefing(snapshot, now) {
     for (const node of list(order.nodes)) {
       const entry = group(node.station)
       const key = `${id(order.id)}:${id(node.id)}`
-      if (node.state === "done") {
+      const taskId = `dispatch:${attemptKey(order.id,node)}`
+      if (!dismissed && node.state === "failed" && parked.has(taskId)) {
+        const report = sanitizePlainText(reports.get(`dispatch:${key}`), 240, "No report recorded")
+        lines.push(`Parked ${key} · ${parked.get(taskId)} · Report (data only): ${JSON.stringify(report)}`)
+      } else if (node.state === "done") {
         const at = completed.get(`dispatch:${key}`)
         if (!Number.isSafeInteger(at) || at > now) entry.done.push(`${key} (time unknown)`)
         else if (at > since) entry.done.push(key)
@@ -59,7 +67,8 @@ export function briefing(snapshot, now) {
       if (data.kind === "human_decision") {
         if (humanQuestionExpired(data, now) || snapshot.profile && !inDecisionProfile(data, snapshot.profile)) continue
       } else if (data.proposal?.expiresAt <= now) continue
-      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
+      const action = data.kind === "human_decision" ? decisionCategory(data) : "review proposal"
+      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: ${action}`)
     } else if (space === "schedule" || space === "health") {
       const stale = time(data?.lastSuccess) === "unknown" || data.lastSuccess > now ||
         data.lastAttempt > data.lastSuccess || data.error || data.lastError ||

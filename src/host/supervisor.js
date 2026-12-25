@@ -1,5 +1,6 @@
 import { attemptKey, backlogJob, bindingKey } from "../pass/validate.js"
-import { decisionNode, dispatchTarget, inDecisionProfile } from "../pass/decisions.js"
+import { noRetryReason } from "../pass/failures.js"
+import { decisionCategory, decisionNode, dispatchTarget, inDecisionProfile, pendingQuestion } from "../pass/decisions.js"
 import { DEFAULT_HQ_AUTOCOMPACT_TOKENS } from "./compaction.js"
 import {
   HEAD_AGENT_ID,
@@ -16,7 +17,7 @@ import { LANDING_SPACE, landingKey } from "./landing.js"
 import { SUPERVISOR_RECIPIENT, enqueueNotifyEvent, resolveOrderOrigin } from "./notifications.js"
 import { safeRealpath } from "./policy.js"
 import { readSessionActivity } from "./rail.js"
-import { executeRecoverAction } from "./recover-tool.js"
+import { executeRecoverAction, parkAttempt } from "./recover-tool.js"
 import { ensureBoundRoot, revalidateBoundRoot } from "./sessions.js"
 import { STALL_MS, UNCERTAIN_MS } from "./sous-chef.js"
 import { verifyDelivery } from "./tools.js"
@@ -42,7 +43,7 @@ const MAX_ESCALATE_QUESTION_LEN = 400
 const MAX_ESCALATE_OPTIONS = 4
 const MAX_ESCALATE_OPTION_LABEL_LEN = 80
 const MAX_ESCALATE_OPTION_DESC_LEN = 160
-const ALLOWED_ESCALATE_KEYS = new Set(["orderId", "nodeId", "taskId", "stationId", "reason", "summary", "question", "options"])
+const ALLOWED_ESCALATE_KEYS = new Set(["orderId", "nodeId", "taskId", "stationId", "category", "reason", "summary", "question", "options"])
 const ALLOWED_ESCALATE_OPTION_KEYS = new Set(["id", "label", "description", "recommended"])
 
 function normalizeEscalateOptions(rawOptions) {
@@ -391,10 +392,15 @@ export async function escalateDecision({
   summary = null,
   question = null,
   options = null,
+  category,
   actor = "supervisor",
   snapshot = null,
 }) {
   if (!pass || !state?.policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
+  if (category !== undefined && decisionCategory({ category }) === "uncategorized") {
+    return { ok: false, code: "invalid", reason: "invalid_escalation_category",
+      nextAction: "Decide this yourself or park with a failed pass_report. Escalate only security or a change to the product goal." }
+  }
   const safeReason = clampString(reason, MAX_REASON_LEN)
   if (!safeReason) return { ok: false, code: "invalid", reason: "invalid_escalate_reason" }
   const normOpts = normalizeEscalateOptions(options)
@@ -420,7 +426,13 @@ export async function escalateDecision({
       return { ok: false, code: "stale", reason: "decision_node_completed" }
     }
   }
-  const fingerprint = JSON.stringify([stationId, orderId, nodeId, taskId, safeReason, safeSummary, safeQuestion, normOpts.options])
+  const resolvedOrigin = orderId ? resolveOrderOrigin(snap, orderId, state.policy.profile) : null
+  if (category && (!resolvedOrigin?.sessionID.trim() || resolvedOrigin.profile !== state.policy.profile ||
+      (resolvedOrigin.root && resolvedOrigin.root !== state.policy.headRoot))) {
+    return { ok: false, code: "blocked", reason: "escalation_origin_missing",
+      nextAction: "No matching Head Chef conversation. Supply the affected orderId or taskId from a Head Chef dispatch. Keep the work on hold; do not proceed without a decision." }
+  }
+  const fingerprint = JSON.stringify([stationId, orderId, nodeId, taskId, safeReason, safeSummary, safeQuestion, normOpts.options, ...(category ? [category] : [])])
   const base = `esc-${sha256Hex(fingerprint).slice(0, 16)}`
   let id = base
   for (let generation = 1; ; generation++) {
@@ -431,11 +443,11 @@ export async function escalateDecision({
     if (previous.data.status === "pending") return { ok: true, existing: true, decisionId: id, record: previous }
     id = `${base}-${generation}`
   }
-  const resolvedOrigin = orderId ? resolveOrderOrigin(snap, orderId, state.policy.profile) : null
   const ts = now()
 
   const data = {
     kind: "human_decision",
+    category: category ?? "uncategorized",
     notifyOrigin: true,
     status: "pending",
     proposal: {
@@ -550,7 +562,7 @@ export function createEscalateTool({ pass, state, now }) {
   return {
     name: "pass_escalate",
     description:
-      "Escalate a blocked or ambiguous station decision to the Executive Chef as a pending human_decision record. Provide a crisp plain-English question (1-2 sentences, no worktree paths/SHAs) and 3 structured options (recommended first, then 2 alternatives). Never approves sensitive actions automatically.",
+      "Escalate only security or changes to the product goal (category security or product-purpose) to the Executive Chef as a pending human_decision record. Provide a crisp plain-English question (1-2 sentences, no worktree paths/SHAs) and 3 structured options (recommended first, then 2 alternatives). Never approves sensitive actions automatically.",
     input: {
       type: "object",
       properties: {
@@ -558,6 +570,7 @@ export function createEscalateTool({ pass, state, now }) {
         nodeId: { type: "string" },
         taskId: { type: "string" },
         stationId: { type: "string" },
+        category: { type: "string", description: "security or product-purpose. Supervisors must supply the affected orderId or taskId so Head Chef can receive the question. Decide other questions yourself or park with pass_report." },
         reason: { type: "string" },
         summary: { type: "string" },
         question: { type: "string" },
@@ -625,6 +638,7 @@ export function createEscalateTool({ pass, state, now }) {
           nodeId,
           taskId: typeof input.taskId === "string" ? input.taskId : null,
           stationId,
+          category: input.category,
           reason: input.reason,
           summary: input.summary ?? null,
           question: input.question ?? null,
@@ -636,68 +650,31 @@ export function createEscalateTool({ pass, state, now }) {
   }
 }
 
-const EXTERNAL_BLOCKER_REASONS = new Set(["external_blocker", "external_outage", "auth_failure"])
-const EXTERNAL_BLOCKER_PATTERNS = [
-  /\bno route to host\b/i,
-  /\bEHOSTUNREACH\b/,
-  /\bENETUNREACH\b/,
-  /\bremote hosts?\s+(?:(?:is|are|was|were|remained?)\s+)?unreachable\b/i,
-  /\b(?:ssh|lan)\s+outage\b/i,
-  /\bexternal\s+(?:blocker|outage|(?:ssh|lan|infra(?:structure)?)\s+(?:blocker|outage))\b/i,
-  /\bupstream\s+(?:[\w.]+[\s/-]+){0,3}(?:provider|api|service)\s+(?:outage|bug|error|http\s*4(?!08\b|29\b)\d\d|unavailable)\b/i,
-  /\bprovider\.invalid-request\b/i,
-  /\bnot in (?:this project|escoffier)(?:'s)?\s+code\b/i,
-]
-
-/** Returns true when a failed task represents an external/non-project blocker that auto-retry cannot fix. */
-export function isExternalBlockerFailure({ task, delivery = null } = {}) {
-  if (task?.state !== "failed") return false
-  const reason = typeof task?.result?.reason === "string" ? task.result.reason.trim() : ""
-  if (EXTERNAL_BLOCKER_REASONS.has(reason)) return true
-  const text = [task?.result?.summary, delivery?.data?.summary]
-    .filter((s) => typeof s === "string" && s.trim().length > 0)
-    .join("\n")
-  if (!text) return false
-  return EXTERNAL_BLOCKER_PATTERNS.some((re) => re.test(text))
-}
-
-/**
- * Pure cheapest-first decision helper for autonomous follow-through:
- *   1. Idle cook nudge (max 2, only for `sent` tasks)
- *   2. Notify station supervisor (`recipient: "supervisor"`)
- *   3. Non-auto mode or strict/omitted consent -> escalate-only (`human_decision`)
- *   4. Deliberate external/non-project blocker -> escalate (`external_blocker`)
- *   5. Autonomous `pass_recover` `retry` (max 3 attempts)
- *   6. Escalate to Executive Chef (`human_decision`)
- */
 export function evaluateFollowThrough({ task, followRecord, strictConsent = true, delivery = null }) {
   const data = followRecord?.data ?? {}
+  if (data.parkReason) return { step: "done", reason: "already_parked" }
+  const reason = noRetryReason(task, delivery?.data)
+  if (reason) return { step: "park", reason }
+  if (data.parkPending) return { step: "park", reason: "max_auto_recovers_exceeded" }
   if (data.escalated === true) return { step: "done", reason: "already_escalated" }
 
   const nudges = Number.isInteger(data.nudges) ? data.nudges : 0
   const recovers = Number.isInteger(data.recovers) ? data.recovers : 0
   const supervisorNotified = data.supervisorNotified === true
 
+  if (recovers >= MAX_AUTO_RECOVERS) return { step: "park", reason: "max_auto_recovers_exceeded" }
   if (task?.state === "sent" && nudges < MAX_IDLE_NUDGES) {
     return { step: "nudge", nextNudges: nudges + 1 }
   }
   if (!supervisorNotified) {
     return { step: "notify_supervisor" }
   }
-  if (strictConsent) {
-    return { step: "escalate", reason: "strict_consent_requires_human" }
-  }
-  if (isExternalBlockerFailure({ task, delivery })) {
-    return { step: "escalate", reason: "external_blocker" }
-  }
-  if (recovers < MAX_AUTO_RECOVERS) {
-    return { step: "recover", action: "retry", nextRecovers: recovers + 1 }
-  }
-  return { step: "escalate", reason: "max_auto_recovers_exceeded" }
+  if (strictConsent) return { step: "park", reason: "strict_consent" }
+  return { step: "recover", action: "retry", nextRecovers: recovers + 1 }
 }
 
 /** Earliest future follow-through cooldown deadline for `worker.js`'s `nextDeadline`. */
-export function nextFollowThroughDeadline(snap, at) {
+export function nextFollowThroughDeadline(snap, at, profile = null) {
   if (!snap || !Array.isArray(snap.records)) return null
   let earliest = Infinity
   for (const rec of snap.records) {
@@ -705,7 +682,12 @@ export function nextFollowThroughDeadline(snap, at) {
     if (rec.data?.escalated === true) continue
     const nextAt = rec.data?.nextActionAt
     if (!Number.isFinite(nextAt)) continue
-    const candidate = Math.max(nextAt, at + MIN_DEADLINE_FLOOR_MS)
+    const node = decisionNode(snap.orders ?? [], rec.data)
+    const taskId = node ? `dispatch:${attemptKey(rec.data.orderId, node)}` : rec.data.lastTaskId
+    const question = pendingQuestion(snap, rec.data, taskId, profile, at)
+    // An answer wakes the worker via Pass. Otherwise wait for expiry, not a spent cooldown.
+    if (question && !Number.isSafeInteger(question.expiresAt)) continue
+    const candidate = Math.max(nextAt, question?.expiresAt ?? 0, at + MIN_DEADLINE_FLOOR_MS)
     if (candidate < earliest) earliest = candidate
   }
   return Number.isFinite(earliest) ? earliest : null
@@ -775,7 +757,7 @@ function dismissalCovers(record, node) {
 
 /**
  * Executes one cheapest-first autonomous follow-through step per stuck local station node.
- * Fails closed to escalate-only when `deps` is omitted, `deps.verifyConsent` is installed,
+ * Disables automatic recovery when `deps` is omitted, `deps.verifyConsent` is installed,
  * or `state.policy.mode !== "auto"`.
  */
 export async function followThroughTick({
@@ -791,7 +773,7 @@ export async function followThroughTick({
   readActivity = null,
   report = null,
 }) {
-  const stats = { nudged: 0, notified: 0, recovered: 0, recoverRefused: 0, escalated: 0, skipped: 0, actions: [] }
+  const stats = { nudged: 0, notified: 0, recovered: 0, recoverRefused: 0, escalated: 0, parked: 0, skipped: 0, actions: [] }
   if (!pass || !state?.policy?.ok) return stats
 
   const at = now()
@@ -827,6 +809,9 @@ export async function followThroughTick({
     if (task.id !== `dispatch:${attemptKey(orderId, node)}`) continue
     if (dismissalCovers(findRecord(snap, "dismissed", orderId), node)) continue
 
+    // Recovery must not replace a real open question or resume its cook.
+    if (pendingQuestion(snap, task.payload, task.id, state.policy.profile, at)) continue
+
     if (task.state === "sent") {
       const sessionID = task.result?.sessionID
       if (!sessionID) continue
@@ -841,8 +826,9 @@ export async function followThroughTick({
 
     const followKey = `${orderId}:${nodeId}`
     let existing = findRecord(snap, FOLLOW_THROUGH_SPACE, followKey)
-    // A newer taskId after escalation can only come from a human retry: reset ladder state.
-    if (existing?.data?.escalated === true && existing.data.lastTaskId && existing.data.lastTaskId !== task.id) {
+    // Only a manual retry can restart an attempt after parking or legacy escalation.
+    const stopped = existing?.data?.parkReason || existing?.data?.parkPending || existing?.data?.escalated === true
+    if (stopped && existing.data.lastTaskId && existing.data.lastTaskId !== task.id) {
       const reset = await saveFollowRecord(
         pass,
         existing,
@@ -865,7 +851,9 @@ export async function followThroughTick({
       existing = reset
     }
 
-    if (Number.isFinite(existing?.data?.nextActionAt) && existing.data.nextActionAt > at) {
+    const delivery = findRecord(snap, "delivery", task.id)
+    const exhausted = task.state === "failed" && existing?.data?.recovers >= MAX_AUTO_RECOVERS
+    if (!exhausted && !noRetryReason(task, delivery?.data) && existing?.data?.nextActionAt > at) {
       stats.skipped++
       continue
     }
@@ -882,7 +870,6 @@ export async function followThroughTick({
       nextActionAt: null,
     }
 
-    const delivery = task.state === "failed" ? findRecord(snap, "delivery", task.id) : null
     const plan = evaluateFollowThrough({ task, followRecord: existing, strictConsent, delivery })
     if (plan.step === "done") {
       stats.skipped++
@@ -1010,35 +997,27 @@ export async function followThroughTick({
       continue
     }
 
-    if (plan.step === "escalate") {
-      const esc = await escalateDecision({
-        pass,
-        state,
-        now,
-        orderId,
-        nodeId,
-        taskId: task.id,
-        stationId: task.target,
-        reason: plan.reason,
-        summary: `Node ${orderId}:${nodeId} on ${task.target} requires Executive Chef decision (${plan.reason}).`,
-      })
-      await saveFollowRecord(
-        pass,
-        existing,
-        followKey,
-        {
-          ...baseData,
-          lastTaskId: task.id,
-          escalated: Boolean(esc?.ok),
-          escalatedAt: at,
-          decisionId: esc?.decisionId ?? null,
-          nextActionAt: null,
-        },
-        now,
-      )
-      if (esc?.ok) {
-        stats.escalated++
-        stats.actions.push({ orderId, nodeId, step: "escalate", reason: plan.reason, decisionId: esc.decisionId })
+    if (plan.step === "park") {
+      // Do not keep an expired cooldown waking the worker while consent bars stopping a cook.
+      if (strictConsent && task.state !== "failed") {
+        if (existing?.data?.nextActionAt != null) {
+          await saveFollowRecord(pass, existing, followKey, { ...baseData, nextActionAt: null }, now)
+        }
+        continue
+      }
+      const marker = {
+        type: "put", id: `follow:${followKey}:${at}`, now: at,
+        space: FOLLOW_THROUGH_SPACE, key: followKey, version: existing?.version ?? 0,
+        data: { ...baseData, orderId, nodeId, stationId: task.target, lastTaskId: task.id,
+          parkPending: false, parkReason: plan.reason, parkedAt: at, nextActionAt: null },
+      }
+      try {
+        if (await parkAttempt({ ctx, pass, worker, task, marker, profile: state.policy.profile })) {
+          stats.parked++
+          stats.actions.push({ orderId, nodeId, ...plan })
+        }
+      } catch (err) {
+        if (typeof report === "function") await report("follow-through", err)
       }
     }
   }
@@ -1219,10 +1198,12 @@ export async function checkExternalMerges({
           nodeId: node.id,
           taskId,
           stationId: node.station,
+          category: "security",
           reason: "external_merge_unverified",
           summary: `PR #${ref.number} on ${ref.repo} merged without passing verification (${verification.reason ?? "unknown"}).`,
         })
-        if (!escalation.ok) continue
+        if (!escalation.ok && escalation.reason !== "escalation_origin_missing") continue
+        const nextCheckAt = escalation.ok ? null : ts + externalMergeDelayMs(attempts)
         await pass.apply({
           type: "put",
           id: `extmerge:${taskId}:escalated:${version}:${ts}`,
@@ -1235,17 +1216,18 @@ export async function checkExternalMerges({
             nodeId: node.id,
             stationId: node.station,
             taskId,
-            status: "escalated",
+            status: escalation.ok ? "escalated" : "waiting",
             attempts,
             lastCheckedAt: ts,
             lastObservedState: "merged",
-            lastReason: verification.reason ?? "delivery_not_verified",
-            nextCheckAt: null,
+            lastReason: escalation.ok ? verification.reason ?? "delivery_not_verified" : escalation.reason,
+            nextCheckAt,
             ref,
           },
         })
         stats.unverified++
-        stats.results.push({ orderId: order.id, nodeId: node.id, taskId, observedState: "merged", unverified: true })
+        stats.results.push({ orderId: order.id, nodeId: node.id, taskId, observedState: "merged", unverified: true,
+          ...(!escalation.ok ? { reason: escalation.reason, nextAction: escalation.nextAction, nextCheckAt } : {}) })
       } else if (observedState === "closed") {
         await enqueueNotifyEvent({
           pass,

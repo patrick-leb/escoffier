@@ -1,5 +1,6 @@
 import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
-import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "../pass/decisions.js"
+import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason, pendingQuestion } from "../pass/decisions.js"
+import { noRetryReason } from "../pass/failures.js"
 import { failedTaskIds } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import { STATION_AGENT_ID, TERMINAL_OUTCOMES, clampString, hasExactKeys, isPlainObject, isSafeId } from "./constants.js"
@@ -117,6 +118,37 @@ async function stopCook(ctx, snap, task) {
     }
   }
   return { ok: true, rebind: boundTo(snap, task.target, task.payload.orderId, task.payload.nodeId)?.sessionID === sessionID }
+}
+
+// Parking an in-flight attempt needs the same stop proof and revision fence as
+// cancel, but must not mark a user cancellation or settle any open question.
+export async function parkAttempt({ ctx, pass, worker, task, marker, profile }) {
+  const { orderId, nodeId } = task.payload
+  const snap = await pass.read()
+  const current = snap.tasks.find(t => t.id === task.id)
+  if (current?.state !== task.state) return false
+  const { id, now } = marker
+  if (pendingQuestion(snap, task.payload, task.id, profile, now)) return false
+  const reason = noRetryReason(current, findRecord(snap, "delivery", task.id)?.data)
+  if (reason && reason !== marker.data.parkReason) return false
+  const commands = [{ ...marker, rev: snap.rev }]
+  if (task.state !== "failed") {
+    if (TERMINAL_OUTCOMES.has(findRecord(snap, "delivery", task.id)?.data?.outcome)) return false
+    const stopped = await stopCook(ctx, snap, current)
+    if (!stopped.ok) return false
+    if (stopped.rebind) {
+      const key = resolveBindingKey(snap, task.target, orderId, nodeId)
+      const binding = findRecord(snap, "binding", key)
+      commands.push({ type: "put", id: `unbind:${id}`, now, space: "binding", key, version: binding.version,
+        data: { ...binding.data, status: "unbound", sessionID: null } })
+    }
+    commands.push({ type: task.state === "sent" ? "finish" : "resolve", id: `stop:${id}`, now,
+      taskId: task.id, state: "failed", result: { ...current.result, reason: marker.data.parkReason } })
+  }
+  const saved = await pass.apply({ type: "batch", id: `park:${id}`, now, commands })
+  if (!saved.ok) return false
+  await worker.releaseNode({ orderId, nodeId })
+  return true
 }
 
 /** A missing or switched bound session blocks every later dispatch of its order. Let the order bind a new one. */
@@ -361,12 +393,28 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     }
   }
 
-  async function recover(args, proposalId, approvedTaskId) {
+  // Check the very snapshot whose revision fences the cancel or retry. Releasing
+  // the slot can itself race a report, question or another operator's retry.
+  function automaticBlocker(snap, args, taskId) {
+    const node = decisionNode(snap.orders, args)
+    if (!node || taskId !== `dispatch:${attemptKey(args.orderId, node)}`)
+      return { ok: false, code: "stale", reason: "node_already_retried" }
+    if (pendingQuestion(snap, args, taskId, state.policy.profile, now()))
+      return { ok: false, code: "blocked", reason: "decision_pending" }
+    const task = snap.tasks.find(t => t.id === taskId)
+    if (noRetryReason(task, findRecord(snap, "delivery", taskId)?.data))
+      return { ok: false, code: "blocked", reason: "retry_not_helpful" }
+    return null
+  }
+
+  async function recover(args, proposalId, approvedTaskId, automatic = false) {
     if (typeof approvedTaskId !== "string" || !approvedTaskId) {
       return { ok: false, code: "invalid", reason: "missing_approved_task_id" }
     }
     const { orderId, nodeId, action } = args
     let snap = await pass.read()
+    const blocked = automatic && automaticBlocker(snap, args, approvedTaskId)
+    if (blocked) return blocked
     const seen = await inspect(snap, args)
     if (!seen.ok) return seen
     if (seen.taskId !== approvedTaskId) return { ok: false, code: "stale", reason: "node_already_retried" }
@@ -374,6 +422,10 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (action === "dismiss") return dismiss(args, proposalId, snap, seen.order)
 
     if (seen.node.state !== "failed") {
+      // The worktree inspection can take time. Don't interrupt a cook if the
+      // evidence changed during that check, even though revise would refuse.
+      if (automatic && (await pass.read()).rev !== snap.rev)
+        return { ok: false, code: "stale", reason: "kitchen_changed" }
       const stopped = await stopCook(ctx, snap, seen.task)
       if (!stopped.ok) return stopped
       // The revision read before the proof makes this fail if anything was sent or bound since.
@@ -393,6 +445,8 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     }
 
     snap = await pass.read()
+    const afterRelease = automatic && automaticBlocker(snap, args, approvedTaskId)
+    if (afterRelease) return afterRelease
     const binding = await bindingNeedsReset(ctx, snap, state.policy.stationsById.get(seen.node.station), orderId, nodeId)
     if (!binding.ok) return binding
     const safe = await checkRetry(orderId, nodeId)
@@ -412,10 +466,10 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
   return { inspect, inspectDecision, answerDecision, recover }
 }
 
-/** Shared recovery executor used by both `pass_recover` and autonomous supervisor follow-through. */
+/** Supervisor entry point. Explicitly approved pass_recover calls use the runner directly. */
 export async function executeRecoverAction({ ctx, pass, state, worker, now, orderId, nodeId, action, reason, proposalId, approvedTaskId }) {
   const runner = createRecoverRunner({ ctx, pass, state, worker, now })
-  return runner.recover({ orderId, nodeId, action, reason: clampString(reason, MAX_REASON_LEN) }, proposalId, approvedTaskId)
+  return runner.recover({ orderId, nodeId, action, reason: clampString(reason, MAX_REASON_LEN) }, proposalId, approvedTaskId, true)
 }
 
 export function createRecoverTool({ ctx, pass, state, worker, now, deps, assertHeadCaller }) {

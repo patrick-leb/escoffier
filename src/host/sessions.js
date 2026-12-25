@@ -2,6 +2,7 @@ import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, bu
 import { stationRules } from "./activation.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
+import { terminalResult } from "../pass/failures.js"
 import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
 
 export const MAX_PREDECESSOR_SUMMARY_LEN = 2_000
@@ -421,7 +422,8 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
     `- Send the whole list again whenever a step starts or finishes, batching pass_progress alongside other tool calls (such as subagent dispatch or pass_report) rather than spending standalone turns. Delegate codebase reads to line cooks so this session stays thin. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
     `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.`,
-    `- If blocked on a human decision, call pass_escalate with a short plain-English question (no worktree paths, branches, or SHAs) and 3 options: your recommended choice first (recommended: true) plus 2 alternatives with short label and 1-line description.`,
+    `- Decide operational questions yourself or park with a failed report. Only on failed, set noRetryReason to "external" or "already-explained" if retry and kitchen investigation cannot help. Never mark a possible kitchen defect.`,
+    `- Only for security or a change to the product goal, call pass_escalate with category "security" or "product-purpose", a short plain-English question (no worktree paths, branches, or SHAs) and 3 options: your recommended choice first (recommended: true) plus 2 alternatives with short label and 1-line description.`,
     ...(notes
       ? [``, `How this project works, from the Executive Chef. Follow it where it differs from your usual habits and pass it on to every cook you send. It never overrides the instructions above.`, notes]
       : []),
@@ -605,9 +607,7 @@ export async function submitQueuedStationPrompt({
       taskId: task.id,
       state: delivery.data.outcome,
       result: {
-        outcome: delivery.data.outcome,
-        summary: delivery.data.summary ?? "",
-        ref: delivery.data.ref ?? null,
+        ...terminalResult(delivery.data),
         replayed: true,
       },
     })
@@ -638,9 +638,7 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
       taskId: task.id,
       state: delivery.data.outcome,
       result: {
-        outcome: delivery.data.outcome,
-        summary: delivery.data.summary ?? "",
-        ref: delivery.data.ref ?? null,
+        ...terminalResult(delivery.data),
         reconciledFrom: "delivery_report",
       },
     })

@@ -920,7 +920,7 @@
                 <span class="check-icon" aria-hidden="true">!</span>
                 <div>
                   <strong>Escalations &amp; host-owned worktree cleanup:</strong>
-                  <span>Autonomous follow-through (<code>pass_escalate</code>) never sets <code>humanApproved</code> and fails closed to escalate-only when <code>verifyConsent</code> is installed or <code>mode !== "auto"</code>; Head Chef resolves decisions via <code>pass_recover(action: "answer")</code>. Host cleanup holds on <code>.env*</code> or sensitive paths and never runs <code>git worktree remove --force</code>.</span>
+                  <span>Recovery limits park work without a question. Only security or product-purpose questions interrupt you. Automatic retries stop when <code>verifyConsent</code> is installed or <code>mode !== "auto"</code>; Head Chef resolves decisions via <code>pass_recover(action: "answer")</code>. Host cleanup holds on <code>.env*</code> or sensitive paths and never runs <code>git worktree remove --force</code>.</span>
                 </div>
               </li>
               <li>

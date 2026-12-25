@@ -1,5 +1,6 @@
+import { lastReports, parkedAttempts } from "../pass/failures.js"
 import { classifyNodeLane } from "./grouping.js"
-import { inDecisionProfile } from "../pass/decisions.js"
+import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { attemptKey, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
 import { RAIL_PUBLIC_ROLES, RAIL_QUIET_MS } from "./settings.js"
 
@@ -81,7 +82,7 @@ function sanitizeCode(value, maxLen = 64, fallback = "redacted_error") {
   return value
 }
 
-function sanitizePlainText(value, maxLen, fallback = "") {
+export function sanitizePlainText(value, maxLen, fallback = "") {
   if (typeof value !== "string") return fallback
   const cleaned = value
     .replace(/[\u0000-\u001f\u007f]+/g, " ")
@@ -201,11 +202,12 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
           : null
       : null
 
+    const prefix = `[${decisionCategory(data)}] `
     out.push({
       id,
       stationId,
       orderId,
-      question: sanitizePlainText(data.question ?? data.summary ?? data.reason, MAX_DECISION_QUESTION_LEN, "Decision needed"),
+      question: prefix + sanitizePlainText(data.question ?? data.summary ?? data.reason, MAX_DECISION_QUESTION_LEN - prefix.length, "Decision needed"),
       options,
       createdAt,
       reason,
@@ -478,6 +480,8 @@ function nodeProgress(order, node, state, task, news) {
   const recorded = result?.note ?? result?.summary ?? result?.reason
   // The last report before a cancel is not the reason for it.
   const summary = state === "cancelled" ? result?.note : delivery?.summary || recorded
+  const parked = news.parked.get(id)
+  const lastReport = news.reports.get(id.split("#")[0]) ?? result?.summary
   return projectProgress({
     report: typeof node.source === "string" && node.source.startsWith("direct:"),
     build: typeof node.source === "string" && node.source.startsWith("build:"),
@@ -486,7 +490,7 @@ function nodeProgress(order, node, state, task, news) {
     state,
     quiet: label === "running" ? null : label.slice("running, ".length),
     board,
-    summary,
+    summary: parked ? `Parked (${parked}). ${sanitizePlainText(lastReport, 400, "No report recorded.")}` : summary,
     outcome: delivery?.outcome,
     pr,
     issue,
@@ -525,6 +529,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     const id = taskIdOf(order, node)
     const task = stationTasks.get(id) ?? null
     const state = projectNodeState(node, task)
+    const parked = state === "failed" ? news.parked.get(id) : null
     const holdReason = resolveNodeHoldReason(node, state, task, evidence?.get(id)?.board ?? null)
     const progress = evidence ? nodeProgress(order, node, state, task, news) : undefined
     let laneMeta = {}
@@ -555,7 +560,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
         progress,
         lane: classified.lane,
         phase: classified.phase,
-        nodeStage: classified.stage,
+        nodeStage: parked && !nodeDismissed ? `parked (${parked})` : classified.stage,
         dependsOn,
         waitingOn,
         dismissed: classified.dismissed,
@@ -565,7 +570,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
       id: node.id,
       station: node.station,
       state,
-      label: state === "reserved" ? WAITING_FOR_COOK
+      label: parked ? `Parked (${parked})`
+        : state === "reserved" ? WAITING_FOR_COOK
         : state === "sent" ? runningLabel(lastNewsAt(order, node, news), asOf)
           : state,
       ...(holdReason !== null ? { holdReason } : {}),
@@ -603,7 +609,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   } else if (hasFailed && nothingActive) {
     // Nobody cooks it any more, and unlike served work it must not expire unseen.
     column = "orders"
-    stage = "failed, needs you"
+    stage = order.nodes.every(n => n.state !== "failed" || news.parked.has(taskIdOf(order, n)))
+      ? "failed, parked" : "failed, needs you"
   } else if (nothingActive && !needsApproval && projectedNodes.some((n) => n.state === "cancelled")) {
     column = projectedNodes.some((n) => n.state === "waiting") ? "orders" : "served"
     stage = "cancelled"
@@ -995,6 +1002,8 @@ export async function projectRail({
   const knowledgePendingByStation = indexKnowledgePending(tasks)
   // `evidence` holds what the host read outside The Pass, by task id. Without it there are no checklists.
   const news = {
+    parked: parkedAttempts(records),
+    reports: lastReports(records),
     deliveries: indexRecords(records, "delivery"),
     reported: indexRecords(records, "progress"),
     dismissals: indexRecords(records, "dismissed"),
