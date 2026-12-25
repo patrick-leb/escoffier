@@ -2115,7 +2115,7 @@ export function createWorker({
       const notifications = await step("notify", () => drainHeadNotifications({ ctx, pass, state, now }))
       const schedules = await step("schedule", tickSchedules)
       const jobs = await step("jobs", pumpJobs)
-      if (Array.isArray(jobs) && jobs.some((j) => j?.outcome === "handed_off" || j?.lockHeld)) {
+      if (Array.isArray(jobs) && jobs.some((j) => j?.outcome === "handed_off" || j?.outcome?.status === "dispatched" || j?.lockHeld)) {
         const extraAdmit = await step("admit", admitWaitingNodes)
         if (extraAdmit?.admitted?.length) {
           admission?.admitted?.push?.(...extraAdmit.admitted)

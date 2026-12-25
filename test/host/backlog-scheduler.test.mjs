@@ -598,7 +598,7 @@ test("persistent jobrun lock stays active across restart until terminal, indepen
 
 for (const slots of [1, 2]) test(`a verified parked handoff frees one of ${slots} slots and serves the next issue`, async t => {
   const { pass, policy, manifest, sb, realRepo } = await createPassFixture(t)
-  manifest.maxConcurrentWorktrees = slots
+  policy.manifestsById.set(STATION_ID, { ...manifest, maxConcurrentWorktrees: slots })
   const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
   const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308), makeIssue(1309)] })
   let clock = NOW
@@ -615,6 +615,7 @@ for (const slots of [1, 2]) test(`a verified parked handoff frees one of ${slots
   const snap = await pass.read()
   const order = snap.orders[0]
   const task = snap.tasks.find(t => t.kind === "station")
+  assert.ok(task, JSON.stringify(snap.orders))
   if (slots === 2) await runJob("parallel")
   assert.equal((await pass.read()).records.find(r => r.space === "backlog").data.activeOrders.length, slots)
   const url = `https://github.com/${REPO}/issues/1307`
