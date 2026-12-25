@@ -13,7 +13,7 @@ Orchard is fictional. Everything below runs against the local product module wit
 
 ## Plan the release
 
-Run each example from the repository root with a [supported Node version](../README.md#runtime-decision). These are internal module APIs, not supported package subpath exports.
+Run each example from the repository root with a [supported Node version](../README.md#requirements). These are internal module APIs, not supported package subpath exports.
 
 ```sh
 node --input-type=module <<'JS'

@@ -1,62 +1,105 @@
-# Escoffier for OpenCode V2
+# Escoffier
 
-**0.4.0 · The Rail · Standalone public plugin.** [Project website](https://patrick-leb.github.io/escoffier/) · Start with [the sandbox](docs/install.md) or [an offline order](docs/first-order.md). Neither exercise needs a provider account.
+Coordinate AI coding agents across projects in OpenCode V2 using isolated git worktrees, a local SQLite ledger, and a live read-only order board.
 
-Escoffier is designed to answer three questions across projects: **Who owns this work? What can start now? What needs my decision?** You give an order in OpenCode. Each project keeps its own lead, worktrees and review process. A shared local ledger called **The Pass** records the handoffs.
+`v0.4.0` · MIT · [Website](https://patrick-leb.github.io/escoffier/) · [Local setup](docs/install.md) · [5-minute offline walkthrough](docs/first-order.md)
 
-**Dispatch works by default.** Once Head Chef calls `pass_dispatch`, `pass_schedule`, `pass_settings` or `pass_recover`, a valid proposal goes ahead without a separate approval prompt. To require one, install a [`verifyConsent` wrapper](docs/approvals.md). Work Jira requires a separate site-specific scope check. These gates do not cancel previously admitted work.
+You give one order in OpenCode. Each repository keeps its own supervisor, concurrency limits, and review rules, while Escoffier tracks dependencies and handoffs so stations do not step on each other.
 
-## Start here
+## How it works
 
-| I want to… | Read |
-|---|---|
-| Watch active orders, live Stations and history on the read-only board | [The Rail](docs/rail.md) |
-| Install from source, check the native host or uninstall | [Local setup and sandbox](docs/install.md) |
-| Try an example without changing my setup | [Your first order](docs/first-order.md) |
-| Run a real dependency graph and simulate waking a scheduler | [Offline labs](docs/offline.md) |
-| Trace a missed merge from Core or Market to Website | [Orchard product walkthrough](docs/orchard.md) |
-| Understand who can approve or change work | [Roles, decisions and handoffs](docs/flow.md) |
-| Compare Home and Work, review defaults or enable optional compaction | [Configuration reference](docs/configuration.md) |
-| Check tool inputs and interpret an order's status | [Conversation tools](docs/tools.md) |
-| See how finished, failed or blocked orders wake Head Chef | [Automatic notifications](docs/notifications.md) |
-| Approve one proposal from a separate signing device | [Offline approval cookbook](docs/approvals.md) |
-| Attach trusted read-only jobs or review the Slack boundary | [Provider wrappers](docs/providers.md) |
-| Let the kitchen repair itself, with a regression test each time | [Sous Chef](docs/sous-chef.md) |
-| Run opt-in deterministic GitHub backlog intake with atomic Pass handoff | [Backlog scheduler](docs/backlog-scheduler.md) |
-| Generate a read-only weekly Kitchen Scorecard digest | [Telemetry digest](docs/telemetry.md) |
-| Add a station, route a feature or plan a briefing | [Customization recipes](docs/recipes.md) |
-| Register a local repo from Home Head Chef | [Conversational onboarding](docs/tools.md#register-a-project) |
-| Review provider access and merge gates | [Safety boundaries](docs/safety.md) |
-| Diagnose a stalled order or undo a rollout | [Troubleshooting and recovery](docs/recovery.md) |
+```text
+You ──▶ Head Chef (plan & dispatch)
+             │
+             ▼
+         The Pass (local SQLite ledger) ──▶ The Rail (read-only TUI / Desktop board)
+          ↙      ↘
+  Station A      Station B   (one repo each, persistent supervisor, isolated git worktrees)
+      │              │
+   Cooks          Cooks
+```
 
-## What you can rely on
+- **Head Chef** — the primary OpenCode agent you talk to. Plans and dispatches orders; never edits project code directly.
+- **Stations** — one per repository, each with a persistent `chef-de-partie` supervisor, concurrency limits, and isolated git worktrees for line cooks.
+- **The Pass** — a shared local SQLite ledger (`pass.sqlite`) that tracks orders, dependencies, slot reservations, leases, and handoffs.
+- **[The Rail](docs/rail.md)** — a read-only live board (`/rail` in OpenCode Terminal and experimental Desktop GUI) showing active orders, live Stations, and automations.
 
-The evidence below covers the standalone plugin and its individual components. It does not certify unattended live provider deployments.
+## Quickstart
 
-| Status | Scope |
-|---|---|
-| Verified offline | The Pass: SQLite reservations, dependencies, task leases, atomic `batch`, `onWrite` / cross-process watch, reload handoff and recovery. |
-| Verified with local data and fakes | Service: clock calculations, intake decisions, briefings and guarded Slack logic. |
-| Verified with simulated evidence | Product: routing, merge audits, cleanup decisions, read-only adapters and downstream impact detection. |
-| Native smoke test | OpenCode 2.5.1 activation, Head permission checks and SQLite initialization; OpenCode 2.6.7 packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery. |
-| Tested with a simulated host | Signed approval, Jira scope checks, station handoff, persistent `supervisor:<stationId>` sessions, autonomous follow-through, pre-compaction `knowledge` consolidation, Pass `worktree` safe cleanup, scheduling, uncertain delivery, hold release, durable drift candidates, Slack teardown, opt-in compaction (`autoCompactTokens: 276000`), and event-driven Rail (`changed` invalidation, master-detail Desktop GUI, Automations tab, live Stations, `escoffier.rail` RPC, TUI). |
-| Not verified end to end | Live OpenCode Desktop app rendering and trust-prompt approval, mobile pairing and remote access, live model and cook execution, unattended external jobs, Slack delivery and forge or tracker mutations. |
-| Not activated | GitHub, GitLab, Jira, Slack and optional Kitchen Memory. |
-| Outside the design | Rail approvals or actions, mobile Rail UI, Slack DMs or group DMs, unattended sensitive merges, automatic elevation of permissions. |
-
-The [offline labs](docs/offline.md) run implementation code. The handbook tests load both example policies through the host parser. The [operating model](docs/flow.md) describes the full intended workflow. Review [what loading connects](docs/install.md#what-loading-does-not-connect) and [who can answer an approval](docs/safety.md#an-order-is-not-an-approval) before planning a rollout.
-
-## Runtime decision
-
-`opencode-escoffier` targets Node.js `^22.15.0 || >=24` (22.15 or newer within 22, or 24 and later) and pins `@opencode/plugin@2.5.1`.
-
-The SQLite driver was probed on Node 24.1.0 and in OpenCode 2.5.1 with embedded Bun 1.4.4. Full assembled-plugin activation passed the native load test on OpenCode 2.5.1; OpenCode 2.6.7 passed native smoke tests for packaged `escoffier.rail` RPC and `/api/plugin/gui?id=escoffier&include=files` (with `location`) delivery only. Full activation on other host versions has not been verified. See [storage requirements](docs/recovery.md#pass-will-not-open).
-
-From the repository root, with a supported Node.js version:
+Escoffier is installed from source (there is no public npm release yet). Clone the repo and verify the offline docs and modules without any provider accounts or live tokens:
 
 ```sh
+git clone https://github.com/patrick-leb/escoffier.git
+cd escoffier
 npm ci --ignore-scripts
 node --test test/docs/*.test.mjs
 ```
 
-This checks navigation and runs reviewed examples with disposable state. It does not load OpenCode, contact a provider or write operator state.
+To run the native OpenCode smoke test (requires OpenCode 2.5.1 and an available loopback port):
+
+```sh
+ESCOFFIER_PROFILE=home node --test test/integration/native-host.test.mjs
+```
+
+To wire the plugin into a project's `opencode.json`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [{
+    "package": "/opt/escoffier",
+    "options": {
+      "profile": "home",
+      "stations": [".opencode/stations/demo.json"],
+      "mode": "observe",
+      "jobs": [],
+      "catalog": [],
+      "memory": false,
+      "slack": { "enabled": false, "team": null, "channels": [] }
+    }
+  }]
+}
+```
+
+See [Local setup and sandbox](docs/install.md) for the full policy and station manifest setup, or run [Your first order](docs/first-order.md) to trace an order offline without changing your environment.
+
+## Documentation
+
+### Getting started
+
+- [Local setup and sandbox](docs/install.md) — install from source, verify OpenCode, register a station, or uninstall.
+- [Your first order](docs/first-order.md) — trace a report-only order offline in five minutes.
+- [Roles, decisions and handoffs](docs/flow.md) — how Head Chef, Stations, The Pass, and cooks coordinate delivery.
+- [The Rail](docs/rail.md) — watch active orders, live Stations, and history on the read-only board.
+
+### Configuration and operations
+
+- [Configuration reference](docs/configuration.md) — compare Home and Work profiles, defaults, and optional compaction.
+- [Conversation tools](docs/tools.md) — tool inputs, status output, and [conversational repo onboarding](docs/tools.md#register-a-project).
+- [Automatic notifications](docs/notifications.md) — how finished, failed, or blocked orders wake Head Chef.
+- [Customization recipes](docs/recipes.md) — add a station, split a feature across repos, or schedule a briefing.
+- [Safety boundaries](docs/safety.md) — provider access limits, approval boundaries, and merge gates.
+- [Signed approvals](docs/approvals.md) — require out-of-band approval from a separate signing device (`verifyConsent`).
+- [Troubleshooting and recovery](docs/recovery.md) — diagnose stalled orders, slot holds, or storage errors.
+
+### Integrations, automation, and labs
+
+- [Provider wrappers](docs/providers.md) — attach trusted read-only jobs, Jira scope checks, and Work Slack boundaries.
+- [Backlog scheduler](docs/backlog-scheduler.md) — opt-in deterministic GitHub backlog intake with atomic Pass handoff.
+- [Sous Chef](docs/sous-chef.md) — opt-in self-repair that orders fixes with regression tests when the kitchen hits errors.
+- [Telemetry digest](docs/telemetry.md) — generate a read-only weekly Kitchen Scorecard.
+- [Offline labs](docs/offline.md) — run a real dependency graph and simulate waking a scheduler locally.
+- [Orchard walkthrough](docs/orchard.md) — trace cross-repo routing and missed downstream merges offline.
+- [Verification status](docs/status.md) — detailed test coverage, native smoke tests, and what is not yet verified end to end.
+
+## Requirements
+
+- Node.js `^22.15.0 || >=24`
+- `@opencode/plugin@2.5.1`
+- Native smoke-tested on OpenCode `2.5.1` (full plugin activation) and `2.6.7` (`escoffier.rail` RPC and GUI bundle delivery). See [storage requirements](docs/recovery.md#pass-will-not-open) and [Verification status](docs/status.md) for SQLite and host details.
+
+## Status
+
+- **Default dispatch:** Valid proposals from Head Chef go ahead without a separate approval prompt; install a [`verifyConsent` wrapper](docs/approvals.md) to require out-of-band sign-off.
+- **What is tested:** The SQLite ledger, service logic, product routing, and simulated host/Rail flows run under automated tests; native load smoke tests cover OpenCode 2.5.1 and 2.6.7 Rail delivery.
+- **Not yet verified end to end:** Live OpenCode Desktop app rendering, mobile pairing, live model/cook execution, and external provider integrations (GitHub, GitLab, Jira, Slack). See [Verification status](docs/status.md) for the complete matrix.

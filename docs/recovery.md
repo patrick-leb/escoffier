@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Preview runbook
 
-**Using the offline tutorial?** Start [your first order](first-order.md) and the [two module labs](offline.md) from the repository root. Compare `node --version` with the [runtime requirements](../README.md#runtime-decision). No token or OpenCode service is needed. The ledger states and clock decisions below are implemented locally; host and provider procedures are rollout guidance.
+**Using the offline tutorial?** Start [your first order](first-order.md) and the [two module labs](offline.md) from the repository root. Compare `node --version` with the [runtime requirements](../README.md#requirements). No token or OpenCode service is needed. The ledger states and clock decisions below are implemented locally; host and provider procedures are rollout guidance.
 
 ## Pass will not open
 

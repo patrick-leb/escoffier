@@ -6,7 +6,7 @@ Start with a small request: **“Investigate the empty cart in the demo app. Rep
 
 ## 1. Inspect the example
 
-From the repository root, run this read-only exercise with a [supported Node.js version](../README.md#runtime-decision):
+From the repository root, run this read-only exercise with a [supported Node.js version](../README.md#requirements):
 
 ```sh
 node --input-type=module <<'JS'

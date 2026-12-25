@@ -8,7 +8,7 @@ This page describes installing and verifying the standalone `patrick-leb/escoffi
 
 ## 1. Prepare the package
 
-Clone a reviewed checkout of `patrick-leb/escoffier` with [supported Node and storage](../README.md#runtime-decision). From the repository root:
+Clone a reviewed checkout of `patrick-leb/escoffier` with [supported Node and storage](../README.md#requirements). From the repository root:
 
 ```sh
 node --version

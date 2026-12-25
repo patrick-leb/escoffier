@@ -2,7 +2,7 @@
 
 [Handbook](../README.md) · Tested local modules · No accounts or installation
 
-Run these commands **from the repository root**, using a [supported Node version](../README.md#runtime-decision) and a POSIX shell. These examples import implementation files, not stable public SDK exports. Neither command starts OpenCode. The first uses a new temporary SQLite database; the second uses fixed dates and never sets a timer.
+Run these commands **from the repository root**, using a [supported Node version](../README.md#requirements) and a POSIX shell. These examples import implementation files, not stable public SDK exports. Neither command starts OpenCode. The first uses a new temporary SQLite database; the second uses fixed dates and never sets a timer.
 
 ## Lab 1: release two branches of an order
 
