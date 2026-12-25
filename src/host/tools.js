@@ -26,7 +26,8 @@ import {
   isSafeProposalId,
   isValidSource,
 } from "./constants.js"
-import { collectProfileOccupancy } from "./board.js"
+import { collectProfileOccupancy, resolveBoardTicketSource } from "./board.js"
+import { pullRequest } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import {
   buildPreviewCatalog,
@@ -86,6 +87,32 @@ function isValidForgeRef(ref) {
   return true
 }
 
+function archivedMergeReview(board, stationReg, source, records, profile, ref) {
+  if (board?.stationId !== stationReg.id || !Array.isArray(board.history) || stationReg.forgeRepo !== ref.repo) return null
+  const tickets = new Map()
+  for (const rec of records ?? []) {
+    if (rec.space === "ticket" && typeof rec.data?.source === "string") tickets.set(rec.key, rec.data.source)
+  }
+  const { forge, repo, number } = ref
+  let match = null
+  for (const entry of board.history) {
+    if (!isPlainObject(entry) || typeof entry.ticket !== "string" || !entry.ticket) continue
+    const resolved = resolveBoardTicketSource(entry.ticket, stationReg, tickets, profile)
+    if (!resolved.ok || resolved.source !== source) continue
+    // Check both claims independently: a matching number must not mask a conflicting URL.
+    const { pr, prUrl } = entry
+    if (pr == null && prUrl == null) continue
+    if (pr != null && (typeof pr !== "number" && typeof pr !== "string")) continue
+    if (pr != null && pullRequest({ forge, repo, pr })?.number !== number) continue
+    if (prUrl != null && pullRequest({ forge, repo, prUrl })?.number !== number) continue
+    if (match || (entry.stationId !== undefined && entry.stationId !== stationReg.id) ||
+        (entry.source !== undefined && entry.source !== source) || entry.state !== "MERGED" ||
+        entry.internalReviewVerdict !== "PASS" || entry.headSha !== ref.head) return null
+    match = entry
+  }
+  return match
+}
+
 /**
  * Verify a PR/MR delivery ref against forge state, occupancy review markers,
  * sensitive-path rules, and the node's effective landing policy.
@@ -119,9 +146,11 @@ export async function verifyDelivery({
     records,
     readBoard: deps.readBoard,
   })
-  const boardEntry = occ.ok
-    ? occ.byStation.get(stationId)?.entriesBySource?.get(source)?.entry ?? null
-    : null
+  const occupancy = occ.ok ? occ.byStation.get(stationId) : null
+  const active = occupancy?.entriesBySource.get(source)
+  const boardEntry = !active && occupancy && observed.state === "merged"
+    ? archivedMergeReview(occupancy.board, stationReg, source, records, profile, ref)
+    : active?.entry ?? null
   const review = {
     boardEntry,
     head: ref.head,
