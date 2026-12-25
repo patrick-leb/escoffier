@@ -1459,7 +1459,8 @@ test("followThroughTick reports executeRecoverAction and sendCookNudge exception
       enableSupervisors: true,
       readActivity: async () => ({ state: "idle", lastAt: 0 }),
       readBoard: () => {
-        if (failRecoverBoard && new Error().stack?.includes("followThroughTick")) {
+        // Fail admission after retry commits, not the new pre-retry safety read.
+        if (failRecoverBoard && new Error().stack?.includes("followThroughTick") && new Error().stack?.includes("admitWaitingNodes")) {
           throw new Error("boom in follow-through board read")
         }
         return { ok: true, board: { active: {} } }

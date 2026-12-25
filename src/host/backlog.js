@@ -1,4 +1,5 @@
 import { collectProfileOccupancy } from "./board.js"
+import { runningHandoff } from "../pass/validate.js"
 import {
   FORGE_REPO_RE,
   GITHUB_SOURCE_RE,
@@ -916,18 +917,9 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
       source: stateRec.data.source ?? null,
     }
   }
-  if (stateRec?.data?.orderId) {
-    const order = snap.orders.find((o) => o.id === stateRec.data.orderId)
-    const node = order?.nodes?.find((n) => n.id === (stateRec.data.nodeId ?? "n1"))
-    if (node && ((node.state !== "done" && node.state !== "failed") || node.held === true)) {
-      return {
-        blocked: true,
-        status: "busy",
-        reason: "active_backlog_order",
-        orderId: stateRec.data.orderId,
-        source: stateRec.data.source ?? null,
-      }
-    }
+  const active = runningHandoff(snap.orders, job.id, stateRec?.data?.orderId)
+  if (active) {
+    return { blocked: true, status: "busy", reason: "active_backlog_order", orderId: active.id, source: active.nodes[0].source }
   }
 
   const occupancy = collectProfileOccupancy({
@@ -1559,6 +1551,7 @@ export async function runBacklogJob({
   const putRes = await pass.apply({
     type: "put",
     id: `backlog:handoff:${job.id}:${runId}:${latestGuard.stateRec?.version ?? 0}`,
+    rev: latestSnap.rev,
     now: ts,
     space: BACKLOG_STATE_SPACE,
     key: job.id,
@@ -1801,13 +1794,9 @@ export async function preflightBacklogJob({
   if (stateRec?.data?.state === "pending_submit") {
     activeOrderClear = false
     blockers.push("pending_submit")
-  } else if (stateRec?.data?.orderId) {
-    const order = snap.orders.find((o) => o.id === stateRec.data.orderId)
-    const node = order?.nodes?.find((n) => n.id === (stateRec.data.nodeId ?? "n1"))
-    if (node && ((node.state !== "done" && node.state !== "failed") || node.held === true)) {
-      activeOrderClear = false
-    }
-    if (!activeOrderClear) blockers.push("active_backlog_order")
+  } else if (runningHandoff(snap.orders, job.id, stateRec?.data?.orderId)) {
+    activeOrderClear = false
+    blockers.push("active_backlog_order")
   }
   checks.activeOrderClear = activeOrderClear
 

@@ -20,6 +20,19 @@ function copy(value, depth = 0) {
 // A retried node gets a new task. Its earlier task, events and reports keep the old name.
 export const attemptKey = (orderId, {id, attempt}) => `${orderId}:${id}${attempt > 1 ? `#${attempt}` : ""}`
 
+// The immutable handoff survives rotation of the job's latest pointer and history.
+export function backlogJob(order) {
+  if (!order?.id.startsWith("bl-") || order.nodes.length !== 1) return null
+  const {brief, source} = order.nodes[0]
+  if (!brief?.startsWith(`[ESCOFFIER BACKLOG HANDOFF]\nsource: ${source}\n`)) return null
+  return /^jobId: ([^\s]+)$/m.exec(brief)?.[1] ?? null
+}
+
+export function runningHandoff(orders, job, latest, except = null) {
+  return orders.find(o => o.id !== except && (o.id === latest || backlogJob(o) === job) &&
+    o.nodes.some(n => n.state !== "done" && n.state !== "failed"))
+}
+
 // Admin orders have no worktree, so they never share slots with the work that does.
 export const isAdmin = source => typeof source === "string" && source.startsWith("admin:")
 

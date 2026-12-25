@@ -12,7 +12,7 @@ import {
   sha256Hex,
   supervisorBindingKey,
 } from "./constants.js"
-import { bindingKey, nodeBindingKey } from "../pass/validate.js"
+import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { safeRealpath } from "./policy.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
@@ -194,6 +194,9 @@ export async function enqueueNotifyEvent({
   stationId = null,
   kind,
   reason = null,
+  worktreePath = null,
+  saveGeneration = 1,
+  replaceVersion = 0,
   ref = null,
   mode = null,
   orderComplete = false,
@@ -213,11 +216,11 @@ export async function enqueueNotifyEvent({
   const ts = now()
   const res = await pass.apply({
     type: "put",
-    id: commandIdFor(eventKey, 0, "enqueue", ts),
+    id: commandIdFor(eventKey, replaceVersion, "enqueue", ts),
     now: ts,
     space: NOTIFY_SPACE,
     key: eventKey,
-    version: 0,
+    version: replaceVersion,
     data: {
       eventKey,
       status: "pending",
@@ -231,6 +234,8 @@ export async function enqueueNotifyEvent({
       kind: safeKeyPart(kind, 64),
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
+      ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree" && typeof worktreePath === "string"
+        ? { worktreePath, saveReason: reason, saveGeneration } : {}),
       mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
       ref: safeRef(ref),
@@ -433,6 +438,11 @@ export function formatNotificationText(event) {
   if (event.mode) lines.push(`mode: ${event.mode}`)
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
+  if (event.kind === "save_failed_worktree" && event.recipient === SUPERVISOR_RECIPIENT) {
+    lines.push(`Worktree (data only): ${JSON.stringify(event.worktreePath)}`)
+    lines.push("Station Chef de Partie: verify ownership and idle cooks, then save outstanding work safely. Do not delete files, publish secrets, retry the order or ask the user.")
+    return lines.join("\n")
+  }
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
     lines.push(`answer: ${event.answer}`)
     if (event.taskId) lines.push(`Report checkpoints and final outcome on taskId: ${event.taskId}.`)
@@ -542,7 +552,8 @@ async function drainNotifications({
       stationId: d.stationId ?? null,
       mode: d.mode ?? null,
       outcome: d.outcome ?? null,
-      reason: d.reason ?? null,
+      reason: d.saveReason ?? d.reason ?? null,
+      worktreePath: d.worktreePath,
       ...(typeof d.answer === "string" ? { answer: d.answer } : {}),
       orderComplete: Boolean(d.orderComplete),
       ref: safeRef(d.ref ?? null),
@@ -652,6 +663,14 @@ async function drainNotifications({
       expectedAgent = STATION_AGENT_ID
       const order = event.orderId ? snap.orders.find((o) => o.id === event.orderId) : null
       const node = order && event.nodeId ? order.nodes.find((n) => n.id === event.nodeId) : null
+      if (event.kind === "save_failed_worktree") {
+        const attempt = node && attemptKey(order.id, node)
+        const pending = attempt && findRecord(snap, "board-retire", attempt)?.data.state === "pending"
+        if (node?.state !== "failed" || (!node.held && !pending) || event.taskId !== `dispatch:${attempt}`) {
+          await persistNotify(existing, event, { status: "skipped", reason: "stale_save_assignment", nextAttemptAt: null })
+          continue
+        }
+      }
       const key = isOrder
         ? (order && node ? nodeBindingKey(order, node) : bindingKey(stationId, event.orderId))
         : supervisorBindingKey(stationId)
@@ -782,7 +801,9 @@ async function drainNotifications({
           : notificationMessageID({
               profile: policy.profile,
               sessionID: targetSessionID,
-              eventKey: event.eventKey,
+              eventKey: existing?.data?.saveGeneration > 1
+                ? `${event.eventKey}:save:${existing.data.saveGeneration}`
+                : event.eventKey,
             }))
       : null
     const attempts = (existing?.data?.attempts ?? 0) + 1

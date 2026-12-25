@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import {
   ADMIN_SOURCE_RE,
@@ -13,6 +14,7 @@ import {
   isPlainObject,
   isValidSource,
   sanitizeSlug,
+  sha256Hex,
 } from "./constants.js"
 import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
 import { isPathInside, safeRealpath } from "./policy.js"
@@ -325,6 +327,134 @@ export function getStationBoardPath(stationId, kitchenHome) {
   return path.join(kitchenHome, "state", sanitizeSlug(stationId), "board.json")
 }
 
+const lockOwner = token => `escoffier-${token}-${sha256Hex(os.hostname())}-`
+const lockPrefix = token => `.board-${lockOwner(token)}`
+const validToken = token => typeof token === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(token)
+
+// Only a matching durable intent on this host can identify a dead writer.
+// Never use lock age. The PID-specific directory also fences competing reapers:
+// only the winner of its rmdir can remove the outer manager lock.
+export function recoverRetirementLock(stationId, kitchenHome, token) {
+  if (!validToken(token)) return false
+  const lock = `${getStationBoardPath(stationId, kitchenHome)}.lock`
+  const probe = lstatSafe(lock)
+  if (!probe.exists) return !probe.error
+  const privateDir = dir => {
+    const stat = fs.lstatSync(dir)
+    return stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077)
+  }
+  try {
+    const parent = path.dirname(lock)
+    if (fs.realpathSync(parent) !== path.dirname(getStationBoardPath(stationId, fs.realpathSync(kitchenHome)))) return
+    // Accept only our exact relative link to a private sibling, or the previous
+    // directory-only format. Never traverse a foreign link when reclaiming.
+    const target = probe.stat.isSymbolicLink() ? fs.readlinkSync(lock) : null
+    if (target !== null && (probe.stat.uid !== process.getuid() || !target.startsWith(lockPrefix(token)) ||
+        !/^[A-Za-z0-9]{6}$/.test(target.slice(lockPrefix(token).length)))) return
+    const root = target ? path.join(parent, target) : lock
+    if (!privateDir(root)) return
+    const names = fs.readdirSync(root)
+    const prefix = lockOwner(token)
+    if (names.length !== 1 || !names[0].startsWith(prefix)) return
+    const pid = names[0].slice(prefix.length)
+    if (!/^[1-9]\d{0,9}$/.test(pid)) return
+    try { process.kill(Number(pid), 0); return } catch (err) { if (err.code !== "ESRCH") return }
+    const marker = path.join(root, names[0])
+    if (!privateDir(marker)) return
+    const files = fs.readdirSync(marker)
+    if (files.length) {
+      if (files.length !== 1 || !/^archive-[a-f0-9]{64}$/.test(files[0])) return
+      const staged = path.join(marker, files[0])
+      const stat = fs.lstatSync(staged)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() ||
+          files[0] !== `archive-${sha256Hex(fs.readFileSync(staged, "utf8"))}`) return
+      fs.unlinkSync(staged)
+    }
+    fs.rmdirSync(marker)
+    if (target) {
+      if (fs.readlinkSync(lock) !== target) return
+      fs.unlinkSync(lock)
+    }
+    fs.rmdirSync(root)
+    return true
+  } catch {
+    // Missing, inaccessible or concurrently reclaimed: normal lock acquisition decides.
+  }
+}
+
+// The manager uses mkdir(lock). Publish a fully marked private directory with
+// symlink's atomic create-if-absent semantics: both contenders see EEXIST, and
+// unlike rename this cannot replace an empty manager lock.
+export async function retireFailedBoard({ stationId, kitchenHome, board, ticket, commit, now, token }) {
+  const file = getStationBoardPath(stationId, kitchenHome)
+  const lock = `${file}.lock`
+  let root
+  let marker
+  const ownsLock = () => {
+    try { return fs.readlinkSync(lock) === path.basename(root) } catch { return false }
+  }
+  let staged
+  const blocked = reason => ({ ok: false, code: "blocked", reason })
+  let locked = false
+  let marked = false
+  let prepared = false
+  try {
+    if (!validToken(token)) return blocked("invalid_retirement_token")
+    const home = fs.realpathSync(kitchenHome)
+    if (fs.realpathSync(file) !== getStationBoardPath(stationId, home)) return blocked("unsafe_board_file")
+    const stat = fs.lstatSync(file)
+    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1) return blocked("unsafe_board_file")
+    root = fs.mkdtempSync(path.join(path.dirname(file), lockPrefix(token)))
+    marker = path.join(root, `${lockOwner(token)}${process.pid}`)
+    fs.mkdirSync(marker, { mode: 0o700 })
+    marked = true
+    const next = structuredClone(board)
+    const entry = next.active[ticket]
+    if (!entry || (next.stationId && next.stationId !== stationId)) return blocked("unverified_worktree_owner")
+    next.updatedAt = new Date(now()).toISOString()
+    next.history ??= []
+    next.history.unshift({ ...entry, ticket, state: "FAILED", closedAt: next.updatedAt, retirementId: token })
+    delete next.active[ticket]
+    const archive = JSON.stringify(next, null, 2) + "\n"
+    staged = path.join(marker, `archive-${sha256Hex(archive)}`)
+    fs.writeFileSync(staged, archive, { flag: "wx", mode: 0o600 })
+    prepared = true
+    fs.symlinkSync(path.basename(root), lock, "dir")
+    locked = true
+    const fresh = readBoardReadOnly(stationId, kitchenHome)
+    if (!fresh.ok || fresh.missing || JSON.stringify(fresh.board) !== JSON.stringify(board)) return blocked("board_changed")
+    // Keep manager capacity occupied until the revision-guarded Pass write succeeds.
+    const result = await commit()
+    if (result.ok) {
+      const current = readBoardReadOnly(stationId, kitchenHome)
+      if (!ownsLock() || !current.ok || JSON.stringify(current.board) !== JSON.stringify(board)) return blocked("board_changed")
+      fs.renameSync(staged, file)
+      prepared = false
+    }
+    return result
+  } catch (err) {
+    return blocked(!locked && err.code === "EEXIST" ? "board_locked" : "board_retirement_failed")
+  } finally {
+    if (locked && ownsLock()) fs.unlinkSync(lock)
+    if (prepared) fs.unlinkSync(staged)
+    if (marked) fs.rmdirSync(marker)
+    if (root) fs.rmdirSync(root)
+  }
+}
+
+export function checkRetainedCheckout(stationReg, record) {
+  const { worktreePath, branch } = record
+  const probe = lstatSafe(worktreePath)
+  if (probe.error || probe.exists) return { ok: false, reason: "retained_worktree", worktreePath }
+  try {
+    const ref = defaultRunGit(["-C", stationReg.root, "for-each-ref", "--format=%(refname)", `refs/heads/${branch}`])
+    if (ref.trim()) return { ok: false, reason: "retained_branch", worktreePath, branch }
+    return { ok: true }
+  } catch {
+    return { ok: false, reason: "unverifiable_worktree_git", worktreePath }
+  }
+}
+
 function lstatSafe(targetPath) {
   try {
     return { exists: true, stat: fs.lstatSync(targetPath) }
@@ -407,12 +537,13 @@ export function collectStationOccupancy({
   const entriesBySource = new Map()
   const passManagedSources = new Set()
   const passWorktreeRecords = new Map()
+  const legacyBySource = new Map()
 
   for (const rec of records || []) {
     if (rec?.space !== WORKTREE_SPACE || rec?.data?.stationId !== stationReg.id) continue
     const source = rec.data.source
     if (typeof source !== "string" || !isValidSource(source)) continue
-    passManagedSources.add(source)
+    if (rec.data.state !== "released") passManagedSources.add(source)
     passWorktreeRecords.set(source, rec)
     if (rec.data.state === "active" || rec.data.state === "held") {
       if (seenSources.has(source)) {
@@ -442,6 +573,8 @@ export function collectStationOccupancy({
   for (const [ticket, entry] of Object.entries(loaded.board.active)) {
     const resolved = resolveBoardTicketSource(ticket, stationReg, persistedTicketRecords, profile)
     if (!resolved.ok) return resolved
+    if (legacyBySource.has(resolved.source)) return { ok: false, reason: "duplicate_board_source_collision" }
+    legacyBySource.set(resolved.source, { ticket, entry })
     // Authoritative Pass worktree record exists for this source: ignore legacy board.json entry.
     if (passManagedSources.has(resolved.source)) continue
     if (!isValidSource(resolved.source)) {
@@ -461,6 +594,7 @@ export function collectStationOccupancy({
     occupied,
     entriesBySource,
     passWorktreeRecords,
+    legacyBySource,
     board: loaded.board,
   }
 }
@@ -512,7 +646,7 @@ function defaultInspectWorktreeGit(worktreePath) {
   }).trim()
   const status = execFileSync(
     "git",
-    ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching"],
+    ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"],
     {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
@@ -613,6 +747,49 @@ function inspectExistingTreePath({
   }
 }
 
+// Retire the slot, not the files or branch. Even a writer racing the final
+// inspection cannot lose work. Only the owning repo's linked checkout qualifies.
+function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome }) {
+  const { worktreePath, branch } = entry
+  const slug = sanitizeSlug(failed.ticket)
+  const refuse = reason => ({ ok: false, reason, worktreePath })
+  if (!slug || slug === "." || slug === ".." || !path.isAbsolute(worktreePath) ||
+      path.basename(worktreePath) !== slug || branch !== `chef/${sanitizeSlug(stationReg.id)}/${slug}` ||
+      (entry.ticket && entry.ticket !== failed.ticket) || (expectedBranch && branch !== expectedBranch) ||
+      (entry.orderId && entry.orderId !== failed.orderId) || (entry.nodeId && entry.nodeId !== failed.nodeId) ||
+      (entry.source && entry.source !== failed.source) || (entry.stationId && entry.stationId !== stationReg.id) ||
+      !(failed.fromPass ? ["active", "held"] : ["ESCALATED", "FAILED"]).includes(entry.state)) {
+    return refuse("unverified_worktree_owner")
+  }
+  if (entry.pr || entry.prUrl || failed.hasPr) return refuse("pr_present")
+  if ((entry.activeCooks ?? 0) !== 0) return refuse("active_cooks")
+  const parent = safeRealpath(stationWorktreesDir) ?? stationWorktreesDir
+  if (![stationWorktreesDir, parent].includes(path.dirname(worktreePath))) return refuse("unregistered_worktree_path")
+  const check = inspectExistingTreePath({
+    worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome, inspectGit: defaultInspectWorktreeGit,
+  })
+  const dirty = check.reason === "dirty_or_ignored_worktree"
+  if (!check.absent && !check.clean && !dirty) return check
+  try {
+    const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
+    const ref = `refs/heads/${branch}`
+    const head = git("for-each-ref", "--format=%(objectname)", ref)
+    if (!head && check.absent) return check
+    if (!/^[0-9a-f]{40,64}$/.test(head) || (expectedHead && head !== expectedHead)) return refuse("unverified_branch_head")
+    if (!check.absent) {
+      const treeGit = (...args) => defaultRunGit(["-C", worktreePath, ...args]).trim()
+      if (!fs.lstatSync(path.join(worktreePath, ".git")).isFile() ||
+          treeGit("rev-parse", "--path-format=absolute", "--git-common-dir") !== git("rev-parse", "--path-format=absolute", "--git-common-dir") ||
+          treeGit("rev-parse", "HEAD") !== head || /^[a-zS] /m.test(treeGit("ls-files", "-v"))) return refuse("unverified_worktree_git")
+    }
+    const unsaved = dirty ? check.reason :
+      !git("--no-replace-objects", "for-each-ref", `--contains=${head}`, "--format=%(refname)", "refs/remotes/origin/") ? "unpushed_commits" : null
+    return { ok: true, absent: check.absent, unsaved }
+  } catch {
+    return refuse("unverifiable_worktree_git")
+  }
+}
+
 function collectSourceEvidence({ source, stationReg, profile, records, board }) {
   const persistedTicketRecords = new Map()
   const mappedTickets = new Set()
@@ -698,7 +875,7 @@ function collectSourceEvidence({ source, stationReg, profile, records, board }) 
 /**
  * Verifies whether a terminal node can safely release its Pass slot.
  * NEVER invokes forced worktree cleanup (`cleanupWorktree` / `git branch -D` / `rm -rf`).
- * Requires positive filesystem absence verification for both tracker and direct sources:
+ * Requires positive absence verification except for an owned, saved failed checkout:
  * checks active board entries, archived board history, ticket/legacy mappings, worktree
  * directories, symlinks (including dangling symlinks), orphan dirty worktrees, and git worktree list.
  */
@@ -716,13 +893,14 @@ export function verifySafeForRelease({
   kitchenHome,
   inspectGit = defaultInspectWorktreeGit,
   listGitWorktrees = defaultListGitWorktrees,
+  failed = null,
 }) {
   if (!stationReg?.id || !kitchenHome) {
     return { ok: false, reason: "unverifiable_release_context" }
   }
 
-  // 1. Active board entry ALWAYS blocks release (never release while active on board)
-  if (boardEntry) {
+  // 1. Only a verified failed attempt can retire an active entry.
+  if (boardEntry && !failed) {
     const worktreePath = boardEntry.worktreePath
     if (!worktreePath || typeof worktreePath !== "string") {
       return { ok: false, reason: "unverifiable_board_entry" }
@@ -775,6 +953,19 @@ export function verifySafeForRelease({
     }
   }
 
+  let retainedPath = null
+  let unsaved = null
+  if (failed && boardEntry) {
+    if (typeof boardEntry.worktreePath !== "string") return { ok: false, reason: "unverifiable_board_entry" }
+    const result = verifyFailedTree({ stationReg, boardEntry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome })
+    if (!result.ok) return result
+    unsaved = result.unsaved
+    if (!result.absent) {
+      retainedPath = safeRealpath(boardEntry.worktreePath)
+      if (!retainedPath) return { ok: false, reason: "worktree_changed" }
+    }
+  }
+
   // 4. Positive absence check on EVERY archived board.history worktreePath for this source
   for (const archivedPath of ev.archivedWorktreePaths) {
     const check = inspectExistingTreePath({
@@ -800,6 +991,7 @@ export function verifySafeForRelease({
   if (stationDirProbe.exists) {
     for (const slug of ev.candidateSlugs) {
       const candidatePath = path.join(stationWorktreesDir, slug)
+      if (retainedPath && safeRealpath(candidatePath) === retainedPath) continue
       const check = inspectExistingTreePath({
         worktreePath: candidatePath,
         stationReg,
@@ -835,6 +1027,7 @@ export function verifySafeForRelease({
       }
 
       const lower = name.toLowerCase()
+      if (retainedPath && safeRealpath(entryPath) === retainedPath) continue
       if (ev.candidateSlugs.has(lower)) {
         const check = inspectExistingTreePath({
           worktreePath: entryPath,
@@ -879,10 +1072,15 @@ export function verifySafeForRelease({
     return { ok: false, reason: gitList?.reason ?? "unverifiable_git_worktree_list" }
   }
   const realRepoRoot = safeRealpath(stationReg.root) ?? stationReg.root
+  let registered = false
   for (const wt of gitList.entries || []) {
     if (!wt?.path) continue
     const realWt = safeRealpath(wt.path) ?? wt.path
     if (realWt === realRepoRoot) continue
+    if (retainedPath && realWt === retainedPath && wt.branch === boardEntry.branch) {
+      registered = true
+      continue
+    }
     const wtBase = path.basename(wt.path).toLowerCase()
     const branchPrefix = `chef/${stationSlug}/`
     const branchTicket =
@@ -898,5 +1096,8 @@ export function verifySafeForRelease({
     }
   }
 
+  if (retainedPath && !registered) return { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
+  if (unsaved) return { ok: false, reason: unsaved, worktreePath: boardEntry.worktreePath, needsSave: true }
+  if (retainedPath) return { ok: true, mode: "verified_saved" }
   return { ok: true, mode: isPureDirectReportOnly ? "direct_no_tree" : "verified_absent" }
 }

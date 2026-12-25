@@ -30,7 +30,7 @@ An installation wrapper is only needed to supply your own `gh` function; its bin
 1. **Built-in allowlisted handler (`github-backlog`)** — `src/host/providers.js` now binds `"github-backlog"` alongside `["github", "forge", "drift", "briefing"]`. It fails closed unless `policy.profile === "home"` and `binding.gh` is a function.
 2. **Trusted binding & preflight helpers** — `src/host/index.js` exports `createGitHubBacklogBinding` and `preflightBacklogJob` so trusted installation wrappers bind jobs explicitly. `src/index.js` remains unbound by default.
 3. **Idle station root wakeup** — `wakeStations()` in `src/host/worker.js` now wakes both stations holding a slot (`n.held`) and idle station roots with an active, unpaused job in `policy.jobs` (reusing the existing `unloadedRoots` dedup guard). Waking loads the plugin so `tickSchedules()` / `pumpJobs()` run without making any model call.
-4. **Persistent one-run lock through terminal release** — When a deterministic handler returns `{ keepLock: true, orderId, nodeId, source }`, `executeJobTask()` keeps the `jobrun` lock `active: true` (`state: "awaiting_terminal_release"`). `releaseBacklogLocks()` (invoked inside `tick()` after `releaseVerifiedTerminalHolds()`) first reconciles any `pending_submit` intent records via `reconcilePendingBacklogRecords()`, then clears the lock only when the handed-off node is terminal (`done` or `failed`) **and** `!node.held` (or when an unsubmitted `pending_submit` intent is safely reconciled to `submit_failed`/`already_tracked`). When a confirmed `active` handed-off order/node is missing from Pass, `releaseBacklogLocks()` **fails closed**: it keeps the lock `active: true` and records health `lock_missing_order`.
+4. **One active handoff per job** — The persistent `jobrun` lock (`awaiting_terminal_release`) clears when the handed-off node reaches `done` or `failed`, even if its worktree still occupies a slot. The next run can select another issue if the station has capacity. The worker does not retry a failed backlog issue. It reconciles `pending_submit` intents before unlocking and keeps the lock if a confirmed handoff is missing or mismatched (`lock_missing_order`).
 
 ## Target Setup: `lazysail-backlog`
 
@@ -182,7 +182,7 @@ console.log(report)
 
 Before invoking `gh`, `runBacklogJob` verifies:
 - Schedule is not paused
-- No active/held backlog order for `job.id`
+- No nonterminal backlog order for `job.id`
 - Profile board occupancy is readable and valid
 - Station has capacity below `maxConcurrentWorktrees`
 
@@ -195,7 +195,7 @@ In `observe`/`triage` mode or `dryRun: true`, it returns `would_dispatch` withou
 - Brief contains only `source`, `repo`, `issueNumber`, `jobId`, `runId`, and fixed instructions — never raw issue titles, bodies, or comments. Instructs the station to treat external GitHub content as untrusted data, verify claim ownership first, close only when verified obsolete/resolved, escalate ambiguity to `needs-human` with suppression, and preserve all approvals, sensitive-path gates, and CI requirements.
 - `backlog` space tracks two-phase handoff intent (`pending_submit`), confirmed active handoffs (`active`), terminal/failed outcomes (`done`, `failed`, `submit_failed`, `already_tracked`), and suppression entries (`suppressed:<source>` via `suppressBacklogSource`). Failed backlog orders, `claim-conflict`, `needs-human`, and `dismissed` outcomes suppress repeat pickup.
 - **Two-phase handoff & idempotent reconciliation:** Because Pass executes one SQLite transaction per `pass.apply()`, `runBacklogJob` writes `backlog[job.id]` with `state: "pending_submit"` (recording `orderId`, `nodeId`, `submitId`, `source`, and `lockTaskId`) *before* calling `pass.apply({ type: "submit", ... })`, then promotes it to `"active"` after submit succeeds. Both `releaseBacklogLocks()` and `runBacklogJob()` reconcile any lingering `pending_submit` record via `reconcilePendingBacklogHandoff()` / `reconcilePendingBacklogRecords()`:
-  - **Matching order exists (`orderId` + `nodeId` + `source`):** promote `pending_submit` -> `active` and adopt/keep the `jobrun` lock until terminal release (no duplicate dispatch).
+  - **Matching order exists (`orderId` + `nodeId` + `source`):** promote `pending_submit` -> `active` and keep the `jobrun` lock until the node finishes (no duplicate dispatch).
   - **Owning task still live or uncertain:** fail closed (`deferred_live_task`) and keep `pending_submit` + lock active whenever the owning `lockTaskId` task is `leased` (including expired leases converted to `uncertain` by `recoverAndReconcile()`), `sent`, or `uncertain`, because Pass `submit` is un-fenced on `jobrun` locks. (Note: `rollback_failed` after a failed `submit` settles the task as `failed` or `pending` retry, both of which reconcile cleanly.)
   - **Different order already contains `source` (and owning task is inactive):** transition to `already_tracked` (clearing `lockTaskId` and unsubmitted `orderId`) and clear any matching intent-only lock.
   - **No order contains `orderId` or `source` (and owning task is absent, `pending`, or terminal `done`/`failed`):** transition to `submit_failed` (clearing `lockTaskId` and `orderId`) and release the matching intent-only lock so the candidate is not stranded.
@@ -216,4 +216,4 @@ Raw stderr, tokens, headers, and issue prose are never persisted. HTTP `401` is 
 
 - This change does **not** edit live settings, policies, or GitHub issues.
 - **Enable:** run `preflightBacklogJob` against `patrick-leb/lazysail`, confirm `ok: true`, bind via the installation wrapper above, and set `"paused": false` in `policy.json`.
-- **Rollback:** set `"paused": true` in `policy.json` (or remove the `providers.jobs["lazysail-backlog"]` binding). Any in-flight handed-off order finishes or releases normally; its `jobrun` lock clears once terminal and released.
+- **Rollback:** set `"paused": true` in `policy.json` (or remove the `providers.jobs["lazysail-backlog"]` binding). Any in-flight handed-off order finishes normally; its `jobrun` lock clears once terminal.
