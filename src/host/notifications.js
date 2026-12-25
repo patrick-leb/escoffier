@@ -195,6 +195,7 @@ export async function enqueueNotifyEvent({
   kind,
   reason = null,
   worktreePath = null,
+  saveGeneration = 1,
   replaceVersion = 0,
   ref = null,
   mode = null,
@@ -234,7 +235,7 @@ export async function enqueueNotifyEvent({
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
       ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree" && typeof worktreePath === "string"
-        ? { worktreePath, saveReason: reason } : {}),
+        ? { worktreePath, saveReason: reason, saveGeneration } : {}),
       mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
       ref: safeRef(ref),
@@ -662,10 +663,13 @@ async function drainNotifications({
       expectedAgent = STATION_AGENT_ID
       const order = event.orderId ? snap.orders.find((o) => o.id === event.orderId) : null
       const node = order && event.nodeId ? order.nodes.find((n) => n.id === event.nodeId) : null
-      if (event.kind === "save_failed_worktree" && (!node?.held || node.state !== "failed" ||
-          event.taskId !== `dispatch:${attemptKey(order.id, node)}`)) {
-        await persistNotify(existing, event, { status: "skipped", reason: "stale_save_assignment", nextAttemptAt: null })
-        continue
+      if (event.kind === "save_failed_worktree") {
+        const attempt = node && attemptKey(order.id, node)
+        const pending = attempt && findRecord(snap, "board-retire", attempt)?.data.state === "pending"
+        if (node?.state !== "failed" || (!node.held && !pending) || event.taskId !== `dispatch:${attempt}`) {
+          await persistNotify(existing, event, { status: "skipped", reason: "stale_save_assignment", nextAttemptAt: null })
+          continue
+        }
       }
       const key = isOrder
         ? (order && node ? nodeBindingKey(order, node) : bindingKey(stationId, event.orderId))
@@ -797,7 +801,9 @@ async function drainNotifications({
           : notificationMessageID({
               profile: policy.profile,
               sessionID: targetSessionID,
-              eventKey: event.eventKey,
+              eventKey: existing?.data?.saveGeneration > 1
+                ? `${event.eventKey}:save:${existing.data.saveGeneration}`
+                : event.eventKey,
             }))
       : null
     const attempts = (existing?.data?.attempts ?? 0) + 1

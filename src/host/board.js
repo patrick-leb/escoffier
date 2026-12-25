@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process"
 import fs from "node:fs"
+import os from "node:os"
 import path from "node:path"
 import {
   ADMIN_SOURCE_RE,
@@ -13,6 +14,7 @@ import {
   isPlainObject,
   isValidSource,
   sanitizeSlug,
+  sha256Hex,
 } from "./constants.js"
 import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
 import { isPathInside, safeRealpath } from "./policy.js"
@@ -325,14 +327,56 @@ export function getStationBoardPath(stationId, kitchenHome) {
   return path.join(kitchenHome, "state", sanitizeSlug(stationId), "board.json")
 }
 
+const lockOwner = token => `escoffier-${token}-${sha256Hex(os.hostname())}-`
+
+// Only a matching durable intent on this host can identify a dead writer.
+// Never use lock age. The PID-specific directory also fences competing reapers:
+// only the winner of its rmdir can remove the outer manager lock.
+export function recoverRetirementLock(stationId, kitchenHome, token) {
+  const lock = `${getStationBoardPath(stationId, kitchenHome)}.lock`
+  const probe = lstatSafe(lock)
+  if (!probe.exists) return !probe.error
+  const privateDir = dir => {
+    const stat = fs.lstatSync(dir)
+    return stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077)
+  }
+  try {
+    if (fs.realpathSync(lock) !== `${getStationBoardPath(stationId, fs.realpathSync(kitchenHome))}.lock` || !privateDir(lock)) return
+    const names = fs.readdirSync(lock)
+    const prefix = lockOwner(token)
+    if (names.length !== 1 || !names[0].startsWith(prefix)) return
+    const pid = names[0].slice(prefix.length)
+    if (!/^[1-9]\d{0,9}$/.test(pid)) return
+    try { process.kill(Number(pid), 0); return } catch (err) { if (err.code !== "ESRCH") return }
+    const marker = path.join(lock, names[0])
+    if (!privateDir(marker)) return
+    const files = fs.readdirSync(marker)
+    if (files.length) {
+      if (files.length !== 1 || !/^archive-[a-f0-9]{64}$/.test(files[0])) return
+      const staged = path.join(marker, files[0])
+      const stat = fs.lstatSync(staged)
+      if (!stat.isFile() || stat.nlink !== 1 || stat.uid !== process.getuid() ||
+          files[0] !== `archive-${sha256Hex(fs.readFileSync(staged, "utf8"))}`) return
+      fs.unlinkSync(staged)
+    }
+    fs.rmdirSync(marker)
+    fs.rmdirSync(lock)
+    return true
+  } catch {
+    // Missing, inaccessible or concurrently reclaimed: normal lock acquisition decides.
+  }
+}
+
 // worktree.mjs has no archive-only command. Use its mkdir mutex and atomic
 // replacement protocol, never its cleanup (which force-removes files and refs).
-export async function retireFailedBoard({ stationId, kitchenHome, board, ticket, commit, now }) {
+export async function retireFailedBoard({ stationId, kitchenHome, board, ticket, commit, now, token }) {
   const file = getStationBoardPath(stationId, kitchenHome)
   const lock = `${file}.lock`
-  const staged = path.join(lock, "archive")
+  const marker = path.join(lock, `${lockOwner(token)}${process.pid}`)
+  let staged
   const blocked = reason => ({ ok: false, code: "blocked", reason })
   let locked = false
+  let marked = false
   let prepared = false
   try {
     const home = fs.realpathSync(kitchenHome)
@@ -341,6 +385,8 @@ export async function retireFailedBoard({ stationId, kitchenHome, board, ticket,
     if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1) return blocked("unsafe_board_file")
     fs.mkdirSync(lock, { mode: 0o700 })
     locked = true
+    fs.mkdirSync(marker, { mode: 0o700 })
+    marked = true
     const fresh = readBoardReadOnly(stationId, kitchenHome)
     if (!fresh.ok || fresh.missing || JSON.stringify(fresh.board) !== JSON.stringify(board)) return blocked("board_changed")
     const next = fresh.board
@@ -348,9 +394,11 @@ export async function retireFailedBoard({ stationId, kitchenHome, board, ticket,
     if (!entry || (next.stationId && next.stationId !== stationId)) return blocked("unverified_worktree_owner")
     next.updatedAt = new Date(now()).toISOString()
     next.history ??= []
-    next.history.unshift({ ...entry, ticket, state: "FAILED", closedAt: next.updatedAt })
+    next.history.unshift({ ...entry, ticket, state: "FAILED", closedAt: next.updatedAt, retirementId: token })
     delete next.active[ticket]
-    fs.writeFileSync(staged, JSON.stringify(next, null, 2) + "\n", { flag: "wx", mode: 0o600 })
+    const archive = JSON.stringify(next, null, 2) + "\n"
+    staged = path.join(marker, `archive-${sha256Hex(archive)}`)
+    fs.writeFileSync(staged, archive, { flag: "wx", mode: 0o600 })
     prepared = true
     // Keep manager capacity occupied until the revision-guarded Pass write succeeds.
     const result = await commit()
@@ -366,6 +414,7 @@ export async function retireFailedBoard({ stationId, kitchenHome, board, ticket,
   } finally {
     if (locked) {
       if (prepared) fs.unlinkSync(staged)
+      if (marked) fs.rmdirSync(marker)
       fs.rmdirSync(lock)
     }
   }

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawnSync } from "node:child_process"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
@@ -591,12 +591,16 @@ test("persistent jobrun lock stays active across restart until terminal, indepen
   assert.equal(blRec.data.state, "done")
 })
 
-for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
+for (const scenario of ["clean", "absent", "pass", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
-    const { pass, policy, manifest, sb, realRepo } = await createPassFixture(t)
-    const safe = ["clean", "absent", "pass"].includes(scenario)
+    const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
+    const safe = ["clean", "absent", "pass", "crash", "rename"].includes(scenario)
     manifest.maxConcurrentWorktrees = safe ? 1 : 2
     const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const saveIds = []
+    if (scenario === "dirty") ctx.session.synthetic = async ({ id, metadata }) => {
+      if (metadata.kind === "save_failed_worktree") saveIds.push(id)
+    }
     const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308)] })
     const worker = (id, ledger = pass) => createWorker({
       ctx, pass: ledger, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: id,
@@ -642,6 +646,72 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
     }
     const raw = JSON.stringify({ stationId: STATION_ID, active: { 1307: entry }, history: [{ ticket: "123" }] })
     fs.writeFileSync(board, raw)
+    if (scenario === "crash") {
+      // Exit after SQLite commit, bypassing the manager lock's finally block.
+      const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+        import { openPass } from "./src/pass/index.js"
+        import { createWorker } from "./src/host/worker.js"
+        import { createFakeCtx } from "./test/host/helpers.mjs"
+        const { station, kitchenHome, file, orderId } = JSON.parse(process.argv[1])
+        const pass = await openPass({ file, profile: "home" })
+        const policy = { ok: true, profile: "home", stationsById: new Map([[station.id, station]]) }
+        const ctx = createFakeCtx({ directory: station.root, options: { profile: "home" } })
+        const worker = createWorker({ ctx, policy, kitchenHome, now: Date.now, pass: {
+          read: () => pass.read(),
+          async apply(cmd) {
+            const res = await pass.apply(cmd)
+            if (res.ok && cmd.type === "batch") process.exit(17)
+            return res
+          },
+        } })
+        await worker.releaseNode({ orderId, nodeId: "n1" })
+      `, JSON.stringify({ station: stationReg, kitchenHome: sb.kitchenHome, file: path.join(dir, "pass.sqlite"), orderId })], { encoding: "utf8" })
+      assert.equal(child.status, 17, child.stderr)
+      const lock = `${board}.lock`
+      const [name] = fs.readdirSync(lock)
+      const marker = path.join(lock, name)
+      const live = path.join(lock, name.replace(/-\d+$/, `-${process.pid}`))
+      fs.renameSync(marker, live)
+      await worker("live-owner").releaseVerifiedTerminalHolds()
+      assert.ok(fs.existsSync(live), "never reap a matching live owner")
+      fs.renameSync(live, marker)
+      fs.writeFileSync(path.join(lock, "unknown"), "foreign")
+      await worker("unknown-owner").releaseVerifiedTerminalHolds()
+      assert.ok(fs.existsSync(marker), "never reap a lock with unexpected contents")
+      fs.unlinkSync(path.join(lock, "unknown"))
+      assert.equal(fs.readFileSync(board, "utf8"), raw)
+    }
+    if (scenario === "rename") {
+      const rename = fs.renameSync
+      const mock = t.mock.method(fs, "renameSync", (from, to) => {
+        if (to === board) throw new Error("rename interrupted")
+        return rename(from, to)
+      })
+      const failed = await worker("fault").releaseNode({ orderId, nodeId: "n1" })
+      mock.mock.restore()
+      assert.equal(failed.reason, "board_retirement_failed")
+      assert.equal(fs.readFileSync(board, "utf8"), raw)
+      // A replacement ticket at the same path is not the original retirement.
+      fs.writeFileSync(board, JSON.stringify({ active: { 1307: { ...entry, createdAt: "new" } } }))
+      await worker("changed").releaseVerifiedTerminalHolds()
+      assert.equal(JSON.parse(fs.readFileSync(board)).active[1307].createdAt, "new")
+      fs.writeFileSync(board, raw)
+    }
+    if (scenario === "pass") {
+      // Publication succeeded but recording completion was interrupted.
+      await worker("after-rename", {
+        read: () => pass.read(),
+        apply: cmd => cmd.id.startsWith("archived:") ? { ok: false, code: "stale" } : pass.apply(cmd),
+      }).releaseNode({ orderId, nodeId: "n1" })
+      assert.equal(JSON.parse(fs.readFileSync(board)).history.length, 2)
+      assert.equal((await pass.read()).records.find(r => r.space === "board-retire").data.state, "pending")
+    }
+    if (["rename", "crash"].includes(scenario)) {
+      const interrupted = await pass.read()
+      assert.equal(interrupted.orders[0].nodes[0].held, false)
+      assert.equal(interrupted.records.find(r => r.space === "board-retire")?.data.state, "pending")
+      assert.equal(nextDeadline(interrupted, policy, NOW), NOW + 60_000)
+    }
     if (scenario === "clean") {
       fs.mkdirSync(`${board}.lock`)
       assert.equal((await worker("locked").releaseNode({ orderId, nodeId: "n1" })).reason, "board_locked")
@@ -668,6 +738,8 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
     const current = JSON.parse(fs.readFileSync(board, "utf8"))
     assert.equal(Object.keys(current.active).length, safe ? 0 : 1, "manager counts board.active, not Pass receipts")
     if (safe) {
+      assert.equal(fs.existsSync(`${board}.lock`), false)
+      assert.equal(snap.records.find(r => r.space === "board-retire")?.data.state, "done")
       assert.equal(current.history[0].ticket, "1307")
       assert.equal(current.history[1].ticket, "123")
     } else assert.equal(fs.readFileSync(board, "utf8"), raw)
@@ -703,6 +775,12 @@ for (const scenario of ["clean", "absent", "pass", "ignored", "unpushed", "dirty
         const restored = (await pass.read()).records.find(r => r.key === note.key).data
         assert.equal(restored.status, "delivered")
         assert.equal(restored.reason, "dirty_or_ignored_worktree")
+        assert.equal(saveIds.length, 2)
+        assert.equal(saveIds[1], saveIds[0], "same assignment keeps its synthetic id")
+        git(tree, "commit", "-am", "save locally")
+        await worker("unpushed").tick()
+        assert.equal(saveIds.length, 3)
+        assert.notEqual(saveIds[2], saveIds[1], "changed save reason needs a new synthetic id")
       }
       if (scenario === "ignored") {
         fs.unlinkSync(path.join(tree, ".env"))

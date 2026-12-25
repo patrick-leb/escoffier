@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import {
   DEFAULT_LEASE_TTL_MS,
   JIRA_SOURCE_RE,
@@ -10,7 +11,7 @@ import {
   sha256Hex,
 } from "./constants.js"
 import { attemptKey } from "../pass/validate.js"
-import { checkRetainedCheckout, cleanupHostWorktree, collectProfileOccupancy, retireFailedBoard, verifySafeForRelease, worktreeKey } from "./board.js"
+import { checkRetainedCheckout, cleanupHostWorktree, collectProfileOccupancy, recoverRetirementLock, retireFailedBoard, verifySafeForRelease, worktreeKey } from "./board.js"
 import {
   ensureAboyeurRoot,
   reconcileUncertainDispatch,
@@ -137,6 +138,9 @@ export function nextDeadline(snap, policy, at) {
   }
 
   for (const rec of snap.records) {
+    if (rec.space === "board-retire" && rec.data.state === "pending" && policy.activeLocalStationIds?.has(rec.data.stationId)) {
+      consider(at + 60_000)
+    }
     if (rec.space === "notify" && rec.data?.status === "retrying") {
       const nextAt = rec.data.nextAttemptAt
       if (Number.isFinite(nextAt) && nextAt > at) consider(nextAt)
@@ -1210,12 +1214,23 @@ export function createWorker({
     if (!checkOnly && node.state !== "done" && node.state !== "failed") {
       return { ok: false, code: "conflict", reason: "node_not_terminal", state: node.state }
     }
-    if (!node.held && !checkOnly) {
+    const retirementKey = attemptKey(orderId, node)
+    const retirement = findRecord(snap, "board-retire", retirementKey)
+    const pending = retirement?.data.state === "pending" ? retirement.data : null
+    if (!node.held && !checkOnly && !pending) {
       return { ok: true, alreadyReleased: true, node }
     }
 
     const stationReg = policy.stationsById.get(node.station)
     if (!stationReg) return { ok: false, code: "missing", reason: "unregistered_station" }
+    if (pending) {
+      if (checkOnly || node.held || node.state !== "failed" || pending.stationId !== node.station || pending.source !== node.source) {
+        return { ok: false, code: "blocked", reason: "board_retirement_pending" }
+      }
+      if (!recoverRetirementLock(node.station, kitchenHome, pending.token)) {
+        return { ok: false, code: "blocked", reason: "board_locked" }
+      }
+    }
 
     // Always read board & occupancy for BOTH direct and tracker sources (never bypass board/fs checks!)
     const occ = collectProfileOccupancy({
@@ -1287,6 +1302,19 @@ export function createWorker({
     const boardEntry = owner?.entry ?? null
     const legacyOwner = activeStationOcc.legacyBySource.get(node.source)
     const legacy = legacyOwner?.entry
+    const completeRetirement = data => pass.apply({
+      type: "put", id: `archived:${data.token}`, now: now(), space: "board-retire", key: retirementKey,
+      version: retirement?.version ?? 1, data: { ...data, state: "done" },
+    })
+    if (pending) {
+      if (activeStationOcc.board.history?.some(e => e?.retirementId === pending.token && e.ticket === pending.ticket)) {
+        await completeRetirement(pending)
+        return { ok: true, alreadyReleased: true, node }
+      }
+      if (!legacy || owner?.fromPass || legacyOwner.ticket !== pending.ticket || sha256Hex(JSON.stringify(legacy)) !== pending.entryHash) {
+        return { ok: false, code: "blocked", reason: "board_changed" }
+      }
+    }
     const failed = !checkOnly && node.state === "failed" ? {
       orderId, nodeId, source: node.source, ticket: owner?.ticket, fromPass: owner?.fromPass,
       hasPr: deliveries.some(r => r.data?.ref || r.data?.outcome === "pr-open"),
@@ -1344,6 +1372,12 @@ export function createWorker({
       const key = worktreeKey(node.station, node.source)
       const space = owner.fromPass ? "worktree" : "failed-release"
       const prior = findRecord(snap, space, key)
+      // The same transaction that drops the hold leaves a replayable publication
+      // intent. Only the original ticket may be archived, never its replacement.
+      const intent = pending ?? (legacy ? {
+        state: "pending", token: randomUUID(), stationId: node.station, source: node.source,
+        ticket: owner.ticket, entryHash: sha256Hex(JSON.stringify(legacy)),
+      } : null)
       const commit = () => pass.apply({
         type: "batch", id: `${release.id}:${snap.rev}`, now: release.now,
         commands: [{
@@ -1351,16 +1385,23 @@ export function createWorker({
           data: owner.fromPass
             ? { ...boardEntry, state: "released", holdReason: null, updatedAt: release.now }
             : { orderId, nodeId, worktreePath: boardEntry.worktreePath, branch: boardEntry.branch },
-        }, release],
+        }, release, ...(intent ? [{
+          type: "put", id: `archive:${intent.token}`, now: release.now, space: "board-retire", key: retirementKey,
+          version: 0, data: intent,
+        }] : [])],
       })
       const result = legacy ? await retireFailedBoard({
         stationId: node.station, kitchenHome, board: activeStationOcc.board, ticket: owner.ticket, now,
-        commit: () => {
+        token: intent.token,
+        commit: async () => {
+          if (pending && (await pass.read()).rev !== snap.rev) return { ok: false, code: "stale" }
           const checked = verify()
-          return checked.ok ? commit() : checked
+          if (!checked.ok) return checked
+          return pending ? { ok: true } : commit()
         },
       }) : await commit()
-      return result.ok ? { ok: true, node: result.value[1], mode: safety.mode } : result
+      if (result.ok && intent) await completeRetirement(intent)
+      return result.ok ? { ok: true, node: pending ? node : result.value[1], mode: safety.mode } : result
     }
     const relRes = await pass.apply(release)
     return relRes.ok ? { ok: true, node: relRes.value, mode: safety.mode, ...(didCleanup ? { cleaned: true } : {}) } : relRes
@@ -1530,12 +1571,14 @@ export function createWorker({
     const policy = getPolicy()
     if (!pass || !policy?.ok) return { released: [], preserved: [] }
     const snap = await pass.read()
+    const pending = new Set(snap.records.filter(r => r.space === "board-retire" && r.data.state === "pending").map(r => r.key))
     const released = []
     const preserved = []
 
     for (const order of snap.orders) {
       for (const node of order.nodes) {
-        if ((node.state !== "done" && node.state !== "failed") || !node.held) continue
+        if (node.state !== "done" && node.state !== "failed") continue
+        if (!node.held && !pending.has(attemptKey(order.id, node))) continue
         if (!policy.activeLocalStationIds.has(node.station)) continue
         const res = await releaseNode({ orderId: order.id, nodeId: node.id })
         if (node.state === "failed") {
@@ -1549,6 +1592,7 @@ export function createWorker({
             await enqueueNotifyEvent({
               pass, now, eventKey, orderId: order.id, nodeId: node.id, stationId: node.station, taskId: `dispatch:${attempt}`,
               kind: "save_failed_worktree", reason: res.reason, worktreePath: res.worktreePath,
+              saveGeneration: stale ? prior.version + 1 : data?.saveGeneration ?? 1,
               recipient: SUPERVISOR_RECIPIENT, replaceVersion: prior?.version ?? 0,
             })
           } else if (stale && data.status !== "skipped") {
