@@ -63,13 +63,10 @@ function parseArgs(argv) {
         options.stateDir = requireValue(argv, i, arg)
         i += 1
         break
-      case "--profile": {
-        const profile = requireValue(argv, i, arg)
-        if (!profile) throw new Error("Invalid value for --profile")
-        options.profile = profile
+      case "--profile":
+        options.profile = requireValue(argv, i, arg)
         i += 1
         break
-      }
       case "--window-days":
         options.windowDays = parsePositiveNumber(requireValue(argv, i, arg), arg)
         i += 1

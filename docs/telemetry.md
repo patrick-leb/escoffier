@@ -35,7 +35,8 @@ node src/telemetry/cli.js --format json --no-gh
 ## Join & Metric Formulas
 
 - **Session tree join:** Root sessions come from `session_message` rows where `type = 'user'` and `data.metadata.orderId` matches the order (supplemented by `task.result.sessionID` when present in `session_v2`). Child sessions are expanded recursively via `session_v2.parent_id`.
-- **Tokens:** Summed from `session_message` rows with `type IN ('assistant', 'compaction')` across the order tree. If no message rows exist for the order tree, totals fall back to `session_v2.tokens_*` columns.
+- **Comparability:** Before #38, parallel nodes at the same station shared one session per order. They now use separate sessions, so changes in turns and token use across that boundary may reflect session isolation. If one root names multiple orders, each gets the full tree; those totals overlap.
+- **Tokens:** Sum valid `assistant` and `compaction` messages across the tree. Each session without such rows contributes its own `session_v2.tokens_*` totals instead. Malformed OpenCode JSON rows are skipped.
   - `totalTokens = input + output + reasoning + cacheRead + cacheWrite`
   - `promptTokens = input + cacheRead + cacheWrite`
   - `cacheHitPct = promptTokens > 0 ? round((cacheRead / promptTokens) * 100, 1) : null`

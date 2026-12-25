@@ -10,7 +10,7 @@ const DEFAULT_PROFILE = "home"
 const DEFAULT_WINDOW_DAYS = 7
 const DEFAULT_BASELINE_DAYS = 28
 const DEFAULT_STALE_PR_HOURS = 48
-const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+const REPO_RE = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$/
 const ACTIVE_STATES = new Set(["reserved", "running", "dispatched", "leased", "in_progress"])
 const WAITING_STATES = new Set(["waiting", "pending"])
 const CORE_METRICS = [
@@ -79,6 +79,7 @@ export function isSqliteBusyError(error) {
  * @returns {{ passDbPath: string, opencodeDbPath: string, stateDir: string }}
  */
 export function defaultPaths(profile = process.env.OPENCODE_KITCHEN_PROFILE || DEFAULT_PROFILE) {
+  if (!["home", "work"].includes(profile)) throw new Error("Invalid --profile: expected home or work")
   const kitchenHome = process.env.OPENCODE_KITCHEN_HOME || path.join(os.homedir(), ".opencode-kitchen")
   const dataHome = process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share")
   return {
@@ -252,8 +253,7 @@ function readPassDb(passDbPath, warnings) {
     }
 
     if (tables.has("events")) {
-      const orderIds = Array.from(result.orders.keys()).sort((a, b) => b.length - a.length)
-      for (const row of db.prepare("SELECT id, type, now, receipt FROM events WHERE type = 'retry'").all()) {
+      for (const row of db.prepare("SELECT id, receipt FROM events WHERE type = 'retry'").all()) {
         const receipt = safeJsonParse(row.receipt)
         let orderId = null
         if (typeof receipt?.orderId === "string") {
@@ -265,7 +265,8 @@ function readPassDb(passDbPath, warnings) {
           if (owners?.size === 1) orderId = [...owners][0]
         }
         if (!orderId && typeof row.id === "string") {
-          orderId = orderIds.find((id) => row.id.includes(id)) ?? null
+          const matches = row.id.split(":").filter((id) => result.orders.has(id))
+          if (matches.length === 1) orderId = matches[0]
         }
         if (orderId) {
           result.retryEventsByOrder.set(orderId, (result.retryEventsByOrder.get(orderId) ?? 0) + 1)
@@ -303,9 +304,9 @@ function readOpencodeDb(opencodeDbPath, warnings) {
 
     if (tables.has("session_v2")) {
       const stmt = db.prepare(`
-        SELECT id, parent_id, agent, model,
+        SELECT id, parent_id, agent,
           tokens_input, tokens_output, tokens_reasoning, tokens_cache_read, tokens_cache_write,
-          time_created, time_updated, time_busy, time_idle, idle_outcome, resume_attempts
+          time_created, time_updated, time_idle, idle_outcome
         FROM session_v2
       `)
       for (const row of stmt.all()) {
@@ -324,7 +325,8 @@ function readOpencodeDb(opencodeDbPath, warnings) {
         SELECT session_id,
           json_extract(data, '$.metadata.orderId') AS order_id
         FROM session_message
-        WHERE type = 'user' AND json_extract(data, '$.metadata.orderId') IS NOT NULL
+        WHERE type = 'user' AND json_valid(data)
+          AND json_extract(data, '$.metadata.orderId') IS NOT NULL
       `)
       for (const row of rootStmt.all()) {
         if (typeof row.order_id !== "string" || typeof row.session_id !== "string") continue
@@ -333,7 +335,6 @@ function readOpencodeDb(opencodeDbPath, warnings) {
         result.rootsByOrderId.set(row.order_id, set)
       }
 
-      // Extract only token counts, agent name, status, and timestamps; never text/content/summary.
       const msgStmt = db.prepare(`
         SELECT session_id, type,
           json_extract(data, '$.agent') AS agent,
@@ -341,12 +342,9 @@ function readOpencodeDb(opencodeDbPath, warnings) {
           json_extract(data, '$.tokens.output') AS tokens_output,
           json_extract(data, '$.tokens.reasoning') AS tokens_reasoning,
           json_extract(data, '$.tokens.cache.read') AS tokens_cache_read,
-          json_extract(data, '$.tokens.cache.write') AS tokens_cache_write,
-          json_extract(data, '$.status') AS status,
-          json_extract(data, '$.time.created') AS time_created,
-          json_extract(data, '$.time.completed') AS time_completed
+          json_extract(data, '$.tokens.cache.write') AS tokens_cache_write
         FROM session_message
-        WHERE type IN ('assistant', 'compaction')
+        WHERE type IN ('assistant', 'compaction') AND json_valid(data)
       `)
       for (const row of msgStmt.all()) {
         if (typeof row.session_id !== "string") continue
@@ -357,15 +355,13 @@ function readOpencodeDb(opencodeDbPath, warnings) {
     }
 
     if (tables.has("session_part")) {
-      // Extract only tool name, status, numeric exit code, and error type; never input/content/message.
       const toolStmt = db.prepare(`
         SELECT session_id,
           json_extract(data, '$.name') AS name,
           json_extract(data, '$.state.status') AS status,
-          json_extract(data, '$.state.metadata.exit') AS exit_code,
-          json_extract(data, '$.state.error.type') AS error_type
+          json_extract(data, '$.state.metadata.exit') AS exit_code
         FROM session_part
-        WHERE type = 'tool'
+        WHERE type = 'tool' AND json_valid(data)
       `)
       for (const row of toolStmt.all()) {
         if (typeof row.session_id !== "string") continue
@@ -415,20 +411,19 @@ function readBoardEntries(stateDir, stationIds) {
 function findBoardReviewRounds(order, boardsByStation) {
   const matched = new Map()
   const orderId = order.id
-  const nodeIds = new Set(order.nodes.map((n) => n?.id).filter(Boolean))
-  const exactTickets = new Set([orderId, ...Array.from(nodeIds, (nid) => `${orderId}-${nid}`)])
   const stations = new Set(order.nodes.map((n) => n?.station).filter(Boolean))
 
   for (const stationId of stations) {
     const entries = boardsByStation.get(stationId)
     if (!entries) continue
+    const exactTickets = new Set([orderId])
+    for (const node of order.nodes) {
+      if (node?.station === stationId && node.id) exactTickets.add(`${orderId}-${node.id}`)
+    }
     for (const entry of entries) {
       const ticket = typeof entry.ticket === "string" ? entry.ticket : ""
       const branch = typeof entry.branch === "string" ? entry.branch : ""
-      const matches =
-        (ticket && (exactTickets.has(ticket) || ticket.startsWith(`${orderId}-`))) ||
-        (branch && (branch.endsWith(`/${orderId}`) || branch.includes(`/${orderId}-`)))
-      if (!matches) continue
+      if (!exactTickets.has(ticket) && !exactTickets.has(branch.split("/").at(-1))) continue
       const rounds = toFiniteNumber(entry.counters?.internalReviewRounds)
       if (rounds === null || rounds < 0) continue
       const dedupeKey = `${stationId}:${ticket || branch}`
@@ -502,7 +497,6 @@ function computeOrderMetrics(order, passData, opencodeData, boardsByStation) {
   }
   const treeIds = expandSessionTree(rootIds, opencodeData.childrenByParentId)
 
-  let hasMessageRows = false
   let tokensInput = 0
   let tokensOutput = 0
   let tokensReasoning = 0
@@ -542,8 +536,13 @@ function computeOrderMetrics(order, passData, opencodeData, boardsByStation) {
     }
 
     const messages = opencodeData.messagesBySession.get(sid) ?? []
-    if (messages.length > 0) {
-      hasMessageRows = true
+    if (messages.length === 0 && session) {
+      tokensInput += toFiniteNumber(session.tokens_input) ?? 0
+      tokensOutput += toFiniteNumber(session.tokens_output) ?? 0
+      tokensReasoning += toFiniteNumber(session.tokens_reasoning) ?? 0
+      tokensCacheRead += toFiniteNumber(session.tokens_cache_read) ?? 0
+      tokensCacheWrite += toFiniteNumber(session.tokens_cache_write) ?? 0
+    } else {
       for (const msg of messages) {
         const inp = toFiniteNumber(msg.tokens_input) ?? 0
         const out = toFiniteNumber(msg.tokens_output) ?? 0
@@ -582,19 +581,7 @@ function computeOrderMetrics(order, passData, opencodeData, boardsByStation) {
     }
   }
 
-  // Fallback to session_v2 rollups when no session_message assistant/compaction rows exist.
   const hasSessionData = treeIds.size > 0
-  if (!hasMessageRows && hasSessionData) {
-    for (const sid of treeIds) {
-      const session = opencodeData.sessionsById.get(sid)
-      if (!session) continue
-      tokensInput += toFiniteNumber(session.tokens_input) ?? 0
-      tokensOutput += toFiniteNumber(session.tokens_output) ?? 0
-      tokensReasoning += toFiniteNumber(session.tokens_reasoning) ?? 0
-      tokensCacheRead += toFiniteNumber(session.tokens_cache_read) ?? 0
-      tokensCacheWrite += toFiniteNumber(session.tokens_cache_write) ?? 0
-    }
-  }
 
   const promptTokens = hasSessionData ? tokensInput + tokensCacheRead + tokensCacheWrite : null
   const totalTokens = hasSessionData
@@ -808,9 +795,10 @@ function collectStalePrs({ repos, noGh, stalePrHours, nowMs, ghRunner }) {
     try {
       rawOutput = runGh(args)
     } catch (error) {
-      const reason = error?.code === "ENOENT" ? "gh_not_found" : error?.killed ? "timeout" : "gh_failed"
+      const timedOut = error?.code === "ETIMEDOUT" || error?.killed
+      const reason = error?.code === "ENOENT" ? "gh_not_found" : timedOut ? "timeout" : "gh_failed"
       if (!firstErrorReason) firstErrorReason = reason
-      warnings.push(`${repo}: ${reason} (${boundText(error?.message, 120)})`)
+      warnings.push(`${repo}: ${reason}`)
       continue
     }
 
@@ -877,7 +865,7 @@ function collectStalePrs({ repos, noGh, stalePrHours, nowMs, ghRunner }) {
  * @returns {object}
  */
 export function collectScorecard(options = {}) {
-  const profile = options.profile || process.env.OPENCODE_KITCHEN_PROFILE || DEFAULT_PROFILE
+  const profile = options.profile ?? (process.env.OPENCODE_KITCHEN_PROFILE || DEFAULT_PROFILE)
   const defaults = defaultPaths(profile)
   const passDbPath = options.passDbPath ?? defaults.passDbPath
   const opencodeDbPath = options.opencodeDbPath ?? defaults.opencodeDbPath

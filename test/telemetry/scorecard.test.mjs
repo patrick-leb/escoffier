@@ -124,7 +124,7 @@ function createOpencodeDb(filePath, { sessions = [], messages = [], parts = [] }
         m.seq ?? 1,
         m.time_created ?? null,
         m.time_updated ?? null,
-        JSON.stringify(m.data),
+        m.raw ?? JSON.stringify(m.data),
       )
     }
     const insPart = db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
@@ -137,7 +137,7 @@ function createOpencodeDb(filePath, { sessions = [], messages = [], parts = [] }
         p.call_id ?? null,
         p.time_created ?? null,
         p.time_updated ?? null,
-        JSON.stringify(p.data),
+        p.raw ?? JSON.stringify(p.data),
       )
     }
   } finally {
@@ -299,6 +299,59 @@ test("per-order metrics across pass.sqlite, opencode.db session tree, and board.
   // Ensure no message text leaked anywhere in JSON output
   const serialized = JSON.stringify(scorecard)
   assert.equal(serialized.includes("secret brief"), false)
+})
+
+test("malformed OpenCode rows do not hide siblings or disable per-session fallback", (t) => {
+  const dir = makeTempDir(t)
+  const opencodeDbPath = path.join(dir, "opencode.db")
+  createOpencodeDb(opencodeDbPath, {
+    sessions: [
+      { id: "root", agent: "chef-de-partie", time_created: NOW },
+      { id: "a", parent_id: "root", tokens_input: 999 },
+      { id: "b", parent_id: "root", tokens_input: 10, tokens_output: 2, tokens_cache_read: 5 },
+    ],
+    messages: [
+      { id: "bad-user", session_id: "root", type: "user", raw: "{" },
+      { id: "user", session_id: "root", type: "user", data: { metadata: { orderId: "ord" } } },
+      { id: "bad-turn", session_id: "b", type: "assistant", raw: "{" },
+      { id: "turn", session_id: "a", type: "assistant", data: { tokens: { input: 5 } } },
+    ],
+    parts: [
+      { session_id: "root", type: "tool", raw: "{" },
+      { session_id: "root", type: "tool", data: { name: "grep" } },
+    ],
+  })
+  const result = collectScorecard({ passDbPath: path.join(dir, "missing"), opencodeDbPath, now: NOW, noGh: true })
+  assert.deepEqual(result.warnings.map((w) => w.source), ["pass"])
+  const [order] = result.recentOrders
+  assert.equal(order.totalTokens, 22)
+  assert.equal(order.cacheHitPct, 25)
+  assert.equal(order.peakContext, 5)
+  assert.equal(order.chefDirectGreps, 1)
+})
+
+test("board and retry matches respect station, node and order boundaries", (t) => {
+  const stateDir = makeTempDir(t)
+  const passDbPath = path.join(stateDir, "pass.sqlite")
+  createPassDb(passDbPath, {
+    orders: [{ id: "ord-1", nodes: [{ station: "a", id: "n1" }, { station: "b", id: "n2" }] }],
+    events: ["retry:ord-1:n1", "retry:ord-10:n1"].map((id) => ({ id, type: "retry", now: NOW })),
+  })
+  mkdirSync(path.join(stateDir, "a"))
+  const counters = { internalReviewRounds: 2 }
+  writeFileSync(path.join(stateDir, "a", "board.json"), JSON.stringify({
+    active: [{ branch: "chef/a/ord-1-n1", counters }],
+    history: [
+      { ticket: "ord-1-2", counters },
+      { ticket: "ord-1-n2", counters },
+      { branch: "chef/a/ord-1-n10", counters },
+    ],
+  }))
+  const [order] = collectScorecard({
+    passDbPath, stateDir, opencodeDbPath: path.join(stateDir, "missing"), noGh: true,
+  }).orders
+  assert.equal(order.reviewRounds, 2)
+  assert.equal(order.retries, 1)
 })
 
 test("cacheHitPct returns null on zero, null, or NaN denominators and median handles even/odd", () => {
@@ -505,6 +558,20 @@ test("graceful handling for missing DBs, empty DBs, gh errors, and busy detector
   assert.equal(badJsonRes.flags.stalePrs.available, false)
   assert.equal(badJsonRes.flags.stalePrs.reason, "invalid_json")
 
+  const calls = []
+  const timeout = collectScorecard({
+    passDbPath: emptyPass,
+    opencodeDbPath: emptyOc,
+    repos: ["-bad/app", "../app", "owner/..", "acme-org/.github"],
+    ghRunner(args) {
+      calls.push(args[3])
+      throw Object.assign(new Error("private stderr"), { code: "ETIMEDOUT" })
+    },
+  })
+  assert.deepEqual(calls, ["acme-org/.github"])
+  assert.equal(timeout.flags.stalePrs.reason, "timeout")
+  assert.doesNotMatch(JSON.stringify(timeout), /private stderr/)
+
   // Busy/locked detector
   assert.equal(isSqliteBusyError({ errcode: 5 }), true)
   assert.equal(isSqliteBusyError({ errcode: 262 }), true) // 262 & 0xff === 6
@@ -522,6 +589,8 @@ test("CLI outputs valid JSON and Markdown with --no-gh and rejects invalid numer
   createOpencodeDb(opencodeDbPath)
 
   const cliPath = path.resolve("src/telemetry/cli.js")
+  assert.throws(() => execFileSync(process.execPath, [cliPath, "--profile", "../bad", "--no-gh"],
+    { stdio: "pipe" }), /expected home or work/)
   const jsonOut = execFileSync(
     process.execPath,
     [
