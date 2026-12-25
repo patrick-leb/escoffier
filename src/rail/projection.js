@@ -541,7 +541,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
     const id = taskIdOf(order, node)
     const task = stationTasks.get(id) ?? null
     const ticket = news.deliveries.get(id)?.ticket
-    const parked = !replacedBy && (node.state === "failed" || node.state === "parked") ? news.parked.get(id) : null
+    // Replacement changes the lane, not the verified ticket's historical evidence.
+    const parked = node.state === "parked" || (!replacedBy && node.state === "failed") ? news.parked.get(id) : null
     const pending = ticket?.status === "pending" && node.state === "reserved"
     const resolved = ticket?.status === "verified" && node.state === "done"
     const state = parked ? "parked" : pending ? "verifying" : projectNodeState(node, task)

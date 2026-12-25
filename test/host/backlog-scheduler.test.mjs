@@ -620,8 +620,8 @@ for (const slots of [1, 2]) test(`a verified parked handoff frees one of ${slots
   assert.equal((await pass.read()).records.find(r => r.space === "backlog").data.activeOrders.length, slots)
   const url = `https://github.com/${REPO}/issues/1307`
   const summary = "Missing: which device?"
-  const run = async args => JSON.stringify(args.at(-1).includes("comments")
-    ? [{ id: 1, body: summary, html_url: `${url}#issuecomment-1` }]
+  const run = async args => JSON.stringify(args.at(-1) === "user" ? { login: "cook" } : args.at(-1).includes("comments")
+    ? [{ id: 1, body: summary, html_url: `${url}#issuecomment-1`, user: { login: "cook" } }]
     : { number: 1307, html_url: url, state: "open", labels: ["deferred"] })
   const settings = { backlog: { [JOB_ID]: { skipLabels: ["deferred"] } } }
   const result = await reportTicket({ pass, policy, settings, task, node: order.nodes[0], order, outcome: "parked",

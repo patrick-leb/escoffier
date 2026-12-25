@@ -29,6 +29,8 @@ async function observe(run, issue, excluded, claimLabel, outcome, summary) {
     const parked = outcome === "parked"
     if (raw.state !== (parked ? "open" : "closed"))
       return { reason: parked ? "issue_not_open" : "issue_not_closed" }
+    if (!parked && !["completed", "not_planned"].includes(raw.state_reason))
+      return { reason: "invalid_closure_reason" }
     let label = null
     if (parked) {
       // A claim or a review in progress is not a parking marker.
@@ -36,12 +38,15 @@ async function observe(run, issue, excluded, claimLabel, outcome, summary) {
       label = raw.labels?.map(l => (l.name ?? l).toLowerCase()).find(l => excluded.has(l) && !transient.includes(l))
       if (!label) return { reason: "missing_no_pickup_label" }
     }
-    // Match an actual explanation, not a close code, issue body or unrelated comment.
+    // A matching explanation from another commenter is not our evidence.
+    const author = (await get("user"))?.login
+    if (typeof author !== "string" || !author.trim()) return { reason: "missing_github_login" }
     for (let page = 1; page <= 10; page++) {
       const comments = await get(`${path}/comments?per_page=100&page=${page}`)
-      const comment = comments.find(c => c.body?.replace(/\r\n/g, "\n").trim() === summary.trim() &&
+      const comment = comments.find(c => c.user?.login?.toLowerCase() === author.toLowerCase() &&
+        c.body?.replace(/\r\n/g, "\n").trim() === summary.trim() &&
         Number.isSafeInteger(c.id) && c.id > 0 && c.html_url?.toLowerCase() === `${issue.url}#issuecomment-${c.id}`)
-      if (comment) return { commentId: comment.id, label }
+      if (comment) return { commentId: comment.id, author, label, ...(!parked && { stateReason: raw.state_reason }) }
       if (comments.length < 100) break
     }
     return { reason: parked ? "missing_information_comment_not_found" : "closure_explanation_not_found" }
@@ -57,7 +62,9 @@ export async function reportTicket({ pass, policy, settings, order, task, node, 
   const { orderId, nodeId, source } = task.payload
   const stationId = task.target
   const manifest = policy.manifestsById.get(stationId)
-  const issue = linkedIssue(node, policy.stationsById.get(stationId), manifest)
+  const current = linkedIssue(node, policy.stationsById.get(stationId), manifest)
+  // Keep the original endpoint on a refused receipt. Never follow a changed registration.
+  const issue = retry ? prior.data.ticket.issue : current
   if (policy.profile !== "home" || !issue || source !== node.source || node.station !== stationId ||
       task.id !== `dispatch:${attemptKey(orderId, node)}` || !TICKET_OUTCOMES.includes(outcome) ||
       retry && (prior.data.taskId !== task.id || prior.data.stationId !== stationId || prior.data.source !== source))
@@ -67,10 +74,10 @@ export async function reportTicket({ pass, policy, settings, order, task, node, 
 
   const job = backlogJob(order)
   const excluded = buildExcludedLabels(manifest, job && settings?.backlog?.[job]?.skipLabels)
-  const check = retry && prior.data.ticket.issue?.url !== issue.url
+  const check = retry && current?.url !== issue.url
     ? { ok: false, reason: "linked_github_issue_changed" }
     : await releaseNode({ orderId, nodeId, checkOnly: true, ticketWork: work })
-  const observation = check.ok ? await observe(run, issue, excluded, manifest.intake?.claimLabel, outcome, summary)
+  const observation = check.ok ? await observe(run, current, excluded, manifest.intake?.claimLabel, outcome, summary)
     : { reason: check.reason ?? "work_not_verified" }
   const { pending, reason } = observation
   const refused = { ok: false, code: "blocked", reason,

@@ -42,6 +42,7 @@ async function briefing({ pass, service, policy, stations, now, job }, send) {
     space === "dismissed" || space === "program" || (["delivery", "followthrough"].includes(space) && ids.has(data.stationId)))
   const scoped = {
     records,
+    issueRepos: new Map(stations.map(({ reg }) => [reg.id, reg.forgeRepo])),
     stations: [...ids].map(id => ({ id, product: policy.catalog.find(c => c.station === id)?.product })),
     orders: snapshot.orders.map(({ id, nodes, replacedBy }) => ({ id, replacedBy, nodes: nodes.filter(n => ids.has(n.station)) })),
     tasks: snapshot.tasks.filter(t => t.kind === "station" ? ids.has(t.target) : jobs.has(t.target)),

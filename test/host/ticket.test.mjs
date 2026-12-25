@@ -37,8 +37,8 @@ async function kitchen(t, { source = build, resolved = false, early = false } = 
   const input = { taskId, outcome: resolved ? "resolved-without-change" : "parked", ref: null, summary, work: "none" }
   const k = {
     root, sb, input, now: 1_700_000_000_000, calls: [],
-    issue: { html_url: url, number: 42, state: resolved ? "closed" : "open", labels: [{ name: "needs-info" }] },
-    comments: [{ id: 3, html_url: `${url}#issuecomment-3`, body: summary }],
+    issue: { html_url: url, number: 42, state: resolved ? "closed" : "open", state_reason: resolved ? "completed" : null, labels: [{ name: "needs-info" }] },
+    comments: [{ id: 3, html_url: `${url}#issuecomment-3`, body: summary, user: { login: "Cook" } }],
     async boot() {
       k.pass = await openPass({ file: path.join(dir, "pass.sqlite"), profile: "home" })
       k.ctx = createFakeCtx({ directory: root, options: { profile: "home", stations: [manifest] } })
@@ -57,6 +57,7 @@ async function kitchen(t, { source = build, resolved = false, early = false } = 
         adminForge: async args => {
           k.calls.push(args)
           if (k.down) throw new Error("offline")
+          if (args.at(-1) === "user") return JSON.stringify({ login: "cook" })
           return JSON.stringify(args.at(-1).includes("/comments?") ? k.comments : k.issue)
         },
       })
@@ -111,6 +112,8 @@ for (const resolved of [true, false]) test(`verified ticket, resolved=${resolved
   const k = await kitchen(t, { resolved, source: resolved ? build : tracker })
   const result = await k.report()
   assert.equal(result.finished, true, JSON.stringify(result))
+  assert.equal(result.ticket.author, "cook")
+  assert.equal(result.ticket.stateReason, resolved ? "completed" : undefined)
   assert.equal((await k.report()).idempotent, true)
   assert.equal((await k.report({ work: "preserved" })).code, "conflict")
   assert.deepEqual(k.calls[0], ["api", "--hostname", "github.com", "repos/example/demo/issues/42"])
@@ -127,6 +130,64 @@ for (const resolved of [true, false]) test(`verified ticket, resolved=${resolved
   assert.equal(history.cards[0].nodes[0].progress.steps[0].note, k.input.summary)
   await k.submit("next", { source: "github:example/demo#43" })
   assert.equal((await k.pass.read()).tasks.find(t => t.id === "dispatch:next:n").state, "sent")
+})
+
+test("closure requires a GitHub close reason and both outcomes require our own comment", async t => {
+  const k = await kitchen(t, { resolved: true })
+  for (const reason of [null, "reopened"]) {
+    k.issue.state_reason = reason
+    assert.equal((await k.report()).reason, "invalid_closure_reason")
+  }
+  k.issue.state_reason = "not_planned"
+  k.comments[0].user.login = "stranger"
+  assert.equal((await k.report()).reason, "closure_explanation_not_found")
+  k.issue.state = "open"
+  assert.equal((await k.report({ outcome: "parked" })).reason, "missing_information_comment_not_found")
+  k.issue.state = "closed"
+  k.comments[0].user.login = "cook"
+  assert.equal((await k.report()).finished, true)
+  const ticket = (await k.pass.read()).records.find(r => r.space === "delivery").data.ticket
+  assert.equal(ticket.stateReason, "not_planned")
+  assert.equal(ticket.author, "cook")
+})
+
+for (const source of [tracker, build]) test(`pending ${source} refuses repository drift without another forge read`, async t => {
+  const k = await kitchen(t, { source })
+  k.down = true
+  const pending = await k.report()
+  const calls = k.calls.length
+  const policy = k.cleanup.controller.state.policy
+  policy.stationsById.set("demo", { ...policy.stationsById.get("demo"), forgeRepo: "other/demo" })
+  k.now = pending.ticket.retryAt + 1
+  await k.worker.tick()
+  await k.worker.tick()
+  const snap = await k.pass.read()
+  const receipt = snap.records.find(r => r.space === "delivery")
+  assert.equal(receipt.version, 2)
+  assert.equal(receipt.data.ticket.status, "refused")
+  assert.equal(receipt.data.ticket.reason, "linked_github_issue_changed")
+  assert.equal(receipt.data.ticket.issue.url, url)
+  assert.equal(receipt.data.ticket.retryAt, undefined)
+  assert.equal(snap.records.filter(r => r.space === "notify" && r.data.kind === "ticket_refused").length, 1)
+  assert.equal(snap.tasks.find(t => t.id === taskId).state, "sent")
+  assert.equal(k.calls.length, calls)
+})
+
+test("replacement preserves parked evidence in History without a checkout", async t => {
+  const k = await kitchen(t)
+  assert.equal((await k.report()).finished, true)
+  await k.worker.tick()
+  assert.ok((await k.pass.apply({ type: "submit", id: "replace", now: k.now, order: {
+    id: "next", replaces: ["check"], nodes: [{ id: "n", station: "demo", source: "direct:next:n", after: [], brief: "Follow up" }],
+  } })).ok)
+  for (const evidence of [null, new Map()]) {
+    const history = await projectRail({ pass: k.pass, now: k.now + 90_000_000, query: "*", evidence })
+    const node = history.cards.find(c => c.id === "check").nodes[0]
+    assert.equal(node.phase, "replaced")
+    assert.equal(node.nodeStage, "replaced by next")
+    assert.equal(node.progress.steps[0].note, k.input.summary)
+    assert.equal(node.progress.links[0].url, url)
+  }
 })
 
 test("tracker verification survives a restart and retries without waking the cook", async t => {
@@ -217,6 +278,7 @@ test("false ticket reports never overwrite a checkpoint or finish", async t => {
   k.comments[0].body = "An unrelated comment"
   assert.equal((await k.report()).reason, "missing_information_comment_not_found")
   k.issue.state = "closed"
+  k.issue.state_reason = "completed"
   assert.equal((await k.report({ outcome: "resolved-without-change" })).reason, "closure_explanation_not_found")
   assert.equal((await k.pass.read()).records.find(r => r.space === "delivery").data.outcome, "claimed")
 })

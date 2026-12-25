@@ -231,7 +231,7 @@ The four example fields are required. Only for `failed`, add `"noRetryReason":"e
 - `resolved-without-change`: verify the issue is obsolete or already solved, comment with the evidence and close it with a reason. This counts as done and satisfies dependencies.
 - `parked`: say exactly what information is missing in a comment. Leave the issue open and apply a label that prevents pickup, such as `needs-info` or `blocked`. The claim label alone does not count. Parking is neither success nor failure and does not satisfy dependencies.
 
-Use `ref: null` and copy the explanation comment into `summary` (at least 10 characters). Declare `work: "none"` only if nothing remains. Otherwise save and push the work safely, name the preserved branch in the comment and declare `work: "preserved"`. Do not delete the checkout. Leave a manager checkout `ESCALATED` for verified retirement.
+Post the explanation as the authenticated GitHub account. For closure, use `completed` or `not_planned`. Use `ref: null` and copy the explanation comment into `summary` (at least 10 characters). Declare `work: "none"` only if nothing remains. Otherwise save and push the work safely, name the preserved branch in the comment and declare `work: "preserved"`. Do not delete the checkout. Leave a manager checkout `ESCALATED` for verified retirement.
 
 ```json
 {"taskId":"dispatch:o1:n1","outcome":"parked","summary":"Missing: which client and version reproduce this?","ref":null,"work":"none"}

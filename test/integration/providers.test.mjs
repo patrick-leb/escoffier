@@ -185,6 +185,28 @@ test("factory runs scoped Home reads and briefing through the real worker, witho
   assert.equal(ctx.__test.forms.size, 0)
 })
 
+test("scheduled briefing links parked builds only in the job's station scope", async t => {
+  const { ctx, pass, setup, run } = await fixture(t, "home", ["daily"])
+  for (const [id, station, limit] of [["limit", "core", true], ["external", "core", false], ["other", "web", false]]) {
+    const taskId = `dispatch:${id}:n`
+    assert.ok((await pass.apply({ type: "submit", id, now: 1, order: { id, nodes: [
+      { id: "n", station, source: `build:${id}:n`, issue: limit ? 42 : 43, after: [], brief: "Check" },
+    ] } })).ok)
+    assert.ok((await pass.apply({ type: "cancel", id: `cancel:${id}`, now: 2, orderId: id, nodeId: "n",
+      rev: (await pass.read()).rev, rebind: false, reason: "Stopped" })).ok)
+    assert.ok((await pass.apply({ type: "put", id: `record:${id}`, version: 0, now: 3,
+      space: limit ? "followthrough" : "delivery", key: taskId,
+      data: limit ? { stationId: station, lastTaskId: taskId, parkReason: "max_auto_recovers_exceeded" }
+        : { stationId: station, outcome: "failed", noRetryReason: "external", summary: "Network unavailable" },
+    })).ok)
+  }
+  await setup({ jobs: { daily: { handler: "briefing" } } })
+  await run("daily")
+  const text = ctx.__test.prompts.find(p => p.delivery === "queue").text
+  for (const number of [42, 43]) assert.ok(text.includes(`https://github.com/org/core/issues/${number}`), text)
+  assert.doesNotMatch(text, /org\/web|other:n/)
+})
+
 test("default, narrowed options, untrusted config and profile mismatch cannot activate providers", async t => {
   const { ctx, setup, run } = await fixture(t, "home", ["issues"])
   let calls = 0
