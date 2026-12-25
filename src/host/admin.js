@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { promisify } from "node:util"
-import { hasOnlyAllowedKeys, isAdminSource, isPlainObject, serverWide, sha256Hex } from "./constants.js"
+import { FORGE_REPO_RE, hasOnlyAllowedKeys, isAdminSource, isPlainObject, serverWide, sha256Hex } from "./constants.js"
 import { verifyStationCaller } from "./sessions.js"
 
 export const ADMIN_GRANTS = Object.freeze(["update", "close"])
@@ -29,6 +29,36 @@ const isList = (value, max, test) => Array.isArray(value) && value.length <= max
 const isNumber = (value) => Number.isSafeInteger(value) && value > 0
 const isShortText = (max) => (value) => typeof value === "string" && value.trim().length > 0 && value.length <= max
 
+function parseBlockerRef(value) {
+  if (isNumber(value)) return { repo: null, number: value }
+  if (typeof value !== "string") return null
+  const match = /^(.+)#([1-9]\d*)$/.exec(value)
+  if (!match || !FORGE_REPO_RE.test(match[1])) return null
+  const number = Number(match[2])
+  return isNumber(number) ? { repo: match[1].toLowerCase(), number } : null
+}
+
+function normalizeBlocker(value, ownRepo) {
+  const ref = parseBlockerRef(value)
+  if (!ref) return null
+  return !ref.repo || same(ref.repo, ownRepo) ? ref.number : `${ref.repo}#${ref.number}`
+}
+
+function blockerReposFor(policy, stationReg) {
+  const repos = new Set()
+  if (typeof stationReg?.forgeRepo === "string") repos.add(stationReg.forgeRepo.toLowerCase())
+  if (policy?.stationsById) {
+    for (const [id, reg] of policy.stationsById) {
+      const manifest = policy.manifestsById?.get(id)
+      if (policy.manifestsById && manifest?.forge?.type !== "github") continue
+      if (typeof reg?.forgeRepo === "string" && FORGE_REPO_RE.test(reg.forgeRepo)) {
+        repos.add(reg.forgeRepo.toLowerCase())
+      }
+    }
+  }
+  return [...repos]
+}
+
 const CHECKS = {
   title: isShortText(256),
   body: (v) => typeof v === "string" && v.length <= 65_536,
@@ -36,7 +66,7 @@ const CHECKS = {
   milestone: (v) => v === null || isShortText(256)(v),
   labels: (v) => isList(v, 100, isShortText(50)),
   assignees: (v) => isList(v, 10, (a) => typeof a === "string" && /^[A-Za-z0-9][A-Za-z0-9-]{0,38}$/.test(a)),
-  blockedBy: (v) => isList(v, 50, isNumber),
+  blockedBy: (v) => isList(v, 50, (item) => parseBlockerRef(item) !== null),
   dueOn: (v) => v === null || (typeof v === "string" && /^\d{4}-\d{2}-\d{2}$/.test(v) && Number.isFinite(Date.parse(v))),
 }
 
@@ -97,8 +127,10 @@ function refuse(reason) {
   return Object.assign(new Error(reason), { adminReason: reason })
 }
 
-function createRepository({ repo, run, pause }) {
+function createRepository({ repo, allowedBlockerRepos, run, pause }) {
   const site = `https://github.com/${repo}/`
+  const ownRepo = repo.toLowerCase()
+  const allowedRepos = new Set([ownRepo, ...(allowedBlockerRepos ?? []).map((r) => String(r).toLowerCase())])
   const lists = new Map()
 
   async function call(method, endpoint, body) {
@@ -109,6 +141,16 @@ function createRepository({ repo, run, pause }) {
   }
   const api = (method, path, body) => call(method, `repos/${repo}/${path}`, body)
   const isHere = (raw) => typeof raw?.html_url === "string" && raw.html_url.toLowerCase().startsWith(site.toLowerCase())
+  const repoOfUrl = (url) => {
+    if (typeof url !== "string") return null
+    const match = /^https:\/\/github\.com\/([^/]+\/[^/]+)\//i.exec(url)
+    return match ? match[1].toLowerCase() : null
+  }
+  const blockerKeyOf = (raw) => {
+    const blockerRepo = repoOfUrl(raw?.html_url)
+    if (!blockerRepo || !allowedRepos.has(blockerRepo) || !isNumber(raw?.number)) return null
+    return blockerRepo === ownRepo ? raw.number : `${blockerRepo}#${raw.number}`
+  }
 
   const repository = {
     url: (type, number) => `${site}${type === "issue" ? "issues" : "milestone"}/${number}`,
@@ -117,6 +159,17 @@ function createRepository({ repo, run, pause }) {
       const raw = await api("GET", `${PATHS[type]}/${number}`)
       // GitHub redirects a transferred issue to its new repository, and lists pull requests as issues.
       if (!isHere(raw) || raw.number !== number) throw refuse("outside_station_repository")
+      if (raw.pull_request) throw refuse("is_a_pull_request")
+      return raw
+    },
+    async readExternalIssue(targetRepo, number) {
+      const normalized = String(targetRepo).toLowerCase()
+      if (!allowedRepos.has(normalized)) throw refuse("unregistered_blocker_repo")
+      const raw = await call("GET", `repos/${normalized}/issues/${number}`)
+      const targetSite = `https://github.com/${normalized}/`
+      if (typeof raw?.html_url !== "string" || !raw.html_url.toLowerCase().startsWith(targetSite) || raw.number !== number) {
+        throw refuse("outside_station_repository")
+      }
       if (raw.pull_request) throw refuse("is_a_pull_request")
       return raw
     },
@@ -139,21 +192,27 @@ function createRepository({ repo, run, pause }) {
     },
     async blockers(number) {
       const raw = await api("GET", `issues/${number}/dependencies/blocked_by?per_page=100`)
-      return raw.filter(isHere)
+      return raw.flatMap((entry) => {
+        const blockerKey = blockerKeyOf(entry)
+        return blockerKey === null ? [] : [{ ...entry, blockerKey }]
+      })
     },
     async setBlockers(number, wanted) {
       const current = await repository.blockers(number)
-      for (const blocker of wanted.filter((n) => !current.some((c) => c.number === n))) {
-        const { id } = await repository.read("issue", blocker)
+      for (const blocker of wanted.filter((w) => !current.some((c) => c.blockerKey === w))) {
+        const ref = parseBlockerRef(blocker)
+        const { id } = ref?.repo && ref.repo !== ownRepo
+          ? await repository.readExternalIssue(ref.repo, ref.number)
+          : await repository.read("issue", ref?.number ?? blocker)
         await api("POST", `issues/${number}/dependencies/blocked_by`, { issue_id: id })
       }
-      for (const { id } of current.filter((c) => !wanted.includes(c.number))) {
+      for (const { id } of current.filter((c) => !wanted.includes(c.blockerKey))) {
         await api("DELETE", `issues/${number}/dependencies/blocked_by/${id}`)
       }
     },
     async observe(type, number, wanted) {
       const actual = observe(type, await repository.read(type, number))
-      if (wanted.blockedBy) actual.blockedBy = (await repository.blockers(number)).map((b) => b.number)
+      if (wanted.blockedBy) actual.blockedBy = (await repository.blockers(number)).map((b) => b.blockerKey)
       return actual
     },
   }
@@ -287,7 +346,7 @@ async function exclusive(repo, work) {
 }
 
 /** The structured delivery evidence for an admin order. With `verify`, every item is read again from GitHub. */
-export async function collectAdminEvidence({ snap, order, node, stationReg, run, now, verify }) {
+export async function collectAdminEvidence({ snap, order, node, stationReg, policy, run, now, verify }) {
   const record = recordOf(snap, order.id, node.id)
   const items = Object.values(record?.data.items ?? {})
   const evidence = adminReceipts(snap, order.id, node.id) ?? { repo: stationReg.forgeRepo, counts: countItems([]), checkedAt: null, items: [] }
@@ -295,7 +354,8 @@ export async function collectAdminEvidence({ snap, order, node, stationReg, run,
   if (record && record.data.repo !== stationReg.forgeRepo) return { ok: false, reason: "station_repository_changed", evidence }
   if (items.every((i) => i.status === "withdrawn")) return { ok: false, reason: "nothing_changed", evidence }
   if (evidence.counts.failed + evidence.counts.pending > 0) return { ok: false, reason: "unfinished_items", evidence }
-  const repository = createRepository({ repo: stationReg.forgeRepo, run })
+  const allowedBlockerRepos = blockerReposFor(policy, stationReg)
+  const repository = createRepository({ repo: stationReg.forgeRepo, allowedBlockerRepos, run })
   const check = async ({ type, number, expected, status }, i) => {
     if (status === "withdrawn") return
     let problem = null
@@ -344,15 +404,23 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
     }
     const denied = (reason, index, nextAction) => ({ ok: false, code: "denied", reason, operation: index, nextAction })
 
+    const allowedBlockerRepos = blockerReposFor(state.policy, stationReg)
+    const allowedBlockerSet = new Set(allowedBlockerRepos)
     const seen = new Set()
     for (const [index, op] of operations.entries()) {
       const invalid = invalidOperation(op)
       if (!invalid) {
         for (const field of ["title", "milestone"]) if (op[field]) op[field] = op[field].trim()
         if (op.body !== undefined) op.body = text(op.body)
+        if (op.blockedBy !== undefined) {
+          op.blockedBy = [...new Set(op.blockedBy.map((item) => normalizeBlocker(item, stationReg.forgeRepo)))]
+        }
       }
       if (invalid || seen.has(keyOf(op))) {
         return { ok: false, code: "invalid", reason: invalid ?? "duplicate_operation", operation: index, nextAction: "Nothing was changed. Correct this operation and send the list again." }
+      }
+      if (op.blockedBy?.some((item) => typeof item === "string" && !allowedBlockerSet.has(parseBlockerRef(item).repo))) {
+        return { ok: false, code: "invalid", reason: "unregistered_blocker_repo", operation: index, nextAction: "Nothing was changed. Correct this operation and send the list again." }
       }
       seen.add(keyOf(op))
       if (op.withdraw) {
@@ -376,7 +444,7 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
     }
     await save()
 
-    const repository = createRepository({ repo: stationReg.forgeRepo, run, pause })
+    const repository = createRepository({ repo: stationReg.forgeRepo, allowedBlockerRepos, run, pause })
     for (const op of operations) {
       // The order may have been cancelled while the last operation ran.
       if (context.signal?.aborted || !(await verifyStationCaller({ ctx, pass, state, taskId, context })).ok) return result({ ok: false, reason: "order_stopped" })
@@ -443,7 +511,11 @@ export function createAdminTool({ ctx, pass, state, now, deps }) {
               milestone: { type: ["string", "null"], description: "Issues only: the exact title of the milestone. null removes it." },
               labels: { type: "array", items: { type: "string" }, description: "Issues only: the whole list. Priorities are labels. GitHub creates a label it does not know." },
               assignees: { type: "array", items: { type: "string" }, description: "Issues only: the whole list of logins." },
-              blockedBy: { type: "array", items: { type: "integer" }, description: "Issues only: the whole list of issue numbers in this repository that block this one." },
+              blockedBy: {
+                type: "array",
+                items: { anyOf: [{ type: "integer", minimum: 1 }, { type: "string" }] },
+                description: "Issues only: the whole list of issue numbers (in this repository) or canonical \"owner/repo#N\" references (in registered sibling repositories) that block this one.",
+              },
               dueOn: { type: ["string", "null"], description: "Milestones only: YYYY-MM-DD." },
             },
             required: ["type"],
