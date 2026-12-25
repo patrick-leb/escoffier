@@ -63,6 +63,7 @@ export const STATION_TOOLS = Object.freeze(["pass_report", "pass_progress", "pas
 
 export const WORKTREE_SPACE = "worktree"
 export const KNOWLEDGE_SPACE = "knowledge"
+export const PROGRAM_SPACE = "program"
 export const supervisorBindingKey = (stationId) => `supervisor:${stationId}`
 
 export const REGISTER_PROJECT_TOOL = "pass_register_project"
