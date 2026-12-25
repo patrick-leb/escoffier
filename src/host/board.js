@@ -328,11 +328,14 @@ export function getStationBoardPath(stationId, kitchenHome) {
 }
 
 const lockOwner = token => `escoffier-${token}-${sha256Hex(os.hostname())}-`
+const lockPrefix = token => `.board-${lockOwner(token)}`
+const validToken = token => typeof token === "string" && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(token)
 
 // Only a matching durable intent on this host can identify a dead writer.
 // Never use lock age. The PID-specific directory also fences competing reapers:
 // only the winner of its rmdir can remove the outer manager lock.
 export function recoverRetirementLock(stationId, kitchenHome, token) {
+  if (!validToken(token)) return false
   const lock = `${getStationBoardPath(stationId, kitchenHome)}.lock`
   const probe = lstatSafe(lock)
   if (!probe.exists) return !probe.error
@@ -341,14 +344,22 @@ export function recoverRetirementLock(stationId, kitchenHome, token) {
     return stat.isDirectory() && stat.uid === process.getuid() && !(stat.mode & 0o077)
   }
   try {
-    if (fs.realpathSync(lock) !== `${getStationBoardPath(stationId, fs.realpathSync(kitchenHome))}.lock` || !privateDir(lock)) return
-    const names = fs.readdirSync(lock)
+    const parent = path.dirname(lock)
+    if (fs.realpathSync(parent) !== path.dirname(getStationBoardPath(stationId, fs.realpathSync(kitchenHome)))) return
+    // Accept only our exact relative link to a private sibling, or the previous
+    // directory-only format. Never traverse a foreign link when reclaiming.
+    const target = probe.stat.isSymbolicLink() ? fs.readlinkSync(lock) : null
+    if (target !== null && (probe.stat.uid !== process.getuid() || !target.startsWith(lockPrefix(token)) ||
+        !/^[A-Za-z0-9]{6}$/.test(target.slice(lockPrefix(token).length)))) return
+    const root = target ? path.join(parent, target) : lock
+    if (!privateDir(root)) return
+    const names = fs.readdirSync(root)
     const prefix = lockOwner(token)
     if (names.length !== 1 || !names[0].startsWith(prefix)) return
     const pid = names[0].slice(prefix.length)
     if (!/^[1-9]\d{0,9}$/.test(pid)) return
     try { process.kill(Number(pid), 0); return } catch (err) { if (err.code !== "ESRCH") return }
-    const marker = path.join(lock, names[0])
+    const marker = path.join(root, names[0])
     if (!privateDir(marker)) return
     const files = fs.readdirSync(marker)
     if (files.length) {
@@ -360,36 +371,44 @@ export function recoverRetirementLock(stationId, kitchenHome, token) {
       fs.unlinkSync(staged)
     }
     fs.rmdirSync(marker)
-    fs.rmdirSync(lock)
+    if (target) {
+      if (fs.readlinkSync(lock) !== target) return
+      fs.unlinkSync(lock)
+    }
+    fs.rmdirSync(root)
     return true
   } catch {
     // Missing, inaccessible or concurrently reclaimed: normal lock acquisition decides.
   }
 }
 
-// worktree.mjs has no archive-only command. Use its mkdir mutex and atomic
-// replacement protocol, never its cleanup (which force-removes files and refs).
+// The manager uses mkdir(lock). Publish a fully marked private directory with
+// symlink's atomic create-if-absent semantics: both contenders see EEXIST, and
+// unlike rename this cannot replace an empty manager lock.
 export async function retireFailedBoard({ stationId, kitchenHome, board, ticket, commit, now, token }) {
   const file = getStationBoardPath(stationId, kitchenHome)
   const lock = `${file}.lock`
-  const marker = path.join(lock, `${lockOwner(token)}${process.pid}`)
+  let root
+  let marker
+  const ownsLock = () => {
+    try { return fs.readlinkSync(lock) === path.basename(root) } catch { return false }
+  }
   let staged
   const blocked = reason => ({ ok: false, code: "blocked", reason })
   let locked = false
   let marked = false
   let prepared = false
   try {
+    if (!validToken(token)) return blocked("invalid_retirement_token")
     const home = fs.realpathSync(kitchenHome)
     if (fs.realpathSync(file) !== getStationBoardPath(stationId, home)) return blocked("unsafe_board_file")
     const stat = fs.lstatSync(file)
     if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1) return blocked("unsafe_board_file")
-    fs.mkdirSync(lock, { mode: 0o700 })
-    locked = true
+    root = fs.mkdtempSync(path.join(path.dirname(file), lockPrefix(token)))
+    marker = path.join(root, `${lockOwner(token)}${process.pid}`)
     fs.mkdirSync(marker, { mode: 0o700 })
     marked = true
-    const fresh = readBoardReadOnly(stationId, kitchenHome)
-    if (!fresh.ok || fresh.missing || JSON.stringify(fresh.board) !== JSON.stringify(board)) return blocked("board_changed")
-    const next = fresh.board
+    const next = structuredClone(board)
     const entry = next.active[ticket]
     if (!entry || (next.stationId && next.stationId !== stationId)) return blocked("unverified_worktree_owner")
     next.updatedAt = new Date(now()).toISOString()
@@ -400,11 +419,15 @@ export async function retireFailedBoard({ stationId, kitchenHome, board, ticket,
     staged = path.join(marker, `archive-${sha256Hex(archive)}`)
     fs.writeFileSync(staged, archive, { flag: "wx", mode: 0o600 })
     prepared = true
+    fs.symlinkSync(path.basename(root), lock, "dir")
+    locked = true
+    const fresh = readBoardReadOnly(stationId, kitchenHome)
+    if (!fresh.ok || fresh.missing || JSON.stringify(fresh.board) !== JSON.stringify(board)) return blocked("board_changed")
     // Keep manager capacity occupied until the revision-guarded Pass write succeeds.
     const result = await commit()
     if (result.ok) {
       const current = readBoardReadOnly(stationId, kitchenHome)
-      if (!current.ok || JSON.stringify(current.board) !== JSON.stringify(board)) return blocked("board_changed")
+      if (!ownsLock() || !current.ok || JSON.stringify(current.board) !== JSON.stringify(board)) return blocked("board_changed")
       fs.renameSync(staged, file)
       prepared = false
     }
@@ -412,11 +435,10 @@ export async function retireFailedBoard({ stationId, kitchenHome, board, ticket,
   } catch (err) {
     return blocked(!locked && err.code === "EEXIST" ? "board_locked" : "board_retirement_failed")
   } finally {
-    if (locked) {
-      if (prepared) fs.unlinkSync(staged)
-      if (marked) fs.rmdirSync(marker)
-      fs.rmdirSync(lock)
-    }
+    if (locked && ownsLock()) fs.unlinkSync(lock)
+    if (prepared) fs.unlinkSync(staged)
+    if (marked) fs.rmdirSync(marker)
+    if (root) fs.rmdirSync(root)
   }
 }
 

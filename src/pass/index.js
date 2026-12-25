@@ -313,6 +313,9 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  // Do not supersede the attempt whose manager mutex may still need recovery.
+  const retirement = db.prepare("SELECT data FROM records WHERE space='board-retire' AND key=?").get(attemptKey(orderId, node))
+  if (retirement && JSON.parse(retirement.data).state === "preparing") return fail("conflict")
   if (node.state !== "failed" || !node.held || conflictingHandoff(db, order, all) || all.some(o => o.nodes.some(other =>
     other !== node && other.source === node.source && (other.held || other.state === "done")))) return fail("conflict")
   const oldTaskId = `dispatch:${attemptKey(orderId, node)}`

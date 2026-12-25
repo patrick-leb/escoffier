@@ -591,10 +591,10 @@ test("persistent jobrun lock stays active across restart until terminal, indepen
   assert.equal(blRec.data.state, "done")
 })
 
-for (const scenario of ["clean", "absent", "pass", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
+for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
     const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
-    const safe = ["clean", "absent", "pass", "crash", "rename"].includes(scenario)
+    const safe = ["clean", "absent", "pass", "precommit", "crash", "rename"].includes(scenario)
     manifest.maxConcurrentWorktrees = safe ? 1 : 2
     const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
     const saveIds = []
@@ -646,28 +646,38 @@ for (const scenario of ["clean", "absent", "pass", "crash", "rename", "ignored",
     }
     const raw = JSON.stringify({ stationId: STATION_ID, active: { 1307: entry }, history: [{ ticket: "123" }] })
     fs.writeFileSync(board, raw)
-    if (scenario === "crash") {
-      // Exit after SQLite commit, bypassing the manager lock's finally block.
+    if (scenario === "crash" || scenario === "precommit") {
+      // Exit on either side of SQLite commit, bypassing the lock's finally block.
       const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
         import { openPass } from "./src/pass/index.js"
         import { createWorker } from "./src/host/worker.js"
         import { createFakeCtx } from "./test/host/helpers.mjs"
-        const { station, kitchenHome, file, orderId } = JSON.parse(process.argv[1])
+        const { station, kitchenHome, file, orderId, scenario } = JSON.parse(process.argv[1])
         const pass = await openPass({ file, profile: "home" })
         const policy = { ok: true, profile: "home", stationsById: new Map([[station.id, station]]) }
         const ctx = createFakeCtx({ directory: station.root, options: { profile: "home" } })
         const worker = createWorker({ ctx, policy, kitchenHome, now: Date.now, pass: {
           read: () => pass.read(),
           async apply(cmd) {
+            if (scenario === "precommit" && cmd.type === "batch") process.exit(17)
             const res = await pass.apply(cmd)
             if (res.ok && cmd.type === "batch") process.exit(17)
             return res
           },
         } })
         await worker.releaseNode({ orderId, nodeId: "n1" })
-      `, JSON.stringify({ station: stationReg, kitchenHome: sb.kitchenHome, file: path.join(dir, "pass.sqlite"), orderId })], { encoding: "utf8" })
+      `, JSON.stringify({ station: stationReg, kitchenHome: sb.kitchenHome, file: path.join(dir, "pass.sqlite"), orderId, scenario })], { encoding: "utf8" })
       assert.equal(child.status, 17, child.stderr)
       const lock = `${board}.lock`
+      assert.throws(() => fs.mkdirSync(lock), { code: "EEXIST" }, "the manager cannot acquire the published mutex")
+      if (scenario === "precommit") {
+        const snap = await pass.read()
+        const resume = await pass.apply({
+          type: "resume", id: "resume-during-preparation", now: NOW, orderId, nodeId: "n1",
+          rev: snap.rev, sessionID: "s1", reason: "race",
+        })
+        assert.equal(resume.code, "conflict", "resume must not orphan the preparation")
+      }
       const [name] = fs.readdirSync(lock)
       const marker = path.join(lock, name)
       const live = path.join(lock, name.replace(/-\d+$/, `-${process.pid}`))
@@ -679,6 +689,13 @@ for (const scenario of ["clean", "absent", "pass", "crash", "rename", "ignored",
       await worker("unknown-owner").releaseVerifiedTerminalHolds()
       assert.ok(fs.existsSync(marker), "never reap a lock with unexpected contents")
       fs.unlinkSync(path.join(lock, "unknown"))
+      const target = fs.readlinkSync(lock)
+      fs.unlinkSync(lock)
+      fs.symlinkSync("foreign-lock", lock)
+      await worker("foreign-link").releaseVerifiedTerminalHolds()
+      assert.equal(fs.readlinkSync(lock), "foreign-lock")
+      fs.unlinkSync(lock)
+      fs.symlinkSync(target, lock)
       assert.equal(fs.readFileSync(board, "utf8"), raw)
     }
     if (scenario === "rename") {
@@ -706,10 +723,10 @@ for (const scenario of ["clean", "absent", "pass", "crash", "rename", "ignored",
       assert.equal(JSON.parse(fs.readFileSync(board)).history.length, 2)
       assert.equal((await pass.read()).records.find(r => r.space === "board-retire").data.state, "pending")
     }
-    if (["rename", "crash"].includes(scenario)) {
+    if (["rename", "crash", "precommit"].includes(scenario)) {
       const interrupted = await pass.read()
-      assert.equal(interrupted.orders[0].nodes[0].held, false)
-      assert.equal(interrupted.records.find(r => r.space === "board-retire")?.data.state, "pending")
+      assert.equal(interrupted.orders[0].nodes[0].held, scenario === "precommit")
+      assert.equal(interrupted.records.find(r => r.space === "board-retire")?.data.state, scenario === "precommit" ? "preparing" : "pending")
       assert.equal(nextDeadline(interrupted, policy, NOW), NOW + 60_000)
     }
     if (scenario === "clean") {
@@ -835,6 +852,25 @@ test("backlog admission, retry, resume and terminal unlock share one job fence",
     binding: createGitHubBacklogBinding({ gh: makeGhRouter({ issues: [makeIssue(1309)] }), repo: REPO }),
   })
   assert.equal(result.reason, "active_backlog_order")
+})
+
+test("HQ wakes unloaded stations solely for unfinished board retirement", async (t) => {
+  const { pass, policy, realHead, realRepo, sb } = await createPassFixture(t)
+  const head = { ...policy, canonicalDir: realHead, isHeadLocation: true, activeLocalStationIds: new Set(), jobs: [], localJobs: [] }
+  const woken = []
+  const ctx = createFakeCtx({ directory: realHead })
+  ctx.agent.list = async ({ location }) => { woken.push(location.directory); return [] }
+  const worker = createWorker({ ctx, pass, policy: head, state: { policy: head }, now: () => NOW,
+    kitchenHome: sb.kitchenHome, workerId: "head", deps: { disableTimer: true } })
+  for (const [version, state] of ["preparing", "pending", "done"].entries()) {
+    await pass.apply({ type: "put", id: `retire-${state}`, now: NOW, space: "board-retire", key: "old:n1",
+      version, data: { stationId: STATION_ID, state } })
+    const snap = await pass.read()
+    assert.equal(nextDeadline(snap, head, NOW), state === "done" ? null : NOW + 60_000)
+    assert.equal(nextDeadline(snap, policy, NOW), state === "done" ? null : NOW + 60_000)
+    await worker.wakeStations()
+    assert.deepEqual(woken.splice(0), state === "done" ? [] : [realRepo])
+  }
 })
 
 test("wakeStations wakes idle station roots with unpaused scheduled jobs and skips paused jobs", async (t) => {
