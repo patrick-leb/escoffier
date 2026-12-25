@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
-import { assertBacklogGhCommand, checkBacklogSetting } from "../../src/host/backlog.js"
+import { assertBacklogGhCommand, checkBacklogSetting, MAX_BACKLOG_MIN_AGE_MS } from "../../src/host/backlog.js"
 import { HEAD_AGENT_ID } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
 import { readSettingsFile } from "../../src/host/settings.js"
@@ -120,4 +120,53 @@ test("a job without the setting is not run, and bad settings are refused", async
   }
   assert.equal(checkBacklogSetting({ dryRun: true, skipLabels: [""] }), "invalid_backlog_skip_labels")
   assert.equal(checkBacklogSetting({ skipLabels: [] }), "invalid_backlog_setting")
+
+  for (const minAgeMs of [-1, 1.5, MAX_BACKLOG_MIN_AGE_MS + 1, "0"]) {
+    assert.equal(checkBacklogSetting({ dryRun: true, minAgeMs }), "invalid_backlog_min_age")
+  }
+  assert.equal(checkBacklogSetting({ dryRun: true, order: "newest" }), "invalid_backlog_order")
+  assert.equal(checkBacklogSetting({ dryRun: true, priorityLabels: [""] }), "invalid_backlog_priority_labels")
+  assert.equal(checkBacklogSetting({ dryRun: true, priorityLabels: "P0" }), "invalid_backlog_priority_labels")
+  assert.equal(
+    checkBacklogSetting({ dryRun: true, priorityLabels: Array.from({ length: 21 }, (_, i) => `P${i}`) }),
+    "invalid_backlog_priority_labels",
+  )
+  for (const milestone of ["", "   ", "a".repeat(257), "Wave\n1", 123]) {
+    assert.equal(checkBacklogSetting({ dryRun: true, milestone }), "invalid_backlog_milestone")
+  }
+  assert.equal(
+    checkBacklogSetting({
+      dryRun: false,
+      minAgeMs: 0,
+      order: "milestone",
+      priorityLabels: ["P0", "P1"],
+      milestone: "Wave 1",
+    }),
+    null,
+  )
+})
+
+test("pass_settings persists and applies minAgeMs, order, priorityLabels, and milestone live", async (t) => {
+  const k = await kitchen(t, { backlog: { dryRun: false, minAgeMs: 0, order: "milestone", priorityLabels: ["P0", "P1"], milestone: "Wave 1" } })
+  assert.equal(k.settings().backlog[JOB].minAgeMs, 0)
+  assert.equal(k.settings().backlog[JOB].order, "milestone")
+  assert.deepEqual(k.settings().backlog[JOB].priorityLabels, ["P0", "P1"])
+  assert.equal(k.settings().backlog[JOB].milestone, "Wave 1")
+
+  const updated = await k.set({
+    backlog: {
+      [JOB]: {
+        dryRun: false,
+        minAgeMs: 60_000,
+        order: "priority",
+        priorityLabels: ["P0"],
+        milestone: null,
+      },
+    },
+  })
+  assert.equal(updated.ok, true)
+  assert.equal(k.settings().backlog[JOB].minAgeMs, 60_000)
+  assert.equal(k.settings().backlog[JOB].order, "priority")
+  assert.deepEqual(k.settings().backlog[JOB].priorityLabels, ["P0"])
+  assert.equal(k.settings().backlog[JOB].milestone, null)
 })

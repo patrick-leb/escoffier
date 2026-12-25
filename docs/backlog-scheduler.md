@@ -18,6 +18,10 @@ This module does not modify live settings, GitHub issues, or deployments on its 
 - `dryRun` (required): `true` only records the ticket. It never submits an order.
 - `skipLabels`: tickets with these labels are left alone, on top of the default labels below.
 - `holdFolder`: a folder on the repository's default branch with one file per ticket that waits for a person. The number at the start of each file name is the ticket. Those tickets count as `suppressed`. If GitHub cannot list the folder (missing, or 1,000 files or more), the run fails and takes nothing. Keep one file in the folder, because Git drops empty folders.
+- `minAgeMs`: minimum issue age in milliseconds (0 disables the age gate; default is 24 hours, max 30 days).
+- `order`: `"oldest"` (default), `"milestone"` (milestoned issues first by due date, then milestone number, then `priorityLabels`, then oldest), or `"priority"` (`priorityLabels` rank first, then milestone, then oldest).
+- `priorityLabels`: ordered array of up to 20 label names (highest priority first) used for `"priority"` and `"milestone"` tie-breaking.
+- `milestone`: optional milestone title filter (`null` clears); only open issues in that milestone are eligible.
 
 An installation wrapper is only needed to supply your own `gh` function; its binding wins over the setting.
 
@@ -153,23 +157,26 @@ console.log(report)
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/issues/<N>"]`
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/pulls?state=open&per_page=100&page=<1..10>"]`
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/issues/<N>/timeline?per_page=100&page=<1..10>"]`
+- `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/issues/<N>/dependencies/blocked_by?per_page=100&page=<1..10>"]`
 - `["api", "--hostname", "github.com", "--method", "GET", "repos/<owner/repo>/contents/<holdFolder>"]`
 
 `<owner/repo>` must match `FORGE_REPO_RE` and exact `station.reg.forgeRepo`. Non-`GET` methods, wrong hosts, shell strings, mismatched repos, and bad pagination are rejected.
 
 ### Selection & Exclusion Rules
 
-- Sorted oldest-first by `created_at` ascending (tie-break by issue `number` ascending).
-- Strict age gate: `createdMs < nowMs - BACKLOG_MIN_AGE_MS` (strictly more than 24h old; exact 24h boundary is excluded).
-- Returns strictly the **single** oldest eligible issue (never batches).
+- Sorted according to `order` (`"oldest"` by default, `"milestone"`, or `"priority"`), tie-breaking by `created_at` ascending then issue `number` ascending.
+- Age gate: `createdMs < nowMs - minAgeMs` when `minAgeMs > 0` (default `BACKLOG_MIN_AGE_MS` = 24h; exact boundary is excluded). Set `minAgeMs: 0` to disable.
+- Returns strictly the **single** highest-ranked eligible issue (never batches).
 - Excludes:
   - Pull requests (`pull_request` present) and non-open issues
   - Assigned issues (`assignee != null` or `assignees.length > 0`)
   - Default excluded labels (lowercased): `in-progress`, `needs-human`, `blocked`, `on-hold`, `hold`, `in-review`, `review`, `needs-review`, `needs-input`, `needs-info`, `pending-input`, `awaiting-input`, `question`, `waiting-for-input`, `duplicate`
   - Station manifest `intake.claimLabel` and `intake.blockedLabel` (plus any binding `excludedLabels`)
+  - Issues not matching `milestone` (when configured)
   - Active, terminal-dispatched, dismissed, or suppressed sources already tracked in Pass or board occupancy
+  - Issues with any open GitHub `blocked_by` dependency (same-repo or cross-repo; fails closed on error, unknown state, or incomplete pagination)
   - Issues with linked open PR work (open PR title/body/branch references **and** issue timeline cross-references/connected events; fails closed on error or incomplete pagination). Note that GitHub's REST `/timeline` endpoint omits PR details on sidebar-only `connected` events (only GraphQL `closedByPullRequestsReferences` exposes them), so a PR with no body/title/branch mention and no `cross-referenced` event is caught at station claim verification instead.
-- Skip counts are redacted to numeric buckets: `pull_request`, `assigned`, `label`, `too_new`, `already_tracked`, `suppressed`, `linked_pr`.
+- Skip counts are redacted to numeric buckets: `pull_request`, `assigned`, `label`, `too_new`, `already_tracked`, `suppressed`, `linked_pr`, `blocked_by`, `milestone`.
 
 ### Zero Model Calls on Empty / Busy / Error
 

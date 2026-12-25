@@ -54,6 +54,7 @@ import {
   listAvailableModels,
   validateSettingsChanges,
 } from "./settings.js"
+import { MAX_BACKLOG_MIN_AGE_MS } from "./backlog.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
 const INTAKE_ITEM_KEYS = ["source", "provider", "revision", "eligible"]
@@ -1065,7 +1066,7 @@ export async function registerTools({
               },
               backlog: {
                 type: "object",
-                description: "Per job id from jobs (kind deterministic): makes that job take GitHub tickets of its station older than 24 hours, one at a time, oldest first, without using a model to look. dryRun true only records which ticket it would take. skipLabels: tickets with these labels are left alone. holdFolder: folder in the repository whose file names start with the numbers of tickets to leave alone. null removes it. A job added now starts after the next restart; changes to one that runs apply at once.",
+                description: "Per job id from jobs (kind deterministic): makes that job take unblocked GitHub tickets of its station, one at a time, without using a model to look. dryRun true only records which ticket it would take. skipLabels: tickets with these labels are left alone. holdFolder: folder in the repository whose file names start with the numbers of tickets to leave alone. minAgeMs: minimum issue age in ms (default 24h; 0 disables the age gate). order: 'oldest' (default), 'milestone', or 'priority'. priorityLabels: ordered labels highest-first for priority/milestone tie-breaking. milestone: restrict selection to this milestone title (null clears). A job added now starts after the next restart; changes to one that runs apply at once.",
                 additionalProperties: {
                   anyOf: [
                     { type: "null" },
@@ -1075,6 +1076,10 @@ export async function registerTools({
                         dryRun: { type: "boolean" },
                         skipLabels: { type: "array", items: { type: "string" } },
                         holdFolder: { type: "string" },
+                        minAgeMs: { type: "integer", minimum: 0, maximum: MAX_BACKLOG_MIN_AGE_MS },
+                        order: { type: "string", enum: ["oldest", "milestone", "priority"] },
+                        priorityLabels: { type: "array", items: { type: "string" } },
+                        milestone: { anyOf: [{ type: "string" }, { type: "null" }] },
                       },
                       required: ["dryRun"],
                       additionalProperties: false,

@@ -1734,6 +1734,15 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
           history: [{ ...scoped.history[0], issueUrl: "http://github.com/example/demo/issues/9" }],
         },
         {
+          ...scoped,
+          history: [
+            {
+              ...scoped.history[0],
+              skips: { pull_request: 0, assigned: 0, label: 0, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0, blocked_by: 2, milestone: 1 },
+            },
+          ],
+        },
+        {
           jobId: "legacy-job",
           kind: "deterministic",
           paused: false,
@@ -1754,8 +1763,10 @@ test("collectRailAutomations and sanitizeSnapshotOutput enrich optional fields, 
   assert.equal(sanitized.ok, true)
   assert.equal(sanitized.value.automations[0].activeIssueUrl, null)
   assert.equal(sanitized.value.automations[0].history[0].issueUrl, null)
-  assert.equal(sanitized.value.automations[1].jobId, "legacy-job")
-  assert.equal("controls" in sanitized.value.automations[1], false)
+  assert.equal(sanitized.value.automations[1].history[0].skips.blocked_by, 2)
+  assert.equal(sanitized.value.automations[1].history[0].skips.milestone, 1)
+  assert.equal(sanitized.value.automations[2].jobId, "legacy-job")
+  assert.equal("controls" in sanitized.value.automations[2], false)
   assert.equal(
     sanitizeSnapshotOutput(
       makeSampleSnapshot(now, DEFAULT_RAIL_SETTINGS, [makeSampleCard("ord-1")], {

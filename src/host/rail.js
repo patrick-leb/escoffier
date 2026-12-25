@@ -114,6 +114,8 @@ const SKIP_KEYS = [
   "already_tracked",
   "suppressed",
   "linked_pr",
+  "blocked_by",
+  "milestone",
 ]
 const VALID_JOB_KINDS = new Set(["agent", "deterministic"])
 const VALID_CONTROL_MODES = new Set(["head_session", "unavailable"])

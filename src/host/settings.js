@@ -700,7 +700,14 @@ export function validateSettingsChanges({
         const reason = checkBacklogSetting(value)
         if (reason) return { ok: false, reason, jobId }
       }
-      const skips = [...(value?.skipLabels ?? []).map((l) => `label ${l}`), ...(value?.holdFolder ? [`tickets with a file in ${value.holdFolder}`] : [])]
+      const skips = [
+        ...(value?.skipLabels ?? []).map((l) => `label ${l}`),
+        ...(value?.holdFolder ? [`tickets with a file in ${value.holdFolder}`] : []),
+        ...(value?.minAgeMs !== undefined ? [`minAgeMs ${value.minAgeMs}`] : []),
+        ...(value?.order ? [`order ${value.order}`] : []),
+        ...(value?.priorityLabels?.length ? [`priority ${value.priorityLabels.join(">")}`] : []),
+        ...(value?.milestone ? [`milestone ${value.milestone}`] : []),
+      ]
       summaryParts.push(value
         ? `backlog.${jobId}=${value.dryRun ? "only shows the ticket it would pick" : "takes tickets, closes obsolete ones and builds the others by itself"}${skips.length > 0 ? ` (skips ${skips.join(", ")})` : ""}`
         : `backlog.${jobId}=off`)

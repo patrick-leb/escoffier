@@ -12,6 +12,8 @@ import {
 import { resolveKitchenHome } from "./policy.js"
 
 export const BACKLOG_MIN_AGE_MS = 24 * 60 * 60 * 1000
+export const MAX_BACKLOG_MIN_AGE_MS = 30 * 24 * 60 * 60 * 1000
+export const VALID_BACKLOG_ORDERS = Object.freeze(["oldest", "milestone", "priority"])
 export const BACKLOG_MAX_PAGES = 10
 export const BACKLOG_PER_PAGE = 100
 export const BACKLOG_HISTORY_LIMIT = 20
@@ -42,23 +44,54 @@ const ALLOWED_ENDPOINT_PATTERNS = Object.freeze([
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)$/i,
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/pulls\?state=open&per_page=100&page=([1-9]|10)$/i,
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)\/timeline\?per_page=100&page=([1-9]|10)$/i,
+  /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)\/dependencies\/blocked_by\?per_page=100&page=([1-9]|10)$/i,
   /^repos\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/contents\/(?!\.\.?(?:\/|$))[a-z0-9._-]+(?:\/(?!\.\.?(?:\/|$))[a-z0-9._-]+)*$/i,
 ])
 
 const HOLD_FOLDER_RE = /^(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+)*$/
 const MAX_FOLDER_ENTRIES = 1000 // GitHub returns no more than this for one folder, without saying so.
+const VALID_BACKLOG_ORDER_SET = new Set(VALID_BACKLOG_ORDERS)
+const BACKLOG_SETTING_KEYS = new Set(["dryRun", "skipLabels", "holdFolder", "minAgeMs", "order", "priorityLabels", "milestone"])
+const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
+
+function isValidPriorityLabels(value) {
+  return (
+    Array.isArray(value) &&
+    value.length <= 20 &&
+    value.every((l) => typeof l === "string" && l.trim().length > 0 && l.trim().length <= 50 && !CONTROL_CHAR_RE.test(l))
+  )
+}
+
+function isValidMilestoneValue(value) {
+  if (value === null) return true
+  if (typeof value !== "string" || CONTROL_CHAR_RE.test(value)) return false
+  const trimmed = value.trim()
+  return trimmed.length >= 1 && trimmed.length <= 256
+}
 
 /** The private setting `backlog.<jobId>`: null when valid, else the reason. */
 export function checkBacklogSetting(value) {
-  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, new Set(["dryRun", "skipLabels", "holdFolder"])) || typeof value.dryRun !== "boolean") {
+  if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, BACKLOG_SETTING_KEYS) || typeof value.dryRun !== "boolean") {
     return "invalid_backlog_setting"
   }
-  const { skipLabels = [], holdFolder = null } = value
+  const { skipLabels = [], holdFolder = null, minAgeMs, order, priorityLabels, milestone } = value
   if (!Array.isArray(skipLabels) || skipLabels.length > 50 || !skipLabels.every((l) => typeof l === "string" && l.trim().length > 0 && l.length <= 50)) {
     return "invalid_backlog_skip_labels"
   }
   if (holdFolder !== null && (typeof holdFolder !== "string" || holdFolder.length > 200 || !HOLD_FOLDER_RE.test(holdFolder))) {
     return "invalid_backlog_hold_folder"
+  }
+  if (minAgeMs !== undefined && (!Number.isSafeInteger(minAgeMs) || minAgeMs < 0 || minAgeMs > MAX_BACKLOG_MIN_AGE_MS)) {
+    return "invalid_backlog_min_age"
+  }
+  if (order !== undefined && (typeof order !== "string" || !VALID_BACKLOG_ORDER_SET.has(order))) {
+    return "invalid_backlog_order"
+  }
+  if (priorityLabels !== undefined && !isValidPriorityLabels(priorityLabels)) {
+    return "invalid_backlog_priority_labels"
+  }
+  if (milestone !== undefined && !isValidMilestoneValue(milestone)) {
+    return "invalid_backlog_milestone"
   }
   return null
 }
@@ -416,6 +449,8 @@ function emptySkips() {
     already_tracked: 0,
     suppressed: 0,
     linked_pr: 0,
+    blocked_by: 0,
+    milestone: 0,
   }
 }
 
@@ -444,6 +479,88 @@ function validateIssueObject(issue, repo, expectedNumber) {
   if (!Array.isArray(issue.assignees)) {
     throw createBacklogError("malformed_response")
   }
+  if (issue.milestone !== undefined && issue.milestone !== null) {
+    if (!isPlainObject(issue.milestone)) throw createBacklogError("malformed_response")
+    if (!Number.isSafeInteger(issue.milestone.number) || issue.milestone.number < 1) {
+      throw createBacklogError("malformed_response")
+    }
+    if (typeof issue.milestone.title !== "string") throw createBacklogError("malformed_response")
+    if (
+      issue.milestone.due_on !== undefined &&
+      issue.milestone.due_on !== null &&
+      (typeof issue.milestone.due_on !== "string" || !Number.isFinite(Date.parse(issue.milestone.due_on)))
+    ) {
+      throw createBacklogError("malformed_response")
+    }
+  }
+}
+
+function hasOpenBlocker(blockers) {
+  if (!Array.isArray(blockers)) throw createBacklogError("malformed_response")
+  for (const item of blockers) {
+    if (!isPlainObject(item)) throw createBacklogError("malformed_response")
+    if (item.state !== "closed") return true
+  }
+  return false
+}
+
+function normalizeMilestoneFilter(value) {
+  if (typeof value !== "string") return null
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : null
+}
+
+function buildPriorityRankMap(priorityLabels) {
+  const map = new Map()
+  if (!Array.isArray(priorityLabels)) return map
+  for (let i = 0; i < priorityLabels.length; i++) {
+    const raw = priorityLabels[i]
+    if (typeof raw !== "string") continue
+    const norm = raw.trim().toLowerCase()
+    if (norm && !map.has(norm)) map.set(norm, i)
+  }
+  return map
+}
+
+function issuePriorityRank(issue, priorityRanks) {
+  if (!priorityRanks || priorityRanks.size === 0) return Infinity
+  let best = Infinity
+  for (const label of issue.labels) {
+    const rank = priorityRanks.get(label.name.trim().toLowerCase())
+    if (rank !== undefined && rank < best) best = rank
+  }
+  return best
+}
+
+function compareMilestones(a, b) {
+  const ma = a.milestone ?? null
+  const mb = b.milestone ?? null
+  if (ma && !mb) return -1
+  if (!ma && mb) return 1
+  if (ma && mb) {
+    const da = typeof ma.due_on === "string" ? Date.parse(ma.due_on) : Infinity
+    const db = typeof mb.due_on === "string" ? Date.parse(mb.due_on) : Infinity
+    if (da !== db) return da - db
+    if (ma.number !== mb.number) return ma.number - mb.number
+  }
+  return 0
+}
+
+function compareBacklogIssues(a, b, { order = "oldest", priorityRanks }) {
+  if (order === "priority") {
+    const pa = issuePriorityRank(a, priorityRanks)
+    const pb = issuePriorityRank(b, priorityRanks)
+    if (pa !== pb) return pa - pb
+    const mc = compareMilestones(a, b)
+    if (mc !== 0) return mc
+  } else if (order === "milestone") {
+    const mc = compareMilestones(a, b)
+    if (mc !== 0) return mc
+    const pa = issuePriorityRank(a, priorityRanks)
+    const pb = issuePriorityRank(b, priorityRanks)
+    if (pa !== pb) return pa - pb
+  }
+  return Date.parse(a.created_at) - Date.parse(b.created_at) || a.number - b.number
 }
 
 function buildExcludedLabels(manifest, extraLabels) {
@@ -589,7 +706,7 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
   return { tracked, suppressed }
 }
 
-function isIssueEligibleBase(issue, { repo, nowMs, minAgeMs, excludedLabels, trackedSources, suppressedSources, linkedPrNumbers }) {
+function isIssueEligibleBase(issue, { repo, nowMs, minAgeMs, excludedLabels, milestoneFilter = null, trackedSources, suppressedSources, linkedPrNumbers }) {
   validateIssueObject(issue, repo)
   if (issue.state !== "open") return "closed"
   if (Object.hasOwn(issue, "pull_request") && issue.pull_request != null) return "pull_request"
@@ -598,8 +715,13 @@ function isIssueEligibleBase(issue, { repo, nowMs, minAgeMs, excludedLabels, tra
   const labels = issue.labels.map((l) => l.name.toLowerCase())
   if (labels.some((name) => excludedLabels.has(name))) return "label"
 
+  if (milestoneFilter !== null) {
+    const issueMilestone = typeof issue.milestone?.title === "string" ? issue.milestone.title.trim() : null
+    if (issueMilestone !== milestoneFilter) return "milestone"
+  }
+
   const createdMs = Date.parse(issue.created_at)
-  if (!(createdMs < nowMs - minAgeMs)) return "too_new"
+  if (minAgeMs > 0 && !(createdMs < nowMs - minAgeMs)) return "too_new"
 
   const source = `github:${repo}#${issue.number}`
   if (suppressedSources.has(source)) return "suppressed"
@@ -609,9 +731,9 @@ function isIssueEligibleBase(issue, { repo, nowMs, minAgeMs, excludedLabels, tra
 }
 
 /**
- * Pure selection over open issues and open PRs. Returns strictly the single oldest
- * eligible issue (or null) plus redacted skip counts and the sorted eligible list
- * so callers can run per-issue timeline checks fail-closed.
+ * Pure selection over open issues and open PRs. Returns strictly the single
+ * highest-ranked eligible issue (or null) plus redacted skip counts and the sorted
+ * eligible list so callers can run per-issue blocker and timeline checks fail-closed.
  */
 export function selectBacklogCandidate({
   issues,
@@ -619,6 +741,9 @@ export function selectBacklogCandidate({
   repo,
   nowMs,
   minAgeMs = BACKLOG_MIN_AGE_MS,
+  order = "oldest",
+  priorityLabels = [],
+  milestone = null,
   excludedLabels = DEFAULT_EXCLUDED_LABELS,
   trackedSources = new Set(),
   suppressedSources = new Set(),
@@ -632,6 +757,8 @@ export function selectBacklogCandidate({
   const excludedSet = excludedLabels instanceof Set
     ? excludedLabels
     : new Set([...excludedLabels].map((l) => String(l).toLowerCase()))
+  const milestoneFilter = normalizeMilestoneFilter(milestone)
+  const priorityRanks = buildPriorityRankMap(priorityLabels)
 
   const linked = new Set(linkedPrNumbers)
   for (const pr of openPrs) {
@@ -642,7 +769,7 @@ export function selectBacklogCandidate({
 
   const sorted = [...issues]
   for (const issue of sorted) validateIssueObject(issue, normRepo)
-  sorted.sort((a, b) => Date.parse(a.created_at) - Date.parse(b.created_at) || a.number - b.number)
+  sorted.sort((a, b) => compareBacklogIssues(a, b, { order, priorityRanks }))
 
   const eligible = []
   for (const issue of sorted) {
@@ -651,6 +778,7 @@ export function selectBacklogCandidate({
       nowMs,
       minAgeMs,
       excludedLabels: excludedSet,
+      milestoneFilter,
       trackedSources,
       suppressedSources,
       linkedPrNumbers: linked,
@@ -830,8 +958,22 @@ function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard
   return { blocked: false, occupancy, stateRec }
 }
 
-async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, minAgeMs, extraExcludedLabels, holdFolder }) {
+async function scanAndRevalidate({
+  gh,
+  repo,
+  station,
+  snap,
+  occupancy,
+  nowMs,
+  minAgeMs,
+  order = "oldest",
+  priorityLabels = [],
+  milestone = null,
+  extraExcludedLabels,
+  holdFolder,
+}) {
   const excludedLabels = buildExcludedLabels(station.manifest, extraExcludedLabels)
+  const milestoneFilter = normalizeMilestoneFilter(milestone)
   const { tracked, suppressed } = collectTrackedAndSuppressedSources(snap, occupancy)
 
   if (holdFolder) {
@@ -865,6 +1007,9 @@ async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, mi
     repo,
     nowMs,
     minAgeMs,
+    order,
+    priorityLabels,
+    milestone: milestoneFilter,
     excludedLabels,
     trackedSources: tracked,
     suppressedSources: suppressed,
@@ -872,6 +1017,17 @@ async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, mi
 
   let chosen = null
   for (const candidate of selection.eligible) {
+    const blockers = await fetchBacklogPages(
+      gh,
+      repo,
+      (page) => `repos/${repo}/issues/${candidate.number}/dependencies/blocked_by?per_page=${BACKLOG_PER_PAGE}&page=${page}`,
+      BACKLOG_MAX_PAGES,
+      nowMs,
+    )
+    if (hasOpenBlocker(blockers)) {
+      selection.skips.blocked_by += 1
+      continue
+    }
     const timeline = await fetchBacklogPages(
       gh,
       repo,
@@ -900,11 +1056,23 @@ async function scanAndRevalidate({ gh, repo, station, snap, occupancy, nowMs, mi
     nowMs,
     minAgeMs,
     excludedLabels,
+    milestoneFilter,
     trackedSources: tracked,
     suppressedSources: suppressed,
     linkedPrNumbers: new Set(),
   })
   if (freshReason || fresh.updated_at !== chosen.updated_at) {
+    return { status: "changed", candidate: null, skips: selection.skips }
+  }
+
+  const freshBlockers = await fetchBacklogPages(
+    gh,
+    repo,
+    (page) => `repos/${repo}/issues/${chosen.number}/dependencies/blocked_by?per_page=${BACKLOG_PER_PAGE}&page=${page}`,
+    BACKLOG_MAX_PAGES,
+    nowMs,
+  )
+  if (hasOpenBlocker(freshBlockers)) {
     return { status: "changed", candidate: null, skips: selection.skips }
   }
 
@@ -925,6 +1093,9 @@ export function createGitHubBacklogBinding({
   repo = null,
   dryRun = false,
   minAgeMs = BACKLOG_MIN_AGE_MS,
+  order = "oldest",
+  priorityLabels = null,
+  milestone = null,
   excludedLabels = null,
   holdFolder = null,
 } = {}) {
@@ -935,8 +1106,17 @@ export function createGitHubBacklogBinding({
   if (repo !== null && !normalizedRepo) {
     throw new TypeError("Invalid GitHub repository name")
   }
-  if (!Number.isSafeInteger(minAgeMs) || minAgeMs < 0) {
-    throw new TypeError("minAgeMs must be a non-negative integer")
+  if (!Number.isSafeInteger(minAgeMs) || minAgeMs < 0 || minAgeMs > MAX_BACKLOG_MIN_AGE_MS) {
+    throw new TypeError("minAgeMs must be an integer between 0 and MAX_BACKLOG_MIN_AGE_MS")
+  }
+  if (typeof order !== "string" || !VALID_BACKLOG_ORDER_SET.has(order)) {
+    throw new TypeError("order must be one of oldest, milestone, or priority")
+  }
+  if (priorityLabels !== null && !isValidPriorityLabels(priorityLabels)) {
+    throw new TypeError("priorityLabels must be an array of up to 20 non-empty label strings")
+  }
+  if (!isValidMilestoneValue(milestone)) {
+    throw new TypeError("milestone must be null or a non-empty string")
   }
   return Object.freeze({
     handler: "github-backlog",
@@ -944,6 +1124,9 @@ export function createGitHubBacklogBinding({
     repo: normalizedRepo,
     dryRun: Boolean(dryRun),
     minAgeMs,
+    order,
+    priorityLabels: Array.isArray(priorityLabels) ? Object.freeze([...priorityLabels]) : null,
+    milestone: normalizeMilestoneFilter(milestone),
     excludedLabels: Array.isArray(excludedLabels) ? Object.freeze([...excludedLabels]) : null,
     holdFolder,
   })
@@ -1220,6 +1403,9 @@ export async function runBacklogJob({
       occupancy: guard.occupancy,
       nowMs: now(),
       minAgeMs,
+      order: binding.order ?? "oldest",
+      priorityLabels: binding.priorityLabels ?? [],
+      milestone: binding.milestone ?? null,
       extraExcludedLabels: binding.excludedLabels,
       holdFolder: binding.holdFolder,
     })
@@ -1667,6 +1853,9 @@ export async function preflightBacklogJob({
         occupancy,
         nowMs: now(),
         minAgeMs,
+        order: binding.order ?? "oldest",
+        priorityLabels: binding.priorityLabels ?? [],
+        milestone: binding.milestone ?? null,
         extraExcludedLabels: binding.excludedLabels,
         holdFolder: binding.holdFolder,
       })

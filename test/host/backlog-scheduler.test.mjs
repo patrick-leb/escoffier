@@ -8,6 +8,7 @@ import {
   BACKLOG_HISTORY_SPACE,
   BACKLOG_MIN_AGE_MS,
   BACKLOG_STATE_SPACE,
+  MAX_BACKLOG_MIN_AGE_MS,
   MAX_RETRY_AFTER_MS,
   assertBacklogGhCommand,
   clampRetryAfterMs,
@@ -152,7 +153,7 @@ async function createPassFixture(t, { profile = "home", mode = "auto", paused = 
   return { sb, dir, realRepo, realHead, pass, stationReg, manifest, policy }
 }
 
-function makeGhRouter({ issues = [], openPrs = [], timelines = {}, freshIssues = {}, onCall } = {}) {
+function makeGhRouter({ issues = [], openPrs = [], timelines = {}, blockers = {}, freshIssues = {}, onCall } = {}) {
   return async (args) => {
     assertBacklogGhCommand(args, REPO)
     onCall?.(args)
@@ -162,6 +163,13 @@ function makeGhRouter({ issues = [], openPrs = [], timelines = {}, freshIssues =
     }
     if (endpoint.startsWith(`repos/${REPO}/pulls?`)) {
       return Array.isArray(openPrs) ? openPrs : openPrs(endpoint)
+    }
+    const blkMatch = /^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/dependencies\/blocked_by\?/.exec(endpoint)
+    if (blkMatch) {
+      const num = Number(blkMatch[1])
+      const val = blockers[num]
+      if (typeof val === "function") return val(endpoint)
+      return val ?? []
     }
     const tlMatch = /^repos\/[^/]+\/[^/]+\/issues\/(\d+)\/timeline\?/.exec(endpoint)
     if (tlMatch) {
@@ -284,6 +292,8 @@ test("selectBacklogCandidate enforces strict >24h gate, oldest-first ordering, e
     already_tracked: 1,
     suppressed: 1,
     linked_pr: 2,
+    blocked_by: 0,
+    milestone: 0,
   })
 })
 
@@ -1602,4 +1612,301 @@ test("fault injection: submit conflict reconciles matching landed order and clea
     const histRec = snap.records.find((r) => r.space === BACKLOG_HISTORY_SPACE && r.key === JOB_ID)
     assert.equal(histRec.data.entries.at(-1).orderId, null)
   }
+})
+
+test("assertBacklogGhCommand allows blocked_by GET endpoints and rejects invalid variants", () => {
+  assert.equal(
+    assertBacklogGhCommand(
+      ["api", "--hostname", "github.com", "--method", "GET", `repos/${REPO}/issues/42/dependencies/blocked_by?per_page=100&page=1`],
+      REPO,
+    ),
+    true,
+  )
+  assert.equal(
+    assertBacklogGhCommand(
+      ["api", "--hostname", "github.com", "--method", "GET", `repos/${REPO}/issues/42/dependencies/blocked_by?per_page=100&page=10`],
+      REPO,
+    ),
+    true,
+  )
+  const bad = [
+    ["api", "--hostname", "github.com", "--method", "GET", `repos/${REPO}/issues/42/dependencies/blocked_by?per_page=100&page=0`],
+    ["api", "--hostname", "github.com", "--method", "GET", `repos/${REPO}/issues/42/dependencies/blocked_by?per_page=100&page=11`],
+    ["api", "--hostname", "github.com", "--method", "GET", "repos/other/repo/issues/42/dependencies/blocked_by?per_page=100&page=1"],
+    ["api", "--hostname", "github.com", "--method", "POST", `repos/${REPO}/issues/42/dependencies/blocked_by?per_page=100&page=1`],
+    ["api", "--hostname", "github.com", "--method", "GET", `repos/${REPO}/issues/42/dependencies/blocking?per_page=100&page=1`],
+  ]
+  for (const args of bad) {
+    assert.throws(() => assertBacklogGhCommand(args, REPO), /invalid_command|repo_mismatch/)
+  }
+})
+
+test("runBacklogJob skips same-repo and cross-repo open blockers and picks unblocked or closed-blocker issues", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  const t1 = new Date(NOW - BACKLOG_MIN_AGE_MS - 30_000).toISOString()
+  const t2 = new Date(NOW - BACKLOG_MIN_AGE_MS - 20_000).toISOString()
+  const t3 = new Date(NOW - BACKLOG_MIN_AGE_MS - 10_000).toISOString()
+  const gh = makeGhRouter({
+    issues: [
+      makeIssue(10, { created_at: t1 }),
+      makeIssue(20, { created_at: t2 }),
+      makeIssue(30, { created_at: t3 }),
+    ],
+    blockers: {
+      10: [{ number: 9, state: "open", repository_url: `https://api.github.com/repos/${REPO}` }],
+      20: [{ number: 1, state: "open", repository_url: "https://api.github.com/repos/woogo-stores/baskrel" }],
+      30: [{ number: 2, state: "closed", repository_url: "https://api.github.com/repos/woogo-stores/baskrel" }],
+    },
+  })
+
+  const out = await runBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    runId: "run-blockers",
+    stations: [{ reg: stationReg, manifest }],
+    now: () => NOW,
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+  })
+
+  assert.equal(out.ok, true)
+  assert.equal(out.status, "dispatched")
+  assert.equal(out.issueNumber, 30)
+  assert.equal(out.skips.blocked_by, 2)
+})
+
+test("runBacklogJob fails closed on malformed, unknown-state, errored, or incomplete blocked_by responses", async (t) => {
+  const cases = [
+    {
+      name: "malformed item",
+      blockers: { 10: ["not-an-object"] },
+      expectedCode: "malformed_response",
+    },
+    {
+      name: "http error on blocked_by",
+      blockers: {
+        10: () => {
+          throw Object.assign(new Error("boom"), { status: 503 })
+        },
+      },
+      expectedCode: "network_error",
+    },
+    {
+      name: "incomplete pagination on page 10",
+      blockers: {
+        10: () => Array.from({ length: 100 }, (_, i) => ({ number: i + 1, state: "closed" })),
+      },
+      expectedCode: "incomplete_pagination",
+    },
+  ]
+
+  for (const tc of cases) {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const gh = makeGhRouter({ issues: [makeIssue(10)], blockers: tc.blockers })
+    await assert.rejects(
+      () =>
+        runBacklogJob({
+          pass,
+          policy,
+          job: makeJob(),
+          runId: `run-${tc.name}`,
+          stations: [{ reg: stationReg, manifest }],
+          now: () => NOW,
+          kitchenHome: sb.kitchenHome,
+          binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+        }),
+      (err) => err.code === tc.expectedCode,
+      tc.name,
+    )
+    assert.equal((await pass.read()).orders.length, 0)
+  }
+
+  // Unknown/missing blocker state is treated as open/blocked (skips issue)
+  {
+    const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+    const gh = makeGhRouter({
+      issues: [makeIssue(10)],
+      blockers: { 10: [{ number: 5 }] },
+    })
+    const out = await runBacklogJob({
+      pass,
+      policy,
+      job: makeJob(),
+      runId: "run-unknown-state",
+      stations: [{ reg: stationReg, manifest }],
+      now: () => NOW,
+      kitchenHome: sb.kitchenHome,
+      binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+    })
+    assert.equal(out.status, "empty")
+    assert.equal(out.skips.blocked_by, 1)
+  }
+})
+
+test("runBacklogJob revalidation catches blocker added after initial scan even with unchanged updated_at", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  let blockerCalls = 0
+  const gh = makeGhRouter({
+    issues: [makeIssue(10)],
+    blockers: {
+      10: () => {
+        blockerCalls++
+        return blockerCalls === 1 ? [] : [{ number: 99, state: "open" }]
+      },
+    },
+  })
+
+  const out = await runBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    runId: "run-toctou-blocker",
+    stations: [{ reg: stationReg, manifest }],
+    now: () => NOW,
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO }),
+  })
+
+  assert.equal(out.ok, true)
+  assert.equal(out.status, "changed")
+  assert.equal(blockerCalls, 2)
+  assert.equal((await pass.read()).orders.length, 0)
+})
+
+test("selectBacklogCandidate supports minAgeMs: 0, order: milestone, order: priority, and milestone filtering", () => {
+  const brandNew = new Date(NOW).toISOString()
+  const older = new Date(NOW - 10_000).toISOString()
+  const issues = [
+    makeIssue(1, { created_at: older, milestone: null, labels: [{ name: "P0" }] }),
+    makeIssue(2, {
+      created_at: brandNew,
+      milestone: { number: 2, title: "Wave 2", due_on: "2027-02-01T00:00:00Z" },
+      labels: [{ name: "P0" }],
+    }),
+    makeIssue(3, {
+      created_at: brandNew,
+      milestone: { number: 1, title: "Wave 1", due_on: "2027-01-15T00:00:00Z" },
+      labels: [{ name: "p1" }],
+    }),
+    makeIssue(4, {
+      created_at: older,
+      milestone: { number: 1, title: "Wave 1", due_on: "2027-01-15T00:00:00Z" },
+      labels: [{ name: "p0" }],
+    }),
+    makeIssue(5, {
+      created_at: older,
+      milestone: { number: 3, title: "Wave 3", due_on: null },
+      labels: [],
+    }),
+  ]
+
+  // minAgeMs: 0 allows brandNew issues
+  const byMilestone = selectBacklogCandidate({
+    issues,
+    repo: REPO,
+    nowMs: NOW,
+    minAgeMs: 0,
+    order: "milestone",
+    priorityLabels: ["P0", "P1"],
+  })
+  assert.deepEqual(
+    byMilestone.eligible.map((i) => i.number),
+    [4, 3, 2, 5, 1],
+  )
+  assert.equal(byMilestone.skips.too_new, 0)
+
+  // order: priority ranks P0 (4, 1, 2) before P1 (3) before unlabeled (5)
+  const byPriority = selectBacklogCandidate({
+    issues,
+    repo: REPO,
+    nowMs: NOW,
+    minAgeMs: 0,
+    order: "priority",
+    priorityLabels: ["P0", "P1"],
+  })
+  assert.deepEqual(
+    byPriority.eligible.map((i) => i.number),
+    [4, 2, 1, 3, 5],
+  )
+
+  // milestone filter selects only matching milestone title (trimmed)
+  const filtered = selectBacklogCandidate({
+    issues,
+    repo: REPO,
+    nowMs: NOW,
+    minAgeMs: 0,
+    milestone: "  Wave 1 ",
+    priorityLabels: ["P0", "P1"],
+  })
+  assert.deepEqual(filtered.eligible.map((i) => i.number), [4, 3])
+  assert.equal(filtered.skips.milestone, 3)
+})
+
+test("runBacklogJob revalidation catches issue moved out of configured milestone", async (t) => {
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  const gh = makeGhRouter({
+    issues: [makeIssue(10, { created_at: new Date(NOW).toISOString(), milestone: { number: 1, title: "Wave 1", due_on: null } })],
+    freshIssues: {
+      10: makeIssue(10, { created_at: new Date(NOW).toISOString(), milestone: { number: 2, title: "Wave 2", due_on: null } }),
+    },
+  })
+
+  const out = await runBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    runId: "run-milestone-moved",
+    stations: [{ reg: stationReg, manifest }],
+    now: () => NOW,
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({ gh, repo: REPO, minAgeMs: 0, milestone: "Wave 1" }),
+  })
+
+  assert.equal(out.ok, true)
+  assert.equal(out.status, "changed")
+  assert.equal((await pass.read()).orders.length, 0)
+})
+
+test("createGitHubBacklogBinding validates minAgeMs, order, priorityLabels, and milestone; preflightBacklogJob forwards them", async (t) => {
+  const noopGh = async () => []
+  assert.throws(() => createGitHubBacklogBinding({ gh: noopGh, minAgeMs: -1 }), TypeError)
+  assert.throws(() => createGitHubBacklogBinding({ gh: noopGh, minAgeMs: MAX_BACKLOG_MIN_AGE_MS + 1 }), TypeError)
+  assert.throws(() => createGitHubBacklogBinding({ gh: noopGh, order: "newest" }), TypeError)
+  assert.throws(() => createGitHubBacklogBinding({ gh: noopGh, priorityLabels: [""] }), TypeError)
+  assert.throws(() => createGitHubBacklogBinding({ gh: noopGh, milestone: "   " }), TypeError)
+
+  const { pass, stationReg, manifest, policy, sb } = await createPassFixture(t)
+  const gh = makeGhRouter({
+    issues: [
+      makeIssue(1, { created_at: new Date(NOW).toISOString(), milestone: { number: 2, title: "Wave 2", due_on: null } }),
+      makeIssue(2, { created_at: new Date(NOW).toISOString(), milestone: { number: 1, title: "Wave 1", due_on: null } }),
+      makeIssue(3, { created_at: new Date(NOW).toISOString(), milestone: { number: 1, title: "Wave 1", due_on: null } }),
+    ],
+    blockers: {
+      2: [{ number: 99, state: "open" }],
+    },
+  })
+
+  const report = await preflightBacklogJob({
+    pass,
+    policy,
+    job: makeJob(),
+    stations: [{ reg: stationReg, manifest }],
+    now: () => NOW,
+    kitchenHome: sb.kitchenHome,
+    binding: createGitHubBacklogBinding({
+      gh,
+      repo: REPO,
+      dryRun: true,
+      minAgeMs: 0,
+      order: "milestone",
+      priorityLabels: ["P0"],
+      milestone: "Wave 1",
+    }),
+  })
+  assert.equal(report.ok, true)
+  assert.equal(report.wouldSelect?.issueNumber, 3)
+  assert.equal(report.skips.milestone, 1)
+  assert.equal(report.skips.blocked_by, 1)
 })

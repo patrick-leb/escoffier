@@ -113,8 +113,8 @@ test("contract helpers validate URLs, cadence, timestamps, nullable counts, and 
   assert.equal(formatTimestampLabel(BASE_NOW), "2023-11-14 22:13:20Z")
 
   assert.equal(
-    formatSkipBreakdown({ pull_request: 1, assigned: 0, label: 2, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0 }),
-    "1 PR · 2 label",
+    formatSkipBreakdown({ pull_request: 1, assigned: 0, label: 2, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0, blocked_by: 1, milestone: 2 }),
+    "1 PR · 2 label · 1 blocked · 2 milestone",
   )
   assert.equal(
     formatSkipBreakdown({ pull_request: 0, assigned: 0, label: 0, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0 }),
@@ -237,7 +237,7 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
             source: "github:example/demo#9",
             issueNumber: 9,
             issueUrl: "https://github.com/example/demo/issues/9",
-            skips: { pull_request: 1, assigned: 0, label: 2, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0 },
+            skips: { pull_request: 1, assigned: 0, label: 2, too_new: 0, already_tracked: 0, suppressed: 0, linked_pr: 0, blocked_by: 1, milestone: 2 },
           },
         ],
       }),

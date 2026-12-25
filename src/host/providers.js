@@ -179,8 +179,20 @@ export function bindProviders({ ctx, state, providers, backlogGh }) {
         // Read again for every run, so a job set back to a dry run stops ordering work at once.
         const setting = state.settings.backlog[job.id]
         requireScope(setting)
-        const { dryRun, skipLabels, holdFolder } = setting
-        return backlog(args, createGitHubBacklogBinding({ gh: backlogGh, dryRun, excludedLabels: skipLabels, holdFolder }))
+        const { dryRun, skipLabels, holdFolder, minAgeMs, order, priorityLabels, milestone } = setting
+        return backlog(
+          args,
+          createGitHubBacklogBinding({
+            gh: backlogGh,
+            dryRun,
+            excludedLabels: skipLabels,
+            holdFolder,
+            ...(minAgeMs !== undefined ? { minAgeMs } : {}),
+            ...(order !== undefined ? { order } : {}),
+            ...(priorityLabels !== undefined ? { priorityLabels } : {}),
+            ...(milestone !== undefined ? { milestone } : {}),
+          }),
+        )
       }
       continue
     }

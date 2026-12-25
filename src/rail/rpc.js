@@ -114,15 +114,22 @@ const DECISIONS_SCHEMA = {
     reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
   }),
 }
-const AUTOMATION_SKIPS_SCHEMA = closed({
-  pull_request: { type: "integer", minimum: 0 },
-  assigned: { type: "integer", minimum: 0 },
-  label: { type: "integer", minimum: 0 },
-  too_new: { type: "integer", minimum: 0 },
-  already_tracked: { type: "integer", minimum: 0 },
-  suppressed: { type: "integer", minimum: 0 },
-  linked_pr: { type: "integer", minimum: 0 },
-})
+const AUTOMATION_SKIPS_SCHEMA = {
+  type: "object",
+  properties: {
+    pull_request: { type: "integer", minimum: 0 },
+    assigned: { type: "integer", minimum: 0 },
+    label: { type: "integer", minimum: 0 },
+    too_new: { type: "integer", minimum: 0 },
+    already_tracked: { type: "integer", minimum: 0 },
+    suppressed: { type: "integer", minimum: 0 },
+    linked_pr: { type: "integer", minimum: 0 },
+    blocked_by: { type: "integer", minimum: 0 },
+    milestone: { type: "integer", minimum: 0 },
+  },
+  required: ["pull_request", "assigned", "label", "too_new", "already_tracked", "suppressed", "linked_pr"],
+  additionalProperties: false,
+}
 
 const AUTOMATION_COUNTS_SCHEMA = closed({
   runs: NULLABLE_NONNEG_INT,

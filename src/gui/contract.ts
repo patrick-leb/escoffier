@@ -169,6 +169,8 @@ export interface RailAutomationSkips {
   already_tracked: number
   suppressed: number
   linked_pr: number
+  blocked_by?: number
+  milestone?: number
 }
 
 export interface RailAutomationCounts {
@@ -442,6 +444,8 @@ function normalizeAutomationSkips(raw: unknown): RailAutomationSkips {
     already_tracked: asNonNegativeInt(src.already_tracked, 0),
     suppressed: asNonNegativeInt(src.suppressed, 0),
     linked_pr: asNonNegativeInt(src.linked_pr, 0),
+    blocked_by: asNonNegativeInt(src.blocked_by, 0),
+    milestone: asNonNegativeInt(src.milestone, 0),
   }
 }
 
@@ -856,6 +860,8 @@ export function formatSkipBreakdown(skips: RailAutomationSkips | null | undefine
     ["tracked", skips.already_tracked],
     ["suppressed", skips.suppressed],
     ["linked PR", skips.linked_pr],
+    ["blocked", skips.blocked_by ?? 0],
+    ["milestone", skips.milestone ?? 0],
   ]
   const nonZero = entries.filter(([, n]) => n > 0).map(([label, n]) => `${n} ${label}`)
   return nonZero.length > 0 ? nonZero.join(" · ") : "0 skips"
