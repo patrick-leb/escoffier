@@ -4,7 +4,7 @@ import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
 import { isSaveAssignment, skipInvestigation, ticketReported } from "./failures.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
-import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoff, valid } from "./validate.js"
+import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoffs, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
@@ -332,8 +332,16 @@ function conflictingHandoff(db, order, all) {
   if (!job) return false
   const row = db.prepare("SELECT data FROM records WHERE space='backlog' AND key=?").get(job)
   const latest = row && JSON.parse(row.data)
-  return (latest?.state === "pending_submit" && latest.orderId !== order.id) ||
-    runningHandoff(all ?? orders(db), job, latest?.orderId, order.id)
+  const activeOrders = Array.isArray(latest?.activeOrders) ? latest.activeOrders : []
+  const otherPending = activeOrders.some(e => e?.state === "pending_submit" && e.orderId !== order.id) ||
+    (latest?.state === "pending_submit" && latest.orderId !== order.id)
+  if (otherPending) return true
+  const maxConcurrent = Number.isSafeInteger(latest?.effectiveMax) && latest.effectiveMax >= 1 ? latest.effectiveMax : 1
+  const latestIds = [
+    ...(latest?.orderId ? [latest.orderId] : []),
+    ...activeOrders.map(e => e?.orderId).filter(Boolean),
+  ]
+  return runningHandoffs(all ?? orders(db), job, latestIds, order.id).length >= maxConcurrent
 }
 
 // The operator ends or restarts one node. `rev` is the ledger revision the host

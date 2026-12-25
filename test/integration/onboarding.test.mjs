@@ -358,6 +358,7 @@ export default Plugin.define({
         "pass_dispatch:*",
         "pass_knowledge:*",
         "pass_plan:*",
+        "pass_program:*",
         "pass_recover:*",
         "pass_register_project:*",
         "pass_schedule:*",

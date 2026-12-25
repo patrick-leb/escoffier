@@ -86,6 +86,7 @@ See [Local setup and sandbox](docs/install.md) for the full policy and station m
 
 - [Provider wrappers](docs/providers.md) — attach trusted read-only jobs, Jira scope checks, and Work Slack boundaries.
 - [Backlog scheduler](docs/backlog-scheduler.md) — opt-in deterministic GitHub backlog intake with atomic Pass handoff.
+- [Multi-stage programs](docs/programs.md) — conversational `pass_program` playbooks, confined stage manifests, and batched human gates.
 - [Sous Chef](docs/sous-chef.md) — opt-in self-repair that orders fixes with regression tests when the kitchen hits errors.
 - [Telemetry digest](docs/telemetry.md) — generate a read-only weekly Kitchen Scorecard.
 - [Offline labs](docs/offline.md) — run a real dependency graph and simulate waking a scheduler locally.

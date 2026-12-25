@@ -114,6 +114,22 @@ const DECISIONS_SCHEMA = {
     reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
   }),
 }
+
+const PROGRAMS_SCHEMA = {
+  type: "array",
+  maxItems: 50,
+  items: closed({
+    programId: { type: "string", maxLength: 64 },
+    name: { type: "string", maxLength: 160 },
+    blueprint: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    status: { type: "string", maxLength: 32 },
+    currentStageIndex: { type: "integer", minimum: 0 },
+    totalStages: { type: "integer", minimum: 0 },
+    currentStageId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    pendingDecisions: { type: "integer", minimum: 0 },
+    updatedAt: NULLABLE_NUMBER,
+  }),
+}
 const AUTOMATION_SKIPS_SCHEMA = {
   type: "object",
   properties: {
@@ -402,6 +418,7 @@ export const RailRpc = Rpc.define({
           },
           automations: AUTOMATIONS_SCHEMA,
           decisions: DECISIONS_SCHEMA,
+          programs: PROGRAMS_SCHEMA,
         },
         required: ["asOf", "settings", "counts", "total", "cards", "stations"],
         additionalProperties: false,

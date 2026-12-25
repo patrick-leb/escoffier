@@ -39,7 +39,7 @@ async function briefing({ pass, service, policy, stations, now, job }, send) {
     .map(entry => entry.job.id))
   const records = snapshot.records.filter(({ space, key, data }) =>
     (["health", "schedule"].includes(space) && jobs.has(key)) ||
-    space === "dismissed" || (["delivery", "followthrough"].includes(space) && ids.has(data.stationId)))
+    space === "dismissed" || space === "program" || (["delivery", "followthrough"].includes(space) && ids.has(data.stationId)))
   const scoped = {
     records,
     stations: [...ids].map(id => ({ id, product: policy.catalog.find(c => c.station === id)?.product })),
@@ -179,7 +179,7 @@ export function bindProviders({ ctx, state, providers, backlogGh }) {
         // Read again for every run, so a job set back to a dry run stops ordering work at once.
         const setting = state.settings.backlog[job.id]
         requireScope(setting)
-        const { dryRun, skipLabels, holdFolder, minAgeMs, order, priorityLabels, milestone } = setting
+        const { dryRun, skipLabels, holdFolder, minAgeMs, order, priorityLabels, milestone, maxConcurrent } = setting
         return backlog(
           args,
           createGitHubBacklogBinding({
@@ -191,6 +191,7 @@ export function bindProviders({ ctx, state, providers, backlogGh }) {
             ...(order !== undefined ? { order } : {}),
             ...(priorityLabels !== undefined ? { priorityLabels } : {}),
             ...(milestone !== undefined ? { milestone } : {}),
+            ...(maxConcurrent !== undefined ? { maxConcurrent } : {}),
           }),
         )
       }

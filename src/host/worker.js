@@ -4,11 +4,13 @@ import { isSaveAssignment, terminalResult } from "../pass/failures.js"
 import {
   DEFAULT_LEASE_TTL_MS,
   JIRA_SOURCE_RE,
+  PROGRAM_SPACE,
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
   clampString,
   isAdminSource,
   isDirectSource,
+  isPlainObject,
   serverWide,
   sha256Hex,
 } from "./constants.js"
@@ -20,6 +22,7 @@ import {
   submitQueuedStationPrompt,
 } from "./sessions.js"
 import { ORDER_RECIPIENT, SUPERVISOR_RECIPIENT, drainHeadNotifications, enqueueNotifyEvent } from "./notifications.js"
+import { TERMINAL_PROGRAM_STATUSES, advancePrograms } from "./programs.js"
 import { reportProblem } from "./problems.js"
 import { failedCookIdle } from "./recover-tool.js"
 import { STALL_MS, UNCERTAIN_MS, SOUS_ORDER_PREFIX, orderKitchenFixes } from "./sous-chef.js"
@@ -34,10 +37,13 @@ import {
 import { pumpKnowledgeTasks } from "./knowledge.js"
 import {
   MAX_RETRY_AFTER_MS,
+  buildBacklogStateData,
   extractRetryAfterMs,
   isGitHubRateLimitError,
   normalizeStatusNumber,
+  readBacklogActiveOrders,
   reconcilePendingBacklogRecords,
+  resolveEffectiveMaxConcurrent,
 } from "./backlog.js"
 
 function findRecord(snapshot, space, key) {
@@ -46,6 +52,42 @@ function findRecord(snapshot, space, key) {
 
 const unfinishedRetirement = rec => rec?.space === "board-retire" &&
   (rec.data?.state === "preparing" || rec.data?.state === "pending")
+
+async function advanceAndNotifyPrograms({ pass, policy, now, readManifest }) {
+  const beforeSnap = await pass.read()
+  const beforeById = new Map()
+  for (const r of beforeSnap.records) {
+    if (r.space === PROGRAM_SPACE && isPlainObject(r.data)) {
+      beforeById.set(r.key, { status: r.data.status, stageIndex: r.data.currentStageIndex })
+    }
+  }
+
+  const res = await advancePrograms({ pass, policy, now, readManifest })
+  if (!res?.ok) return res
+
+  const afterSnap = await pass.read()
+  for (const rec of afterSnap.records) {
+    if (rec.space !== PROGRAM_SPACE || !isPlainObject(rec.data)) continue
+    if (rec.data.profile != null && rec.data.profile !== policy.profile) continue
+    const prev = beforeById.get(rec.key)
+    if (prev?.status === rec.data.status) continue
+
+    const stageIdx = Math.min(rec.data.currentStageIndex ?? 0, Math.max(0, (rec.data.stages?.length ?? 1) - 1))
+    const stage = rec.data.stages?.[stageIdx] ?? null
+    const stationId = stage?.station ?? stage?.stations?.[0] ?? null
+    await enqueueNotifyEvent({
+      pass,
+      now,
+      eventKey: `program:${rec.key}:v${rec.version}:${rec.data.status}`,
+      orderId: `program:${rec.key}`,
+      stationId,
+      kind: `program_${rec.data.status}`,
+      reason: rec.data.error ?? stage?.id ?? rec.data.status,
+      orderComplete: TERMINAL_PROGRAM_STATUSES.has(rec.data.status),
+    }).catch(() => {})
+  }
+  return res
+}
 
 function getOrderNode(snapshot, orderId, nodeId) {
   const order = snapshot.orders.find((o) => o.id === orderId)
@@ -1117,6 +1159,7 @@ export function createWorker({
             handedOffOrderId: safeResult.orderId,
             handedOffNodeId: typeof safeResult.nodeId === "string" ? safeResult.nodeId : "n1",
             handedOffSource: typeof safeResult.source === "string" ? safeResult.source : null,
+            ...(Number.isSafeInteger(safeResult.effectiveMax) ? { effectiveMax: safeResult.effectiveMax } : {}),
           },
         }
         const batchRes = await pass.apply({
@@ -1660,11 +1703,27 @@ export function createWorker({
     const reconciledByJobId = new Map(reconciled.map((entry) => [entry.jobId, entry]))
     const snap = await pass.read()
     const released = []
+    const handledBacklogKeys = new Set()
     const reportOnce = async (component, status, detail) => {
       await report(component, detail)
       const existing = findRecord(snap, "health", component)
       if (existing?.data?.status === status && existing?.data?.detail === detail) return
       await recordHealth(component, status, detail)
+    }
+    const resolveJobEffectiveMax = (jobId, backlogRec, jobrunRec) => {
+      const settingMax = state?.settings?.backlog?.[jobId]?.maxConcurrent
+      const stationId = backlogRec?.data?.stationId
+      const stationManifest = stationId ? policy.manifestsById?.get?.(stationId) : null
+      if (Number.isSafeInteger(settingMax) && settingMax >= 1) {
+        return stationManifest
+          ? resolveEffectiveMaxConcurrent({ maxConcurrent: settingMax }, { manifest: stationManifest })
+          : settingMax
+      }
+      const storedMax = backlogRec?.data?.effectiveMax ?? jobrunRec?.data?.effectiveMax ?? 1
+      if (stationManifest) {
+        return resolveEffectiveMaxConcurrent({ maxConcurrent: storedMax }, { manifest: stationManifest })
+      }
+      return Number.isSafeInteger(storedMax) && storedMax >= 1 ? storedMax : 1
     }
     for (const rec of snap.records) {
       if (rec.space !== "jobrun" || rec.data?.active !== true) continue
@@ -1736,6 +1795,92 @@ export function createWorker({
         }
       }
 
+      const activeOrders = readBacklogActiveOrders(backlogRec?.data)
+      if (backlogRec && activeOrders.length > 0) {
+        handledBacklogKeys.add(rec.key)
+        const remaining = []
+        const pruned = []
+        let missingOrder = false
+        for (const entry of activeOrders) {
+          if (entry.state === "pending_submit") {
+            remaining.push(entry)
+            continue
+          }
+          const found = getOrderNode(snap, entry.orderId, entry.nodeId ?? "n1")
+          if (!found || (entry.source && entry.source !== found.node.source)) {
+            missingOrder = true
+            break
+          }
+          if (TERMINAL_OUTCOMES.has(found.node.state)) {
+            pruned.push({ ...entry, finalStatus: found.node.state })
+          } else {
+            remaining.push(entry)
+          }
+        }
+        if (missingOrder || (!activeOrders.some((e) => e.orderId === orderId) && !getOrderNode(snap, orderId, nodeId))) {
+          await reportOnce(`job:${rec.key}`, "lock_missing_order", "handed_off_order_missing")
+          continue
+        }
+        const effectiveMax = resolveJobEffectiveMax(rec.key, backlogRec, rec)
+        const ts = now()
+        const finalStatus = pruned.length > 0 ? pruned[pruned.length - 1].finalStatus : "done"
+        if (pruned.length > 0) {
+          await pass.apply({
+            type: "put",
+            id: `backlog:done:${rec.key}:${backlogRec.version}:${finalStatus}`,
+            now: ts,
+            space: "backlog",
+            key: rec.key,
+            version: backlogRec.version,
+            data: buildBacklogStateData(backlogRec.data, remaining, { state: finalStatus, finishedAt: ts }),
+          }).catch(() => {})
+        }
+        if (remaining.length >= effectiveMax) {
+          if (adoptedFromBacklog) {
+            await pass.apply({
+              type: "put",
+              id: `jobrun:adopt:${rec.key}:${rec.version}:${orderId}`,
+              now: ts,
+              space: "jobrun",
+              key: rec.key,
+              version: rec.version,
+              data: {
+                ...rec.data,
+                active: true,
+                state: "awaiting_terminal_release",
+                handedOffOrderId: orderId,
+                handedOffNodeId: nodeId,
+                handedOffSource: source,
+              },
+            })
+          }
+          continue
+        }
+        const res = await pass.apply({
+          type: "put",
+          id: `jobrun:unlock:${rec.key}:${rec.version}:${finalStatus}`,
+          now: ts,
+          space: "jobrun",
+          key: rec.key,
+          version: rec.version,
+          data: {
+            ...rec.data,
+            active: false,
+            state: finalStatus,
+            handedOffOrderId: orderId,
+            handedOffNodeId: nodeId,
+            handedOffSource: source,
+            finishedAt: ts,
+            status: finalStatus,
+            error: null,
+          },
+        })
+        if (res.ok) {
+          released.push({ jobId: rec.key, orderId, nodeId, status: finalStatus })
+        }
+        continue
+      }
+
       const found = getOrderNode(snap, orderId, nodeId)
       if (!found || (source && source !== found.node.source)) {
         // Fail closed: never auto-unlock when the handed-off order/node is missing.
@@ -1796,6 +1941,43 @@ export function createWorker({
         }],
       } : unlock)
       if (res.ok) released.push({ jobId: rec.key, orderId, nodeId, status: finalStatus })
+    }
+
+    for (const backlogRec of snap.records) {
+      if (backlogRec.space !== "backlog" || handledBacklogKeys.has(backlogRec.key)) continue
+      const activeOrders = readBacklogActiveOrders(backlogRec.data)
+      if (activeOrders.length === 0) continue
+      const remaining = []
+      const pruned = []
+      let missingOrder = false
+      for (const entry of activeOrders) {
+        if (entry.state === "pending_submit") {
+          remaining.push(entry)
+          continue
+        }
+        const found = getOrderNode(snap, entry.orderId, entry.nodeId ?? "n1")
+        if (!found || (entry.source && entry.source !== found.node.source)) {
+          missingOrder = true
+          break
+        }
+        if (TERMINAL_OUTCOMES.has(found.node.state) && !found.node.held) {
+          pruned.push({ ...entry, finalStatus: found.node.state })
+        } else {
+          remaining.push(entry)
+        }
+      }
+      if (missingOrder || pruned.length === 0) continue
+      const ts = now()
+      const finalStatus = pruned[pruned.length - 1].finalStatus
+      await pass.apply({
+        type: "put",
+        id: `backlog:done:${backlogRec.key}:${backlogRec.version}:${finalStatus}`,
+        now: ts,
+        space: "backlog",
+        key: backlogRec.key,
+        version: backlogRec.version,
+        data: buildBacklogStateData(backlogRec.data, remaining, { state: finalStatus, finishedAt: ts }),
+      }).catch(() => {})
     }
     return released
   }
@@ -1920,6 +2102,9 @@ export function createWorker({
           })
         }
       }
+      const programs = policy.isHeadLocation === true
+        ? await step("programs", () => advanceAndNotifyPrograms({ pass, policy, now, readManifest: deps.readManifest }))
+        : null
       const admission = await step("admit", admitWaitingNodes)
       const dispatches = await step("dispatch", pumpStationDispatches)
       if (deps.enableSupervisors === true) {
@@ -1945,7 +2130,7 @@ export function createWorker({
         const fallbackAt = stepFailed || !finalSnap ? at + ERROR_RETRY_MS : null
         scheduleNextDeadline(finalSnap, policy, at, fallbackAt)
       }
-      return { recovery, releases, fixes, admission, dispatches, notifications, schedules, jobs }
+      return { recovery, releases, fixes, programs, admission, dispatches, notifications, schedules, jobs }
     })()
 
     try {

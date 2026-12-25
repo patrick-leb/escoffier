@@ -6,6 +6,7 @@ import {
   FORGE_REPO_RE,
   GITHUB_SOURCE_RE,
   HEAD_AGENT_ID,
+  PROGRAM_SPACE,
   STATION_AGENT_ID,
   buildTicket,
   hasExactKeys,
@@ -142,6 +143,19 @@ const MAX_DECISIONS = 50
 const MAX_DECISION_OPTIONS = 8
 const MAX_DECISION_QUESTION_LEN = 400
 const MAX_DECISION_OPTION_DESC_LEN = 160
+const PROGRAM_KEYS = [
+  "programId",
+  "name",
+  "blueprint",
+  "status",
+  "currentStageIndex",
+  "totalStages",
+  "currentStageId",
+  "pendingDecisions",
+  "updatedAt",
+]
+const MAX_PROGRAMS = 50
+const MAX_PROGRAM_NAME_LEN = 160
 const SAFE_GITHUB_ISSUE_URL_RE = /^https:\/\/github\.com\/([a-z0-9][a-z0-9._-]{0,99}\/[a-z0-9][a-z0-9._-]{0,99})\/issues\/([1-9][0-9]*)$/i
 
 function isSecretLike(value) {
@@ -239,6 +253,95 @@ function sanitizeDecisions(raw) {
     })
   }
   return out
+}
+
+function redactProgramId(value) {
+  if (typeof value !== "string" || value.length === 0) return "unknown"
+  return isSafeId(value) && !isSecretLike(value) ? value : "redacted_id"
+}
+
+function redactNullableProgramId(value) {
+  if (value === null || value === undefined) return null
+  if (typeof value !== "string" || value.length === 0) return null
+  return isSafeId(value) && !isSecretLike(value) ? value : "redacted_id"
+}
+
+function redactProgramStatus(value) {
+  if (typeof value !== "string" || value.length === 0 || value.length > 32) return "unknown"
+  return SAFE_REASON_CODE_RE.test(value) && !isSecretLike(value) ? value : "unknown"
+}
+
+function sanitizePrograms(raw) {
+  if (!Array.isArray(raw) || raw.length > MAX_PROGRAMS) return null
+  const out = []
+  for (const item of raw) {
+    if (!hasExactKeys(item, PROGRAM_KEYS)) return null
+    if (typeof item.programId !== "string" || typeof item.name !== "string" || typeof item.status !== "string") {
+      return null
+    }
+    if (item.blueprint !== null && typeof item.blueprint !== "string") return null
+    if (item.currentStageId !== null && typeof item.currentStageId !== "string") return null
+    if (!isNonNegativeInt(item.currentStageIndex) || !isNonNegativeInt(item.totalStages)) return null
+    if (!isNonNegativeInt(item.pendingDecisions) || !isNullableFiniteNumber(item.updatedAt)) return null
+
+    const cleanName = sanitizeDecisionText(item.name, MAX_PROGRAM_NAME_LEN)
+    out.push({
+      programId: redactProgramId(item.programId),
+      name: cleanName || "program",
+      blueprint: redactNullableProgramId(item.blueprint),
+      status: redactProgramStatus(item.status),
+      currentStageIndex: item.currentStageIndex,
+      totalStages: item.totalStages,
+      currentStageId: redactNullableProgramId(item.currentStageId),
+      pendingDecisions: item.pendingDecisions,
+      updatedAt: item.updatedAt,
+    })
+  }
+  return out
+}
+
+export function collectRailPrograms({ snap }) {
+  const records = Array.isArray(snap?.records) ? snap.records : []
+  const pendingByProgram = new Map()
+  for (const rec of records) {
+    if (rec?.space !== "decision" || typeof rec?.key !== "string") continue
+    if (rec.data?.kind !== "human_decision" || rec.data?.status !== "pending") continue
+    if (!rec.key.startsWith("prg:")) continue
+    const rest = rec.key.slice(4)
+    const sep = rest.indexOf(":")
+    if (sep <= 0) continue
+    const prgId = rest.slice(0, sep)
+    pendingByProgram.set(prgId, (pendingByProgram.get(prgId) ?? 0) + 1)
+  }
+
+  const out = []
+  for (const rec of records) {
+    if (rec?.space !== PROGRAM_SPACE || !isPlainObject(rec?.data)) continue
+    const data = rec.data
+    const rawId = typeof data.id === "string" && data.id.length > 0 ? data.id : rec.key
+    const stages = Array.isArray(data.stages) ? data.stages : []
+    const totalStages = stages.length > 0 ? stages.length : isNonNegativeInt(data.totalStages) ? data.totalStages : 0
+    const currentStageIndex = isNonNegativeInt(data.currentStageIndex) ? data.currentStageIndex : 0
+    const rawStageId = stages[currentStageIndex]?.id ?? data.currentStageId ?? null
+    const rawName = typeof data.name === "string" ? data.name : typeof data.title === "string" ? data.title : String(rawId ?? "program")
+    const cleanName = sanitizeDecisionText(rawName, MAX_PROGRAM_NAME_LEN)
+    const lookupKey = typeof rawId === "string" ? rawId : String(rec.key ?? "")
+
+    out.push({
+      programId: redactProgramId(rawId),
+      name: cleanName || "program",
+      blueprint: redactNullableProgramId(data.blueprint ?? data.blueprintId ?? null),
+      status: redactProgramStatus(data.status),
+      currentStageIndex,
+      totalStages,
+      currentStageId: redactNullableProgramId(rawStageId),
+      pendingDecisions: pendingByProgram.get(lookupKey) ?? 0,
+      updatedAt: isNullableFiniteNumber(data.updatedAt) ? data.updatedAt : null,
+    })
+  }
+
+  out.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || (a.programId < b.programId ? -1 : a.programId > b.programId ? 1 : 0))
+  return out.slice(0, MAX_PROGRAMS)
 }
 
 function sanitizeOrderId(value) {
@@ -630,7 +733,7 @@ export function validateSnapshotInput(input) {
 }
 
 export function sanitizeSnapshotOutput(raw) {
-  const { automations: rawAutomations, decisions: rawDecisions, ...rawRest } = isPlainObject(raw) ? raw : {}
+  const { automations: rawAutomations, decisions: rawDecisions, programs: rawPrograms, ...rawRest } = isPlainObject(raw) ? raw : {}
   if (!hasExactKeys(rawRest, OUTPUT_KEYS)) {
     return { ok: false, reason: "invalid_output_shape" }
   }
@@ -646,6 +749,13 @@ export function sanitizeSnapshotOutput(raw) {
     decisions = sanitizeDecisions(rawDecisions)
     if (decisions === null) {
       return { ok: false, reason: "invalid_output_decisions" }
+    }
+  }
+  let programs
+  if (rawPrograms !== undefined) {
+    programs = sanitizePrograms(rawPrograms)
+    if (programs === null) {
+      return { ok: false, reason: "invalid_output_programs" }
     }
   }
   if (typeof raw.asOf !== "number" || !Number.isFinite(raw.asOf)) {
@@ -884,6 +994,7 @@ export function sanitizeSnapshotOutput(raw) {
       stations,
       ...(automations === undefined ? {} : { automations }),
       ...(decisions === undefined ? {} : { decisions }),
+      ...(programs === undefined ? {} : { programs }),
     },
   }
 }
@@ -1294,8 +1405,9 @@ export async function registerRailRpc({
           profile: expectedProfile,
         })
         const automations = collectRailAutomations({ snap, policy: recheck, state })
+        const programs = collectRailPrograms({ snap })
         if (isPlainObject(raw)) {
-          raw = { ...raw, automations }
+          raw = { ...raw, automations, programs }
         }
       } catch {
         return rpcError(context, "unavailable", "Rail snapshot failed", "projection_failed")

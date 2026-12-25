@@ -484,6 +484,36 @@ export function normalizeDecision(raw) {
   }
 }
 
+export function normalizeProgram(raw) {
+  if (!isPlainObject(raw)) return null
+  const rawId = asString(raw.programId).trim()
+  if (!rawId) return null
+  const programId = SAFE_ID_RE.test(rawId) && !isSecretLike(rawId) ? rawId : "redacted_id"
+  const blueprint =
+    typeof raw.blueprint === "string" && raw.blueprint.trim().length > 0
+      ? SAFE_ID_RE.test(raw.blueprint.trim()) && !isSecretLike(raw.blueprint.trim())
+        ? raw.blueprint.trim()
+        : "redacted_id"
+      : null
+  const currentStageId =
+    typeof raw.currentStageId === "string" && raw.currentStageId.trim().length > 0
+      ? SAFE_ID_RE.test(raw.currentStageId.trim()) && !isSecretLike(raw.currentStageId.trim())
+        ? raw.currentStageId.trim()
+        : "redacted_id"
+      : null
+  return {
+    programId,
+    name: sanitizeDecisionText(raw.name, 160, programId),
+    blueprint,
+    status: asSafeCode(raw.status) ?? "unknown",
+    currentStageIndex: asNonNegativeInt(raw.currentStageIndex, 0),
+    totalStages: asNonNegativeInt(raw.totalStages, 0),
+    currentStageId,
+    pendingDecisions: asNonNegativeInt(raw.pendingDecisions, 0),
+    updatedAt: asFiniteNumberOrNull(raw.updatedAt),
+  }
+}
+
 export function isSafeGitHubIssueUrl(url) {
   return typeof url === "string" && url.length <= 300 && GITHUB_ISSUE_URL_RE.test(url)
 }
@@ -713,6 +743,9 @@ export function normalizeSnapshot(raw) {
   if (raw.decisions !== undefined && !Array.isArray(raw.decisions)) {
     throw new Error("Invalid rail snapshot: invalid decisions field")
   }
+  if (raw.programs !== undefined && !Array.isArray(raw.programs)) {
+    throw new Error("Invalid rail snapshot: invalid programs field")
+  }
   const cards = raw.cards.map(normalizeCard).filter((c) => c !== null)
   const stations =
     raw.stations === undefined
@@ -726,6 +759,10 @@ export function normalizeSnapshot(raw) {
     raw.decisions === undefined
       ? null
       : raw.decisions.map(normalizeDecision).filter((d) => d !== null).slice(0, 50)
+  const programs =
+    raw.programs === undefined
+      ? []
+      : raw.programs.map(normalizeProgram).filter((p) => p !== null).slice(0, 50)
   const rawCounts = isPlainObject(raw.counts) ? raw.counts : {}
   const fallbackCounts = { orders: 0, cooking: 0, served: 0 }
   for (const card of cards) {
@@ -744,6 +781,7 @@ export function normalizeSnapshot(raw) {
     stations,
     automations,
     decisions,
+    programs,
   }
 }
 

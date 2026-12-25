@@ -22,6 +22,7 @@ This module does not modify live settings, GitHub issues, or deployments on its 
 - `order`: `"oldest"` (default), `"milestone"` (milestoned issues first by due date, then milestone number, then `priorityLabels`, then oldest), or `"priority"` (`priorityLabels` rank first, then milestone, then oldest).
 - `priorityLabels`: ordered array of up to 20 label names (highest priority first) used for `"priority"` and `"milestone"` tie-breaking.
 - `milestone`: optional milestone title filter (`null` clears); only open issues in that milestone are eligible.
+- `maxConcurrent`: optional integer `1`–`16` (default `1`) controlling how many concurrent backlog orders this job may hold in flight, capped at runtime by the station's `maxConcurrentWorktrees`.
 
 An installation wrapper is only needed to supply your own `gh` function; its binding wins over the setting.
 
@@ -30,7 +31,7 @@ An installation wrapper is only needed to supply your own `gh` function; its bin
 1. **Built-in allowlisted handler (`github-backlog`)** — `src/host/providers.js` now binds `"github-backlog"` alongside `["github", "forge", "drift", "briefing"]`. It fails closed unless `policy.profile === "home"` and `binding.gh` is a function.
 2. **Trusted binding & preflight helpers** — `src/host/index.js` exports `createGitHubBacklogBinding` and `preflightBacklogJob` so trusted installation wrappers bind jobs explicitly. `src/index.js` remains unbound by default.
 3. **Idle station root wakeup** — `wakeStations()` in `src/host/worker.js` now wakes both stations holding a slot (`n.held`) and idle station roots with an active, unpaused job in `policy.jobs` (reusing the existing `unloadedRoots` dedup guard). Waking loads the plugin so `tickSchedules()` / `pumpJobs()` run without making any model call.
-4. **One active handoff per job** — The persistent `jobrun` lock (`awaiting_terminal_release`) clears when the handed-off node reaches `done`, `parked` or `failed`, even if its worktree still occupies a slot. The next run can select another issue if the station has capacity. The worker does not retry a failed backlog issue. It reconciles `pending_submit` intents before unlocking and keeps the lock if a confirmed handoff is missing or mismatched (`lock_missing_order`).
+4. **Concurrent slot locks (`maxConcurrent`)** — `resolveEffectiveMaxConcurrent` caps `maxConcurrent` (1–16) by the station's `maxConcurrentWorktrees`. Pass tracks active handoffs in `backlog[job.id].activeOrders` alongside the persistent `jobrun` lock (`awaiting_terminal_release`). As each handed-off node reaches `done`, `parked` or `failed`, its entry leaves `activeOrders` and the `jobrun` lock clears once active handoffs drop below `effectiveMax`. Retained worktrees still count against station capacity. The worker does not retry a failed backlog issue. It reconciles `pending_submit` intents before unlocking and keeps the lock if a confirmed handoff is missing or mismatched (`lock_missing_order`).
 
 ## Target Setup: `lazysail-backlog`
 

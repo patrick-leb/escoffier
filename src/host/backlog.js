@@ -1,9 +1,10 @@
 import { collectProfileOccupancy } from "./board.js"
-import { runningHandoff } from "../pass/validate.js"
+import { runningHandoffs } from "../pass/validate.js"
 import {
   FORGE_REPO_RE,
   GITHUB_SOURCE_RE,
   SAFE_ID_RE,
+  TERMINAL_OUTCOMES,
   clampString,
   hasOnlyAllowedKeys,
   isAdminSource,
@@ -18,6 +19,7 @@ export const VALID_BACKLOG_ORDERS = Object.freeze(["oldest", "milestone", "prior
 export const BACKLOG_MAX_PAGES = 10
 export const BACKLOG_PER_PAGE = 100
 export const BACKLOG_HISTORY_LIMIT = 20
+export const MAX_BACKLOG_CONCURRENT = 16
 export const BACKLOG_STATE_SPACE = "backlog"
 export const BACKLOG_HISTORY_SPACE = "backlog_history"
 export const MAX_RETRY_AFTER_MS = 60 * 60 * 1000
@@ -52,7 +54,7 @@ const ALLOWED_ENDPOINT_PATTERNS = Object.freeze([
 const HOLD_FOLDER_RE = /^(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+(?:\/(?!\.\.?(?:\/|$))[A-Za-z0-9._-]+)*$/
 const MAX_FOLDER_ENTRIES = 1000 // GitHub returns no more than this for one folder, without saying so.
 const VALID_BACKLOG_ORDER_SET = new Set(VALID_BACKLOG_ORDERS)
-const BACKLOG_SETTING_KEYS = new Set(["dryRun", "skipLabels", "holdFolder", "minAgeMs", "order", "priorityLabels", "milestone"])
+const BACKLOG_SETTING_KEYS = new Set(["dryRun", "skipLabels", "holdFolder", "minAgeMs", "order", "priorityLabels", "milestone", "maxConcurrent"])
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/
 
 function isValidPriorityLabels(value) {
@@ -75,7 +77,7 @@ export function checkBacklogSetting(value) {
   if (!isPlainObject(value) || !hasOnlyAllowedKeys(value, BACKLOG_SETTING_KEYS) || typeof value.dryRun !== "boolean") {
     return "invalid_backlog_setting"
   }
-  const { skipLabels = [], holdFolder = null, minAgeMs, order, priorityLabels, milestone } = value
+  const { skipLabels = [], holdFolder = null, minAgeMs, order, priorityLabels, milestone, maxConcurrent } = value
   if (!Array.isArray(skipLabels) || skipLabels.length > 50 || !skipLabels.every((l) => typeof l === "string" && l.trim().length > 0 && l.length <= 50)) {
     return "invalid_backlog_skip_labels"
   }
@@ -93,6 +95,9 @@ export function checkBacklogSetting(value) {
   }
   if (milestone !== undefined && !isValidMilestoneValue(milestone)) {
     return "invalid_backlog_milestone"
+  }
+  if (maxConcurrent !== undefined && (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > MAX_BACKLOG_CONCURRENT)) {
+    return "invalid_backlog_max_concurrent"
   }
   return null
 }
@@ -660,6 +665,12 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
       if ((rec.data.state === "active" || rec.data.state === "pending_submit") && typeof rec.data.source === "string") {
         tracked.add(rec.data.source)
       }
+      for (const entry of readBacklogActiveOrders(rec.data)) {
+        if (typeof entry.orderId === "string") backlogOrderIds.add(entry.orderId)
+        if ((entry.state === "active" || entry.state === "pending_submit") && typeof entry.source === "string") {
+          tracked.add(entry.source)
+        }
+      }
     } else if (rec.space === BACKLOG_HISTORY_SPACE && isPlainObject(rec.data)) {
       for (const entry of rec.data.entries ?? []) {
         if (typeof entry?.orderId === "string") backlogOrderIds.add(entry.orderId)
@@ -902,24 +913,135 @@ function resolveBacklogStation(stations, bindingRepo) {
   return { station, repo: regRepo }
 }
 
-function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard }) {
+export function resolveEffectiveMaxConcurrent(binding, station) {
+  const requested = Number.isSafeInteger(binding?.maxConcurrent) && binding.maxConcurrent >= 1
+    ? binding.maxConcurrent
+    : 1
+  const stationCap = Number.isSafeInteger(station?.manifest?.maxConcurrentWorktrees) && station.manifest.maxConcurrentWorktrees >= 1
+    ? station.manifest.maxConcurrentWorktrees
+    : 1
+  return Math.min(requested, stationCap)
+}
+
+export function readBacklogActiveOrders(data) {
+  if (!isPlainObject(data)) return []
+  if (Array.isArray(data.activeOrders)) {
+    return data.activeOrders
+      .filter((entry) => isPlainObject(entry) && typeof entry.orderId === "string" && entry.orderId.length > 0)
+      .map((entry) => ({
+        orderId: entry.orderId,
+        nodeId: typeof entry.nodeId === "string" && entry.nodeId.length > 0 ? entry.nodeId : "n1",
+        submitId: typeof entry.submitId === "string" ? entry.submitId : null,
+        source: typeof entry.source === "string" ? entry.source : null,
+        issueNumber: entry.issueNumber ?? null,
+        revision: entry.revision ?? null,
+        state: typeof entry.state === "string" ? entry.state : "active",
+        handedOffAt: entry.handedOffAt ?? null,
+        lockTaskId: typeof entry.lockTaskId === "string" ? entry.lockTaskId : null,
+        lockVersion: entry.lockVersion ?? null,
+        ...(entry.activatedAt !== undefined ? { activatedAt: entry.activatedAt } : {}),
+      }))
+  }
+  if (typeof data.orderId === "string" && data.orderId.length > 0 && (data.state === "active" || data.state === "pending_submit")) {
+    return [{
+      orderId: data.orderId,
+      nodeId: typeof data.nodeId === "string" && data.nodeId.length > 0 ? data.nodeId : "n1",
+      submitId: typeof data.submitId === "string" ? data.submitId : null,
+      source: typeof data.source === "string" ? data.source : null,
+      issueNumber: data.issueNumber ?? null,
+      revision: data.revision ?? null,
+      state: data.state,
+      handedOffAt: data.handedOffAt ?? null,
+      lockTaskId: typeof data.lockTaskId === "string" ? data.lockTaskId : null,
+      lockVersion: data.lockVersion ?? null,
+      ...(data.activatedAt !== undefined ? { activatedAt: data.activatedAt } : {}),
+    }]
+  }
+  return []
+}
+
+export function buildBacklogStateData(baseData, activeOrders, emptyFields = {}) {
+  const cleanOrders = activeOrders.map((entry) => ({ ...entry }))
+  if (cleanOrders.length > 0) {
+    const latest = cleanOrders[cleanOrders.length - 1]
+    return {
+      ...baseData,
+      orderId: latest.orderId,
+      nodeId: latest.nodeId ?? "n1",
+      submitId: latest.submitId ?? null,
+      source: latest.source ?? null,
+      issueNumber: latest.issueNumber ?? null,
+      revision: latest.revision ?? null,
+      state: latest.state,
+      handedOffAt: latest.handedOffAt ?? null,
+      lockTaskId: latest.lockTaskId ?? null,
+      lockVersion: latest.lockVersion ?? null,
+      ...(latest.activatedAt !== undefined ? { activatedAt: latest.activatedAt } : {}),
+      activeOrders: cleanOrders,
+    }
+  }
+  return {
+    ...baseData,
+    orderId: null,
+    nodeId: null,
+    submitId: null,
+    source: null,
+    lockTaskId: null,
+    lockVersion: null,
+    ...emptyFields,
+    activeOrders: [],
+  }
+}
+
+function isOrderNodeLive(snap, entry) {
+  const order = (snap.orders ?? []).find((o) => o.id === entry.orderId)
+  const node = order?.nodes?.find((n) => n.id === (entry.nodeId ?? "n1"))
+  return Boolean(node && !TERMINAL_OUTCOMES.has(node.state))
+}
+
+function collectLiveBacklogOrders(snap, jobId, stateData) {
+  const activeOrders = readBacklogActiveOrders(stateData)
+  const liveById = new Map()
+  for (const entry of activeOrders) {
+    if (entry.state === "active" && isOrderNodeLive(snap, entry)) {
+      liveById.set(entry.orderId, { orderId: entry.orderId, source: entry.source ?? null })
+    }
+  }
+  for (const order of runningHandoffs(snap.orders ?? [], jobId, stateData?.orderId)) {
+    if (!liveById.has(order.id)) {
+      liveById.set(order.id, { orderId: order.id, source: order.nodes?.[0]?.source ?? null })
+    }
+  }
+  return [...liveById.values()]
+}
+
+function checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard, effectiveMax = 1 }) {
   const schedRec = snap.records.find((r) => r.space === "schedule" && r.key === job.id)
   const paused = typeof schedRec?.data?.paused === "boolean" ? schedRec.data.paused : job.paused
   if (paused) return { blocked: true, status: "paused", reason: "paused" }
 
   const stateRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === job.id)
-  if (stateRec?.data?.state === "pending_submit") {
+  const activeOrders = readBacklogActiveOrders(stateRec?.data)
+  const pendingEntry = activeOrders.find((e) => e.state === "pending_submit")
+  if (pendingEntry) {
     return {
       blocked: true,
       status: "busy",
       reason: "pending_submit",
-      orderId: stateRec.data.orderId ?? null,
-      source: stateRec.data.source ?? null,
+      orderId: pendingEntry.orderId ?? null,
+      source: pendingEntry.source ?? null,
     }
   }
-  const active = runningHandoff(snap.orders, job.id, stateRec?.data?.orderId)
-  if (active) {
-    return { blocked: true, status: "busy", reason: "active_backlog_order", orderId: active.id, source: active.nodes[0].source }
+  const liveActive = collectLiveBacklogOrders(snap, job.id, stateRec?.data)
+  if (liveActive.length >= effectiveMax) {
+    const latest = liveActive[liveActive.length - 1]
+    return {
+      blocked: true,
+      status: "busy",
+      reason: "active_backlog_order",
+      orderId: latest.orderId,
+      source: latest.source ?? null,
+    }
   }
 
   const occupancy = collectProfileOccupancy({
@@ -1090,6 +1212,7 @@ export function createGitHubBacklogBinding({
   milestone = null,
   excludedLabels = null,
   holdFolder = null,
+  maxConcurrent = 1,
 } = {}) {
   if (typeof gh !== "function") {
     throw new TypeError("createGitHubBacklogBinding requires an injected async `gh(args)` function")
@@ -1110,6 +1233,9 @@ export function createGitHubBacklogBinding({
   if (!isValidMilestoneValue(milestone)) {
     throw new TypeError("milestone must be null or a non-empty string")
   }
+  if (!Number.isSafeInteger(maxConcurrent) || maxConcurrent < 1 || maxConcurrent > MAX_BACKLOG_CONCURRENT) {
+    throw new TypeError(`maxConcurrent must be an integer between 1 and ${MAX_BACKLOG_CONCURRENT}`)
+  }
   return Object.freeze({
     handler: "github-backlog",
     gh,
@@ -1121,6 +1247,7 @@ export function createGitHubBacklogBinding({
     milestone: normalizeMilestoneFilter(milestone),
     excludedLabels: Array.isArray(excludedLabels) ? Object.freeze([...excludedLabels]) : null,
     holdFolder,
+    maxConcurrent,
   })
 }
 
@@ -1150,8 +1277,25 @@ function isTaskLiveOrUncertain(task) {
   return task.state === "leased" || task.state === "sent" || task.state === "uncertain"
 }
 
-async function promotePendingHandoff({ pass, key, version, data, ts }) {
+async function promotePendingHandoff({ pass, key, version, data, ts, orderId = null }) {
   try {
+    const activeOrders = readBacklogActiveOrders(data)
+    const targetOrderId = orderId ?? (typeof data.orderId === "string" ? data.orderId : null)
+    let nextData
+    if (activeOrders.length > 0) {
+      const nextActiveOrders = activeOrders.map((entry) =>
+        entry.state === "pending_submit" && (!targetOrderId || entry.orderId === targetOrderId)
+          ? { ...entry, state: "active", activatedAt: ts }
+          : entry,
+      )
+      nextData = buildBacklogStateData(data, nextActiveOrders)
+    } else {
+      nextData = {
+        ...data,
+        state: "active",
+        activatedAt: ts,
+      }
+    }
     const res = await pass.apply({
       type: "put",
       id: `backlog:promote:${key}:${data.runId ?? "reconcile"}:${version}`,
@@ -1159,11 +1303,7 @@ async function promotePendingHandoff({ pass, key, version, data, ts }) {
       space: BACKLOG_STATE_SPACE,
       key,
       version,
-      data: {
-        ...data,
-        state: "active",
-        activatedAt: ts,
-      },
+      data: nextData,
     })
     return res?.ok === true
   } catch {
@@ -1179,14 +1319,21 @@ export async function reconcilePendingBacklogHandoff({
 }) {
   const snap = await pass.read()
   const pendingRec = (snap.records ?? []).find(
-    (r) => r.space === BACKLOG_STATE_SPACE && r.key === jobId && r.data?.state === "pending_submit",
+    (r) =>
+      r.space === BACKLOG_STATE_SPACE &&
+      r.key === jobId &&
+      (r.data?.state === "pending_submit" || readBacklogActiveOrders(r.data).some((e) => e.state === "pending_submit")),
   )
   if (!pendingRec) return { action: "none" }
   const data = pendingRec.data
-  const orderId = typeof data.orderId === "string" && data.orderId.length > 0 ? data.orderId : null
-  const nodeId = typeof data.nodeId === "string" && data.nodeId.length > 0 ? data.nodeId : "n1"
-  const source = typeof data.source === "string" && data.source.length > 0 ? data.source : null
-  const lockTaskId = typeof data.lockTaskId === "string" && data.lockTaskId.length > 0 ? data.lockTaskId : null
+  const activeOrders = readBacklogActiveOrders(data)
+  const pendingIdx = activeOrders.findIndex((e) => e.state === "pending_submit")
+  const pendingEntry = pendingIdx >= 0 ? activeOrders[pendingIdx] : data
+  const remainingOrders = pendingIdx >= 0 ? activeOrders.filter((_, idx) => idx !== pendingIdx) : []
+  const orderId = typeof pendingEntry.orderId === "string" && pendingEntry.orderId.length > 0 ? pendingEntry.orderId : null
+  const nodeId = typeof pendingEntry.nodeId === "string" && pendingEntry.nodeId.length > 0 ? pendingEntry.nodeId : "n1"
+  const source = typeof pendingEntry.source === "string" && pendingEntry.source.length > 0 ? pendingEntry.source : null
+  const lockTaskId = typeof pendingEntry.lockTaskId === "string" && pendingEntry.lockTaskId.length > 0 ? pendingEntry.lockTaskId : null
   const ts = now()
 
   if (orderId && findMatchingOrderNode(snap, orderId, nodeId, source)) {
@@ -1196,6 +1343,7 @@ export async function reconcilePendingBacklogHandoff({
       version: pendingRec.version,
       data,
       ts,
+      orderId,
     })
     return {
       action: promoted ? "promoted" : "promote_failed",
@@ -1219,6 +1367,11 @@ export async function reconcilePendingBacklogHandoff({
 
   const other = source ? findOtherOrderWithSource(snap, source, orderId) : null
   if (other) {
+    const nextData = buildBacklogStateData(data, remainingOrders, {
+      state: "already_tracked",
+      finishedAt: ts,
+      reconciledReason: "reconciled_source_on_other_order",
+    })
     const res = await pass.apply({
       type: "put",
       id: `backlog:reconcile:tracked:${jobId}:${pendingRec.version}`,
@@ -1226,17 +1379,7 @@ export async function reconcilePendingBacklogHandoff({
       space: BACKLOG_STATE_SPACE,
       key: jobId,
       version: pendingRec.version,
-      data: {
-        ...data,
-        state: "already_tracked",
-        orderId: null,
-        nodeId: null,
-        submitId: null,
-        lockTaskId: null,
-        lockVersion: null,
-        finishedAt: ts,
-        reconciledReason: "reconciled_source_on_other_order",
-      },
+      data: nextData,
     })
     if (res?.ok) {
       await appendHistory({
@@ -1250,7 +1393,7 @@ export async function reconcilePendingBacklogHandoff({
           reason: "reconciled_source_on_other_order",
           orderId: null,
           source,
-          issueNumber: data.issueNumber ?? null,
+          issueNumber: pendingEntry.issueNumber ?? data.issueNumber ?? null,
           skips: emptySkips(),
         },
       })
@@ -1264,6 +1407,11 @@ export async function reconcilePendingBacklogHandoff({
     }
   }
 
+  const nextData = buildBacklogStateData(data, remainingOrders, {
+    state: "submit_failed",
+    finishedAt: ts,
+    reconciledReason: "reconciled_missing_pending_submit",
+  })
   const res = await pass.apply({
     type: "put",
     id: `backlog:reconcile:missing:${jobId}:${pendingRec.version}`,
@@ -1271,17 +1419,7 @@ export async function reconcilePendingBacklogHandoff({
     space: BACKLOG_STATE_SPACE,
     key: jobId,
     version: pendingRec.version,
-    data: {
-      ...data,
-      state: "submit_failed",
-      orderId: null,
-      nodeId: null,
-      submitId: null,
-      lockTaskId: null,
-      lockVersion: null,
-      finishedAt: ts,
-      reconciledReason: "reconciled_missing_pending_submit",
-    },
+    data: nextData,
   })
   if (res?.ok) {
     await appendHistory({
@@ -1295,7 +1433,7 @@ export async function reconcilePendingBacklogHandoff({
         reason: "reconciled_missing_pending_submit",
         orderId: null,
         source,
-        issueNumber: data.issueNumber ?? null,
+        issueNumber: pendingEntry.issueNumber ?? data.issueNumber ?? null,
         skips: emptySkips(),
       },
     })
@@ -1313,7 +1451,10 @@ export async function reconcilePendingBacklogRecords({ pass, now = () => Date.no
   const snap = await pass.read()
   const jobIds = []
   for (const rec of snap.records ?? []) {
-    if (rec.space === BACKLOG_STATE_SPACE && rec.data?.state === "pending_submit") {
+    if (
+      rec.space === BACKLOG_STATE_SPACE &&
+      (rec.data?.state === "pending_submit" || readBacklogActiveOrders(rec.data).some((e) => e.state === "pending_submit"))
+    ) {
       jobIds.push(rec.key)
     }
   }
@@ -1344,6 +1485,7 @@ export async function runBacklogJob({
     throw createBacklogError("repo_mismatch")
   }
   const { station, repo } = resolved
+  const effectiveMax = resolveEffectiveMaxConcurrent(binding, station)
   const dryRun = binding.dryRun === true || policy.mode !== "auto"
   const minAgeMs = Number.isSafeInteger(binding.minAgeMs) && binding.minAgeMs >= 0
     ? binding.minAgeMs
@@ -1359,7 +1501,7 @@ export async function runBacklogJob({
   }
 
   const snap = await pass.read()
-  const guard = checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard })
+  const guard = checkBacklogGuards({ snap, policy, job, station, kitchenHome, readBoard, effectiveMax })
   if (guard.blocked) {
     const skips = emptySkips()
     await appendHistory({
@@ -1464,7 +1606,7 @@ export async function runBacklogJob({
       return { ok: false, reason: "lock_lost" }
     }
   }
-  const latestGuard = checkBacklogGuards({ snap: latestSnap, policy, job, station, kitchenHome, readBoard })
+  const latestGuard = checkBacklogGuards({ snap: latestSnap, policy, job, station, kitchenHome, readBoard, effectiveMax })
   if (latestGuard.blocked) {
     await appendHistory({
       pass,
@@ -1531,11 +1673,10 @@ export async function runBacklogJob({
   }
 
   // Phase 1: persist pending_submit intent before Pass submit (two-phase handoff).
-  const handoffData = {
-    jobId: job.id,
-    stationId: station.reg.id,
-    repo,
-    runId,
+  const existingLiveOrders = readBacklogActiveOrders(latestGuard.stateRec?.data).filter(
+    (entry) => entry.state === "pending_submit" || isOrderNodeLive(latestSnap, entry),
+  )
+  const newEntry = {
     orderId,
     nodeId,
     submitId,
@@ -1547,6 +1688,17 @@ export async function runBacklogJob({
     lockTaskId: activeLock?.taskId ?? null,
     lockVersion: activeLock?.version ?? null,
   }
+  const pendingActiveOrders = [...existingLiveOrders, newEntry]
+  const handoffData = buildBacklogStateData(
+    {
+      jobId: job.id,
+      stationId: station.reg.id,
+      repo,
+      runId,
+      effectiveMax,
+    },
+    pendingActiveOrders,
+  )
 
   const putRes = await pass.apply({
     type: "put",
@@ -1574,6 +1726,8 @@ export async function runBacklogJob({
     submitRes = null
   }
 
+  const keepLock = pendingActiveOrders.length >= effectiveMax
+
   if (!submitRes?.ok) {
     let afterSnap
     try {
@@ -1583,13 +1737,14 @@ export async function runBacklogJob({
     }
 
     if (findMatchingOrderNode(afterSnap, orderId, nodeId, candidate.source)) {
-      // Order actually landed (idempotent replay or post-commit failure) -> promote and keep lock.
+      // Order actually landed (idempotent replay or post-commit failure) -> promote and keep lock if at capacity.
       const promoted = await promotePendingHandoff({
         pass,
         key: job.id,
         version: putRes.value.version,
         data: handoffData,
         ts: now(),
+        orderId,
       })
       const status = submitRes?.code === "conflict" ? "reconciled" : "dispatched"
       await appendHistory({
@@ -1610,7 +1765,8 @@ export async function runBacklogJob({
         ok: true,
         status,
         action: "reconciled",
-        keepLock: true,
+        keepLock,
+        effectiveMax,
         ...(promoted ? {} : { promotionPending: true }),
         orderId,
         nodeId,
@@ -1625,6 +1781,10 @@ export async function runBacklogJob({
     const failedState = isAlreadyTracked ? "already_tracked" : "submit_failed"
     let rollbackOk = false
     try {
+      const rollbackData = buildBacklogStateData(handoffData, existingLiveOrders, {
+        state: failedState,
+        finishedAt: now(),
+      })
       const rollbackRes = await pass.apply({
         type: "put",
         id: `backlog:rollback:${job.id}:${runId}:${putRes.value.version}`,
@@ -1632,16 +1792,7 @@ export async function runBacklogJob({
         space: BACKLOG_STATE_SPACE,
         key: job.id,
         version: putRes.value.version,
-        data: {
-          ...handoffData,
-          state: failedState,
-          orderId: null,
-          nodeId: null,
-          submitId: null,
-          lockTaskId: null,
-          lockVersion: null,
-          finishedAt: now(),
-        },
+        data: rollbackData,
       })
       rollbackOk = rollbackRes?.ok === true
     } catch {
@@ -1710,6 +1861,7 @@ export async function runBacklogJob({
     version: putRes.value.version,
     data: handoffData,
     ts: now(),
+    orderId,
   })
 
   await appendHistory({
@@ -1730,7 +1882,8 @@ export async function runBacklogJob({
   return {
     ok: true,
     status: "dispatched",
-    keepLock: true,
+    keepLock,
+    effectiveMax,
     ...(promoted ? {} : { promotionPending: true }),
     orderId,
     nodeId,
@@ -1790,11 +1943,13 @@ export async function preflightBacklogJob({
 
   const snap = await pass.read()
   const stateRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === job.id)
+  const effectiveMax = resolveEffectiveMaxConcurrent(binding, station)
+  const activeOrders = readBacklogActiveOrders(stateRec?.data)
   let activeOrderClear = true
-  if (stateRec?.data?.state === "pending_submit") {
+  if (activeOrders.some((e) => e.state === "pending_submit")) {
     activeOrderClear = false
     blockers.push("pending_submit")
-  } else if (runningHandoff(snap.orders, job.id, stateRec?.data?.orderId)) {
+  } else if (collectLiveBacklogOrders(snap, job.id, stateRec?.data).length >= effectiveMax) {
     activeOrderClear = false
     blockers.push("active_backlog_order")
   }

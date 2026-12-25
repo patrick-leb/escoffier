@@ -707,6 +707,7 @@ export function validateSettingsChanges({
         ...(value?.order ? [`order ${value.order}`] : []),
         ...(value?.priorityLabels?.length ? [`priority ${value.priorityLabels.join(">")}`] : []),
         ...(value?.milestone ? [`milestone ${value.milestone}`] : []),
+        ...(value?.maxConcurrent !== undefined ? [`maxConcurrent ${value.maxConcurrent}`] : []),
       ]
       summaryParts.push(value
         ? `backlog.${jobId}=${value.dryRun ? "only shows the ticket it would pick" : "takes tickets, closes obsolete ones and builds the others by itself"}${skips.length > 0 ? ` (skips ${skips.join(", ")})` : ""}`

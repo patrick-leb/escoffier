@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
+import { collectAdminEvidence } from "../../src/host/admin.js"
 import { start } from "../../src/host/index.js"
 import { sanitizeSnapshotOutput, collectRailEvidence } from "../../src/host/rail.js"
 import { validateOrderAgainstPolicy } from "../../src/host/tools.js"
@@ -18,8 +19,21 @@ const T0 = 1_700_000_000_000
 /** GitHub in memory, behind the same port as the gh command. `fail(method, path, input)` may return an HTTP status. */
 function fakeGitHub(clock) {
   const site = "https://github.com/Example/Demo" // GitHub keeps the real spelling, the policy does not
-  const gh = { issues: [], milestones: [], blocked: new Map(), writes: [], fail: () => null, afterWrite: () => {} }
+  const gh = { issues: [], milestones: [], externalIssues: new Map(), blocked: new Map(), writes: [], fail: () => null, afterWrite: () => {} }
   const httpError = (status) => Object.assign(new Error("gh failed"), { stderr: `gh: secret text (HTTP ${status})`, stdout: '{"errors":[{"field":"title","code":"invalid"}]}' })
+  gh.addExternalIssue = (extRepo, fields) => {
+    const number = fields.number ?? 1
+    const issue = {
+      id: 9000 + gh.externalIssues.size + 1,
+      number,
+      state: "open",
+      html_url: `https://github.com/${extRepo}/issues/${number}`,
+      ...fields,
+    }
+    gh.externalIssues.set(`${extRepo.toLowerCase()}#${number}`, issue)
+    return issue
+  }
+  const findAnyIssueById = (id) => gh.issues.find((i) => i.id === id) ?? [...gh.externalIssues.values()].find((i) => i.id === id)
   gh.addIssue = (fields) => {
     const number = gh.issues.length + gh.milestones.length + 1
     const issue = { id: 1000 + number, number, state: "open", body: null, labels: [], assignees: [], milestone: null, user: { login: "someone" },
@@ -38,6 +52,12 @@ function fakeGitHub(clock) {
     const [api, endpoint, flag, method, ...rest] = args
     assert.deepEqual([api, flag, rest], ["api", "-X", input === undefined ? [] : ["--input", "-"]])
     if (endpoint === "user") return JSON.stringify({ login: "Chef-Bot" })
+    const extMatch = method === "GET" && /^repos\/([^/]+\/[^/]+)\/issues\/(\d+)$/.exec(endpoint.split("?")[0])
+    if (extMatch && extMatch[1].toLowerCase() !== REPO) {
+      const ext = gh.externalIssues.get(`${extMatch[1].toLowerCase()}#${Number(extMatch[2])}`)
+      if (!ext) throw httpError(404)
+      return JSON.stringify(ext)
+    }
     assert.ok(endpoint.startsWith(`repos/${REPO}/`), `outside the station repository: ${endpoint}`)
     const [, , , kind, num, sub, , blocker] = endpoint.split("?")[0].split("/")
     const body = input && JSON.parse(input)
@@ -54,7 +74,7 @@ function fakeGitHub(clock) {
       const ids = gh.blocked.get(found.number) ?? []
       if (method === "POST") gh.blocked.set(found.number, [...ids, body.issue_id])
       if (method === "DELETE") gh.blocked.set(found.number, ids.filter((id) => id !== Number(blocker)))
-      out = (gh.blocked.get(found.number) ?? []).map((id) => gh.issues.find((i) => i.id === id))
+      out = (gh.blocked.get(found.number) ?? []).map(findAnyIssueById).filter(Boolean)
     } else if (method === "GET") {
       out = found || (/[?&]page=1$/.test(endpoint) ? list : [])
     } else if (kind === "milestones") {
@@ -70,16 +90,22 @@ function fakeGitHub(clock) {
   return gh
 }
 
-async function kitchen(t, { max = 1, landing } = {}) {
+async function kitchen(t, { max = 1, landing, extraStations = [] } = {}) {
   const sb = makeTempSandbox("escoffier-admin-")
   const repo = path.join(sb.base, "demo")
   fs.mkdirSync(repo, { recursive: true })
   writeStationManifest(repo, ".opencode/stations/demo.json", createDemoManifest("demo", repo, { maxConcurrentWorktrees: max, ...(landing ? { landing } : {}) }))
+  const stationEntries = [
+    { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "Example/Demo", jiraSite: null, legacy: {} },
+    ...extraStations.map((st) => {
+      const manifestRel = `.opencode/stations/${st.id}.json`
+      writeStationManifest(repo, manifestRel, createDemoManifest(st.id, repo, { maxConcurrentWorktrees: max }))
+      return { id: st.id, manifest: manifestRel, forgeRepo: st.forgeRepo, jiraSite: null, legacy: {} }
+    }),
+  ]
   writePrivatePolicy(sb.kitchenHome, "home", {
     version: 1, profile: "home", headRoot: repo, mode: "auto", memory: false,
-    locations: [{ root: repo, stations: [
-      { id: "demo", manifest: ".opencode/stations/demo.json", forgeRepo: "Example/Demo", jiraSite: null, legacy: {} },
-    ] }],
+    locations: [{ root: repo, stations: stationEntries }],
     jobs: [], catalog: [{ product: "Shop", area: "cart", station: "demo", requires: [] }],
     jiraReadTools: [], slack: { enabled: false, team: null, channels: [] },
   })
@@ -516,4 +542,61 @@ test("an empty field is left out of a create, and still clears the field on a ch
   assert.equal((await admin([{ type: "milestone", number: 1, dueOn: null }])).ok, true)
   assert.equal(k.gh.milestones[0].due_on, null)
   assert.equal((await report("done")).ok, true)
+})
+
+test("cross-repo blockedBy supports registered sibling stations, normalizes own repo, and preserves unallowlisted blockers", async (t) => {
+  const k = await kitchen(t, { extraStations: [{ id: "sibling", forgeRepo: "Sibling/Api" }] })
+  const target = k.gh.addIssue({ title: "Target" })
+  const sameBlocker = k.gh.addIssue({ title: "Same blocker" })
+  const siblingIssue = k.gh.addExternalIssue("Sibling/Api", { number: 42, title: "Sibling blocker" })
+  const siblingPr = k.gh.addExternalIssue("Sibling/Api", { number: 99, title: "Sibling PR", pull_request: {} })
+  const unallowlisted = k.gh.addExternalIssue("Stranger/Other", { number: 7, title: "External blocker" })
+  // Pre-existing unallowlisted external blocker on GitHub must never be deleted.
+  k.gh.blocked.set(target.number, [unallowlisted.id])
+
+  await k.dispatch([adminNode({ allow: ["update"] })])
+  const { admin } = k.cook()
+
+  // 1. Unregistered repo is rejected before any GitHub write.
+  const writesBefore = k.gh.writes.length
+  const unreg = await admin([{ type: "issue", number: target.number, blockedBy: ["Stranger/Other#7"] }])
+  assert.equal(unreg.ok, false)
+  assert.equal(unreg.reason, "unregistered_blocker_repo")
+  assert.equal(k.gh.writes.length, writesBefore)
+
+  // 2. Cross-repo PR is rejected with is_a_pull_request.
+  const prRes = await admin([{ type: "issue", number: target.number, blockedBy: ["Sibling/Api#99"] }])
+  assert.equal(prRes.ok, false)
+  assert.equal(prRes.items[0].reason, "is_a_pull_request")
+  assert.equal(prRes.items[0].status, "failed")
+
+  // 3. Same-repo "Example/Demo#<N>" normalizes to integer, and sibling "Sibling/Api#42" normalizes to lowercase "sibling/api#42".
+  const setRes = await admin([{
+    type: "issue",
+    number: target.number,
+    blockedBy: [`Example/Demo#${sameBlocker.number}`, "Sibling/Api#42"],
+  }])
+  assert.equal(setRes.ok, true, JSON.stringify(setRes))
+  assert.deepEqual(k.gh.blocked.get(target.number), [unallowlisted.id, sameBlocker.id, siblingIssue.id])
+
+  // Verify on done via collectAdminEvidence with policy.
+  const snap = await k.pass.read()
+  const order = snap.orders.find((o) => o.id === "o1")
+  const node = order.nodes.find((n) => n.id === "n1")
+  const stationReg = k.state.policy.stationsById.get("demo")
+  const verified = await collectAdminEvidence({
+    snap, order, node, stationReg, policy: k.state.policy, run: k.gh.run, now: k.now, verify: true,
+  })
+  assert.equal(verified.ok, true, JSON.stringify(verified))
+  assert.equal(verified.evidence.items[0].verified, true)
+
+  // 4. Updating blockedBy to [] removes both same-repo and sibling blockers, but preserves unallowlisted external blocker.
+  const cleared = await admin([{ type: "issue", number: target.number, blockedBy: [] }])
+  assert.equal(cleared.ok, true, JSON.stringify(cleared))
+  assert.deepEqual(k.gh.blocked.get(target.number), [unallowlisted.id])
+
+  // 5. Same-repo integer blockedBy still works identically.
+  const intOnly = await admin([{ type: "issue", number: target.number, blockedBy: [sameBlocker.number] }])
+  assert.equal(intOnly.ok, true, JSON.stringify(intOnly))
+  assert.deepEqual(k.gh.blocked.get(target.number), [unallowlisted.id, sameBlocker.id])
 })
