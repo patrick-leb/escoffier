@@ -12,16 +12,24 @@ import {
   enqueueNotifyEvent,
 } from "../../src/host/notifications.js"
 import {
+  PROBLEM_COUNT_EVERY_MS,
+  PROBLEM_SPACE,
+  PROBLEM_TIMES,
+} from "../../src/host/problems.js"
+import {
   EXTERNAL_MERGE_BACKOFF_MS,
   EXTERNAL_MERGE_SPACE,
   FOLLOW_THROUGH_COOLDOWN_MS,
+  FOLLOW_THROUGH_SPACE,
   MAX_AUTO_RECOVERS,
   MAX_IDLE_NUDGES,
   SUPERVISOR_TOKEN_CAP,
   checkExternalMerges,
   createEscalateTool,
   ensureSupervisorBinding,
+  evaluateFollowThrough,
   followThroughTick,
+  isExternalBlockerFailure,
   nextExternalMergeDeadline,
   nextFollowThroughDeadline,
   recordSupervisorTelemetry,
@@ -1187,4 +1195,284 @@ test("answerDecision reopens an unheld failed node via retry and includes answer
   const promptText = JSON.stringify(messages)
   assert.match(promptText, /Executive Chef decision answer/)
   assert.match(promptText, /Yes, use option B/)
+})
+
+test("followThroughTick reports executeRecoverAction and sendCookNudge exceptions via report('follow-through', err) with deduplication", async (t) => {
+  let failRecoverBoard = false
+  let failNudge = false
+  const k = await setupKitchen(t, {
+    limit: 2,
+    deps: {
+      enableSupervisors: true,
+      readActivity: async () => ({ state: "idle", lastAt: 0 }),
+      readBoard: () => {
+        if (failRecoverBoard && new Error().stack?.includes("followThroughTick")) {
+          throw new Error("boom in follow-through board read")
+        }
+        return { ok: true, board: { active: {} } }
+      },
+    },
+  })
+  k.state.policy.mode = "auto"
+  const origSynthetic = k.ctx.session.synthetic.bind(k.ctx.session)
+  k.ctx.session.synthetic = async (input) => {
+    if (failNudge && input.description?.startsWith("Escoffier idle nudge")) {
+      throw new Error("boom sending idle nudge")
+    }
+    return origSynthetic(input)
+  }
+
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    {
+      id: "o-err",
+      nodes: [
+        { id: "n1", station: "demo", source: "direct:o-err:n1", after: [], brief: "Recover throws" },
+        { id: "n2", station: "demo", source: "direct:o-err:n2", after: [], brief: "Nudge throws" },
+      ],
+    },
+    head,
+  )
+  await k.tick()
+
+  async function failAndSeed(taskId) {
+    const snap = await k.pass.read()
+    const task = snap.tasks.find((x) => x.id === taskId)
+    assert.ok(task?.result?.sessionID, `missing session for ${taskId}`)
+    const repRes = await k.invoke(
+      "pass_report",
+      { taskId: task.id, outcome: "failed", summary: "transient failure", ref: null },
+      { agent: STATION_AGENT_ID, sessionID: task.result.sessionID },
+    )
+    assert.equal(repRes.ok, true)
+    const existing = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-err:n1")
+    await k.pass.apply({
+      type: "put",
+      id: `ft:seed:${taskId}`,
+      now: k.now(),
+      space: FOLLOW_THROUGH_SPACE,
+      key: "o-err:n1",
+      version: existing?.version ?? 0,
+      data: { nudges: 2, recovers: 0, supervisorNotified: true, escalated: false, nextActionAt: null },
+    })
+  }
+
+  // Fail n1 and seed follow-through right before autonomous retry; mark n2's session idle + stale so nudge runs.
+  await failAndSeed("dispatch:o-err:n1")
+  const t2 = (await k.pass.read()).tasks.find((x) => x.id === "dispatch:o-err:n2")
+  assert.ok(t2?.result?.sessionID)
+  k.ctx.__test.sessions.get(t2.result.sessionID).time = { created: 0, updated: 0, busy: 0, idle: 1 }
+  failRecoverBoard = true
+  failNudge = true
+  const baseTime = Math.max(k.clock.t, Date.now()) + 2 * 60 * 60_000
+  k.clock.t = baseTime
+  await k.tick()
+
+  let snap = await k.pass.read()
+  const ft1 = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-err:n1")?.data
+  assert.equal(ft1.lastRecoverOk, false)
+  assert.match(ft1.lastRecoverReason, /boom in follow-through board read/)
+
+  const ft2 = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-err:n2")?.data
+  assert.equal(ft2.nudgeSkippedReason, "nudge_send_failed")
+  assert.equal(ft2.nudges, MAX_IDLE_NUDGES)
+
+  const problemsAfter1 = snap.records.filter((r) => r.space === PROBLEM_SPACE && r.data?.where === "follow-through")
+  const recProblem1 = problemsAfter1.find((r) => r.data.message.includes("boom in follow-through board read"))
+  const nudgeProblem = problemsAfter1.find((r) => r.data.message.includes("boom sending idle nudge"))
+  assert.ok(recProblem1, "executeRecoverAction error should be reported to problem space")
+  assert.ok(nudgeProblem, "sendCookNudge error should be reported to problem space")
+  assert.equal(recProblem1.data.times.length, 1)
+  assert.equal(recProblem1.data.repeated, false)
+
+  // Repeat within PROBLEM_COUNT_EVERY_MS -> deduplicated (still 1 sighting)
+  failRecoverBoard = false
+  await k.tick() // dispatches attempt #2
+  await failAndSeed("dispatch:o-err:n1#2")
+  failRecoverBoard = true
+  k.clock.t = baseTime + 10_000
+  await k.tick()
+  snap = await k.pass.read()
+  const recProblemDedup = snap.records.find((r) => r.space === PROBLEM_SPACE && r.key === recProblem1.key)
+  assert.equal(recProblemDedup.data.times.length, 1)
+  assert.equal(recProblemDedup.data.repeated, false)
+
+  // Second sighting after PROBLEM_COUNT_EVERY_MS -> times.length === 2
+  failRecoverBoard = false
+  await k.tick() // dispatches attempt #3
+  await failAndSeed("dispatch:o-err:n1#3")
+  failRecoverBoard = true
+  k.clock.t = baseTime + PROBLEM_COUNT_EVERY_MS + 1_000
+  await k.tick()
+  snap = await k.pass.read()
+  const recProblem2 = snap.records.find((r) => r.space === PROBLEM_SPACE && r.key === recProblem1.key)
+  assert.equal(recProblem2.data.times.length, 2)
+  assert.equal(recProblem2.data.repeated, false)
+
+  // Third sighting after another PROBLEM_COUNT_EVERY_MS -> reaches PROBLEM_TIMES and sets repeated: true
+  failRecoverBoard = false
+  await k.tick() // dispatches attempt #4
+  await failAndSeed("dispatch:o-err:n1#4")
+  failRecoverBoard = true
+  k.clock.t = baseTime + 2 * PROBLEM_COUNT_EVERY_MS + 2_000
+  await k.tick()
+  snap = await k.pass.read()
+  const recProblem3 = snap.records.find((r) => r.space === PROBLEM_SPACE && r.key === recProblem1.key)
+  assert.equal(recProblem3.data.times.length, PROBLEM_TIMES)
+  assert.equal(recProblem3.data.repeated, true)
+})
+
+test("isExternalBlockerFailure distinguishes deliberate external blockers from recoverable failures", () => {
+  const positives = [
+    { task: { state: "failed", result: { summary: "ssh: connect to host example.lan: No route to host" } } },
+    { task: { state: "failed", result: { summary: "Remote host is unreachable during deploy check" } } },
+    { task: { state: "failed", result: { summary: "Blocked by SSH outage" } } },
+    { task: { state: "failed", result: { summary: "Blocked by LAN outage on test subnet" } } },
+    { task: { state: "failed", result: { summary: "connect failed with EHOSTUNREACH" } } },
+    { task: { state: "failed", result: { summary: "connect failed with ENETUNREACH" } } },
+    { task: { state: "failed", result: { summary: "upstream provider outage halted verification" } } },
+    { task: { state: "failed", result: { summary: "upstream model-provider HTTP 400 error" } } },
+    { task: { state: "failed", result: { summary: "request rejected: provider.invalid-request" } } },
+    { task: { state: "failed", result: { summary: "The failure is not in Escoffier's code: external SSH/LAN outage" } } },
+    { task: { state: "failed", result: { summary: "Root cause is not in this project's code" } } },
+    { task: { state: "failed", result: { summary: "external blocker prevents completion" } } },
+    { task: { state: "failed", result: {} }, delivery: { data: { summary: "No route to host" } } },
+    { task: { state: "failed", result: { reason: "external_blocker" } } },
+    { task: { state: "failed", result: { reason: " external_blocker " } } },
+    { task: { state: "failed", result: { reason: "external_outage" } } },
+    { task: { state: "failed", result: { reason: "auth_failure" } } },
+  ]
+  for (const input of positives) {
+    assert.equal(isExternalBlockerFailure(input), true, `expected true for ${JSON.stringify(input)}`)
+  }
+
+  const negatives = [
+    { task: { state: "failed", result: { summary: "simulated failure" } } },
+    { task: { state: "failed", result: { summary: "unit test assertion failed" } } },
+    { task: { state: "failed", result: { summary: "ETIMEDOUT waiting for test run" } } },
+    { task: { state: "failed", result: { summary: "ECONNRESET during fetch" } } },
+    { task: { state: "failed", result: { summary: "upstream 502 bad gateway" } } },
+    { task: { state: "failed", result: { summary: "HTTP 503 service unavailable" } } },
+    { task: { state: "failed", result: { summary: "rate limit exceeded (HTTP 429)" } } },
+    { task: { state: "failed", result: { summary: "upstream provider HTTP 429 rate limit" } } },
+    { task: { state: "failed", result: { summary: "upstream api HTTP 408 timeout" } } },
+    { task: { state: "failed", result: { summary: "flaky CI check" } } },
+    { task: { state: "failed", result: { summary: "worker crashed" } } },
+    { task: { state: "sent", result: { summary: "No route to host" } } },
+    { task: { state: "uncertain", result: { summary: "No route to host" } } },
+    { task: { state: "failed", result: { reason: "cancelled" } } },
+    {},
+  ]
+  for (const input of negatives) {
+    assert.equal(isExternalBlockerFailure(input), false, `expected false for ${JSON.stringify(input)}`)
+  }
+
+  // strictConsent keeps precedence over external_blocker
+  assert.deepEqual(
+    evaluateFollowThrough({
+      task: { state: "failed", result: { summary: "No route to host" } },
+      followRecord: { data: { supervisorNotified: true, nudges: 2, recovers: 0, escalated: false } },
+      strictConsent: true,
+    }),
+    { step: "escalate", reason: "strict_consent_requires_human" },
+  )
+})
+
+test("followThroughTick escalates external-blocker failed reports without auto-retrying, while still retrying recoverable failures", async (t) => {
+  const k = await setupKitchen(t, {
+    limit: 3,
+    deps: {
+      enableSupervisors: true,
+      readActivity: async () => ({ state: "idle", lastAt: 0 }),
+    },
+  })
+  k.state.policy.mode = "auto"
+  const head = await k.createHeadSession()
+  await k.planAndDispatch(
+    {
+      id: "o-ext",
+      nodes: [
+        { id: "n-ssh", station: "demo", source: "direct:o-ext:n-ssh", after: [], brief: "External SSH outage" },
+        { id: "n-prov", station: "demo", source: "direct:o-ext:n-prov", after: [], brief: "Upstream provider error" },
+        { id: "n-retry", station: "demo", source: "direct:o-ext:n-retry", after: [], brief: "Recoverable timeout" },
+      ],
+    },
+    head,
+  )
+  await k.tick()
+
+  const snap0 = await k.pass.read()
+  const tSsh = snap0.tasks.find((x) => x.id === "dispatch:o-ext:n-ssh")
+  const tProv = snap0.tasks.find((x) => x.id === "dispatch:o-ext:n-prov")
+  const tRetry = snap0.tasks.find((x) => x.id === "dispatch:o-ext:n-retry")
+
+  assert.equal(
+    (await k.invoke("pass_report", { taskId: tSsh.id, outcome: "failed", summary: "ssh: No route to host", ref: null }, { agent: STATION_AGENT_ID, sessionID: tSsh.result.sessionID })).ok,
+    true,
+  )
+  assert.equal(
+    (await k.invoke("pass_report", { taskId: tProv.id, outcome: "failed", summary: "upstream model-provider HTTP 400 error", ref: null }, { agent: STATION_AGENT_ID, sessionID: tProv.result.sessionID })).ok,
+    true,
+  )
+  assert.equal(
+    (await k.invoke("pass_report", { taskId: tRetry.id, outcome: "failed", summary: "ETIMEDOUT waiting for test run", ref: null }, { agent: STATION_AGENT_ID, sessionID: tRetry.result.sessionID })).ok,
+    true,
+  )
+
+  // Seed n-prov and n-retry as supervisor-notified; leave n-ssh fresh for full 2-tick flow.
+  await k.pass.apply({
+    type: "put",
+    id: "ft:seed:o-ext:n-prov",
+    now: k.now(),
+    space: FOLLOW_THROUGH_SPACE,
+    key: "o-ext:n-prov",
+    version: 0,
+    data: { nudges: 0, recovers: 0, supervisorNotified: true, escalated: false, nextActionAt: null },
+  })
+  await k.pass.apply({
+    type: "put",
+    id: "ft:seed:o-ext:n-retry",
+    now: k.now(),
+    space: FOLLOW_THROUGH_SPACE,
+    key: "o-ext:n-retry",
+    version: 0,
+    data: { nudges: 0, recovers: 0, supervisorNotified: true, escalated: false, nextActionAt: null },
+  })
+
+  // Tick 1: n-ssh notifies supervisor, n-prov escalates external_blocker, n-retry auto-retries.
+  k.clock.t = Math.max(k.clock.t, Date.now()) + 2 * 60 * 60_000
+  await k.tick()
+
+  let snap = await k.pass.read()
+  const ftSsh1 = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-ext:n-ssh")?.data
+  assert.equal(ftSsh1.supervisorNotified, true)
+  assert.equal(ftSsh1.escalated, false)
+  assert.equal(ftSsh1.recovers, 0)
+
+  const ftProv = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-ext:n-prov")?.data
+  assert.equal(ftProv.escalated, true)
+  assert.equal(ftProv.recovers, 0)
+  const provDecision = snap.records.find((r) => r.space === "decision" && r.key === ftProv.decisionId)?.data
+  assert.equal(provDecision.reason, "external_blocker")
+
+  const ftRetry = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-ext:n-retry")?.data
+  assert.equal(ftRetry.recovers, 1)
+  assert.equal(ftRetry.lastRecoverOk, true)
+
+  const order1 = snap.orders.find((o) => o.id === "o-ext")
+  assert.equal(order1.nodes.find((n) => n.id === "n-ssh").attempt ?? 1, 1)
+  assert.equal(order1.nodes.find((n) => n.id === "n-prov").attempt ?? 1, 1)
+  assert.equal(order1.nodes.find((n) => n.id === "n-retry").attempt, 2)
+
+  // Tick 2 (after cooldown): n-ssh escalates external_blocker without auto-retrying.
+  k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1_000
+  await k.tick()
+
+  snap = await k.pass.read()
+  const ftSsh2 = snap.records.find((r) => r.space === FOLLOW_THROUGH_SPACE && r.key === "o-ext:n-ssh")?.data
+  assert.equal(ftSsh2.escalated, true)
+  assert.equal(ftSsh2.recovers, 0)
+  const sshDecision = snap.records.find((r) => r.space === "decision" && r.key === ftSsh2.decisionId)?.data
+  assert.equal(sshDecision.reason, "external_blocker")
+  assert.equal(snap.orders.find((o) => o.id === "o-ext").nodes.find((n) => n.id === "n-ssh").attempt ?? 1, 1)
 })

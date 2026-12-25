@@ -587,15 +587,41 @@ export function createEscalateTool({ pass, state, now }) {
   }
 }
 
+const EXTERNAL_BLOCKER_REASONS = new Set(["external_blocker", "external_outage", "auth_failure"])
+const EXTERNAL_BLOCKER_PATTERNS = [
+  /\bno route to host\b/i,
+  /\bEHOSTUNREACH\b/,
+  /\bENETUNREACH\b/,
+  /\bremote hosts?\s+(?:(?:is|are|was|were|remained?)\s+)?unreachable\b/i,
+  /\b(?:ssh|lan)\s+outage\b/i,
+  /\bexternal\s+(?:blocker|outage|(?:ssh|lan|infra(?:structure)?)\s+(?:blocker|outage))\b/i,
+  /\bupstream\s+(?:[\w.]+[\s/-]+){0,3}(?:provider|api|service)\s+(?:outage|bug|error|http\s*4(?!08\b|29\b)\d\d|unavailable)\b/i,
+  /\bprovider\.invalid-request\b/i,
+  /\bnot in (?:this project|escoffier)(?:'s)?\s+code\b/i,
+]
+
+/** Returns true when a failed task represents an external/non-project blocker that auto-retry cannot fix. */
+export function isExternalBlockerFailure({ task, delivery = null } = {}) {
+  if (task?.state !== "failed") return false
+  const reason = typeof task?.result?.reason === "string" ? task.result.reason.trim() : ""
+  if (EXTERNAL_BLOCKER_REASONS.has(reason)) return true
+  const text = [task?.result?.summary, delivery?.data?.summary]
+    .filter((s) => typeof s === "string" && s.trim().length > 0)
+    .join("\n")
+  if (!text) return false
+  return EXTERNAL_BLOCKER_PATTERNS.some((re) => re.test(text))
+}
+
 /**
  * Pure cheapest-first decision helper for autonomous follow-through:
  *   1. Idle cook nudge (max 2, only for `sent` tasks)
  *   2. Notify station supervisor (`recipient: "supervisor"`)
  *   3. Non-auto mode or strict/omitted consent -> escalate-only (`human_decision`)
- *   4. Autonomous `pass_recover` `retry` (max 3 attempts)
- *   5. Escalate to Executive Chef (`human_decision`)
+ *   4. Deliberate external/non-project blocker -> escalate (`external_blocker`)
+ *   5. Autonomous `pass_recover` `retry` (max 3 attempts)
+ *   6. Escalate to Executive Chef (`human_decision`)
  */
-export function evaluateFollowThrough({ task, followRecord, strictConsent = true }) {
+export function evaluateFollowThrough({ task, followRecord, strictConsent = true, delivery = null }) {
   const data = followRecord?.data ?? {}
   if (data.escalated === true) return { step: "done", reason: "already_escalated" }
 
@@ -611,6 +637,9 @@ export function evaluateFollowThrough({ task, followRecord, strictConsent = true
   }
   if (strictConsent) {
     return { step: "escalate", reason: "strict_consent_requires_human" }
+  }
+  if (isExternalBlockerFailure({ task, delivery })) {
+    return { step: "escalate", reason: "external_blocker" }
   }
   if (recovers < MAX_AUTO_RECOVERS) {
     return { step: "recover", action: "retry", nextRecovers: recovers + 1 }
@@ -696,6 +725,7 @@ export async function followThroughTick({
   uncertainMs = UNCERTAIN_MS,
   cooldownMs = FOLLOW_THROUGH_COOLDOWN_MS,
   readActivity = null,
+  report = null,
 }) {
   const stats = { nudged: 0, notified: 0, recovered: 0, recoverRefused: 0, escalated: 0, skipped: 0, actions: [] }
   if (!pass || !state?.policy?.ok) return stats
@@ -782,7 +812,8 @@ export async function followThroughTick({
       nextActionAt: null,
     }
 
-    const plan = evaluateFollowThrough({ task, followRecord: existing, strictConsent })
+    const delivery = task.state === "failed" ? findRecord(snap, "delivery", task.id) : null
+    const plan = evaluateFollowThrough({ task, followRecord: existing, strictConsent, delivery })
     if (plan.step === "done") {
       stats.skipped++
       continue
@@ -803,7 +834,8 @@ export async function followThroughTick({
       let nudged = false
       try {
         nudged = await sendCookNudge({ ctx, task, sessionID: task.result.sessionID, nudgeNumber: plan.nextNudges })
-      } catch {
+      } catch (err) {
+        if (typeof report === "function") await report("follow-through", err)
         nudged = false
       }
       if (!nudged) {
@@ -877,6 +909,7 @@ export async function followThroughTick({
           approvedTaskId: task.id,
         })
       } catch (err) {
+        if (typeof report === "function") await report("follow-through", err)
         recRes = { ok: false, reason: safeErrorText(err) }
       }
       await saveFollowRecord(
