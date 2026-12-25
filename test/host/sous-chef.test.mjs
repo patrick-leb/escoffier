@@ -1008,9 +1008,21 @@ test("detectSubagentErrors counts recurring provider 4xx/5xx and step caps while
       insMsg.run("m-4a", "s-rev-1", "assistant", recent, err503)
       insMsg.run("m-4b", "s-rev-1", "assistant", recent + 5000, err503)
 
-      // s-exp-1 hits step cap twice (error.type + finish=max_steps) -> emits step_cap!
-      insMsg.run("m-5a", "s-exp-1", "assistant", recent, JSON.stringify({ error: { type: "step_limit", message: "Maximum steps reached" } }))
-      insMsg.run("m-5b", "s-exp-1", "assistant", recent + 2000, JSON.stringify({ finish: "max_steps" }))
+      // V2 stores assistant tool calls in session_part, not a special finish value.
+      const part = db.prepare("INSERT INTO session_part (id, session_id, message_id, type, time_created, data) VALUES (?, ?, ?, ?, ?, ?)")
+      for (const id of ["m-5a", "m-5b"]) {
+        insMsg.run(id, "s-exp-1", "assistant", recent, JSON.stringify({ finish: "tool-calls", content: [] }))
+        for (const n of [1, 2]) {
+          part.run(`${id}-${n}`, "s-exp-1", id, "tool", recent, JSON.stringify({
+            type: "tool", name: "read", id: `${id}-${n}`,
+            state: { status: "error", input: {}, error: { type: "tool.execution", message: "Tools are disabled on the last step." } },
+          }))
+        }
+      }
+      for (const finish of ["length", "max_steps", "stop"]) {
+        insMsg.run(`config-${finish}`, "s-exp-1", "assistant", recent, JSON.stringify({ finish, error: { type: "config", message: "steps: 20" } }))
+        insMsg.run(`finish-${finish}`, "s-exp-1", "assistant", recent, JSON.stringify({ finish }))
+      }
 
       // Noise that MUST be ignored:
       insMsg.run("m-abort-1", "s-coder-1", "assistant", recent, JSON.stringify({ error: { type: "aborted", status: 499 } }))
@@ -1048,6 +1060,25 @@ test("detectSubagentErrors counts recurring provider 4xx/5xx and step caps while
   assert.ok(expCap)
   assert.equal(expCap.count, 2)
   assert.equal(expCap.status, null)
+})
+
+test("assistant/idle dedupe consumes one matching echo and stops at a turn boundary", (t) => {
+  const { file } = makeTempOpencodeDb(t, { populate(db) {
+    db.exec("INSERT INTO session_v2 VALUES ('s', 'parent', 'cook-reviewer')")
+    const insert = db.prepare("INSERT INTO session_message VALUES (?, 's', ?, ?, ?)")
+    const failure = JSON.stringify({ error: { type: "provider.error", status: 503, message: "unavailable" } })
+    insert.run("a", "assistant", 1, failure)
+    insert.run("echo", "idle", 2, failure)
+    insert.run("idle-only", "idle", 3, failure)
+    insert.run("b", "assistant", 4, failure)
+    insert.run("next", "user", 5, "{}")
+    insert.run("new-turn", "idle", 6, failure)
+  } })
+  const detect = (now) => detectSubagentErrors({ opencodeDbPath: file, now }).findings
+  assert.deepEqual(detect(2), [])
+  assert.equal(detect(3)[0].count, 2)
+  assert.equal(detect(3)[0].lastSeenAt, 3)
+  assert.equal(detect(6)[0].count, 4)
 })
 
 test("detectSubagentErrors handles missing, corrupt, directory, locked, and unexpected schema cleanly", (t) => {
@@ -1284,7 +1315,7 @@ test("orderKitchenFixes persists sensor findings idempotently, skips sous-* orde
     db.exec(`
       CREATE TABLE session_v2 (id TEXT PRIMARY KEY, parent_id TEXT, agent TEXT);
       CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
-      CREATE TABLE session_part (id TEXT PRIMARY KEY, session_id TEXT, message_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, call_id TEXT, time_created INTEGER, data TEXT, PRIMARY KEY(message_id, ordinal));
     `)
     if (withErrors) {
       const ts = 1_700_000_000_000 - 10_000
@@ -1294,9 +1325,9 @@ test("orderKitchenFixes persists sensor findings idempotently, skips sous-* orde
       db.prepare("INSERT INTO session_message (id, session_id, type, time_created, data) VALUES (?, ?, ?, ?, ?)").run("m1", "ses-a", "assistant", ts, err)
       db.prepare("INSERT INTO session_message (id, session_id, type, time_created, data) VALUES (?, ?, ?, ?, ?)").run("m2", "ses-b", "assistant", ts + 1, err)
       for (let i = 1; i <= 2; i++) {
-        db.prepare("INSERT INTO session_part (id, session_id, message_id, type, time_created, data) VALUES (?, ?, ?, ?, ?, ?)").run(
-          `pt-${i}`, "ses-a", `pm-${i}`, "tool", ts + i,
-          JSON.stringify({ name: "pass_dispatch", callID: `pc-${i}`, state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] } }),
+        db.prepare("INSERT INTO session_part VALUES (?, ?, ?, ?, ?, ?, ?)").run(
+          `pm-${i}`, "ses-a", 0, "tool", `pc-${i}`, ts + i,
+          JSON.stringify({ type: "tool", name: "pass_dispatch", id: `pc-${i}`, state: { status: "completed", content: [{ type: "text", text: JSON.stringify({ ok: false, code: "invalid", reason: "invalid_proposal_id" }) }] } }),
         )
       }
     }
@@ -1306,6 +1337,15 @@ test("orderKitchenFixes persists sensor findings idempotently, skips sous-* orde
 
   const k = await kitchen(t, { extra: { opencodeDbPath: ocFile } })
   await k.tick()
+  const pending = (await k.pass.read()).records.filter((r) => r.space === "notify")
+  assert.deepEqual(pending.map((r) => r.data.status), ["pending", "pending"])
+  assert.equal(k.synthetics.length, 0)
+  await k.order("sensor-origin", "sent", { sessionID: "s" })
+  const synthetic = k.ctx.session.synthetic
+  delete k.ctx.session.synthetic
+  await k.tick()
+  assert.equal(k.ctx.__test.prompts.length, 0, "no prompt fallback for sensor findings")
+  k.ctx.session.synthetic = synthetic
   await k.tick()
   await k.tick()
 
@@ -1321,6 +1361,19 @@ test("orderKitchenFixes persists sensor findings idempotently, skips sous-* orde
   assert.equal(toolRecs[0].data.resolved, false)
   assert.equal(snap1.records.filter((r) => r.space === "notify" && r.data?.kind === "subagent_error").length, 1)
   assert.equal(snap1.records.filter((r) => r.space === "notify" && r.data?.kind === "tool_refusal").length, 1)
+
+  assert.equal(k.synthetics.length, 2)
+  for (const kind of [SUBAGENT_ERROR_SPACE, TOOL_REFUSAL_SPACE]) {
+    const record = snap1.records.find((r) => r.space === "notify" && r.data.kind === kind)
+    const sent = k.synthetics.find((s) => s.metadata.kind === kind)
+    assert.equal(record.data.status, "delivered")
+    assert.equal(record.data.attempts, 1)
+    assert.equal(record.data.transport, "synthetic")
+    assert.equal(sent.id, record.data.messageID)
+    assert.equal(sent.sessionID, k.head.id)
+    assert.equal(sent.resume, false)
+    assert.equal(sent.delivery, "queue")
+  }
 
   // Missing DB must NOT falsely resolve active sensor findings.
   fs.unlinkSync(ocFile)
@@ -1340,6 +1393,25 @@ test("orderKitchenFixes persists sensor findings idempotently, skips sous-* orde
   assert.equal(resSub.version, 2)
   assert.equal(resTool.data.resolved, true)
   assert.equal(resTool.version, 2)
+})
+
+test("sensor notifications honor the profile-pinned Head and revalidate its live agent", async (t) => {
+  const readSubagentErrors = () => ({ findings: [{
+    key: "subagent_error:explore:step_cap:step_limit:none", agent: "explore", code: "step_limit", status: null,
+    count: 2, lastSeenAt: 1_700_000_000_000, summary: "Two step caps",
+  }] })
+  for (const mode of ["pinned", "wrong-profile", "switched"]) {
+    const providers = { profile: mode === "wrong-profile" ? "work" : "home", headSessionID: "ses_1" }
+    const k = await kitchen(t, { extra: { providers, readSubagentErrors } })
+    assert.equal(k.head.id, providers.headSessionID)
+    if (mode === "switched") await k.ctx.session.switchAgent({ sessionID: k.head.id, agent: "build" })
+    await k.tick()
+    await k.tick()
+    const notify = (await k.pass.read()).records.find((r) => r.space === "notify" && r.data.kind === SUBAGENT_ERROR_SPACE)
+    assert.equal(notify.data.status, { pinned: "delivered", "wrong-profile": "pending", switched: "unavailable" }[mode])
+    assert.deepEqual(k.synthetics.map((s) => [s.sessionID, s.resume]), mode === "pinned" ? [[k.head.id, false]] : [])
+    assert.equal(k.ctx.__test.prompts.length, 0)
+  }
 })
 
 test("orderKitchenFixes isolates throwing subagent sensor so tool refusal sensor still runs", async (t) => {

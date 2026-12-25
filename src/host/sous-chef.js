@@ -41,7 +41,8 @@ const RIGHTS_TTL_MS = 10 * 60_000
 const MAX_SIDE_BUG_LIST = 500
 const DRIFT_STATES = new Set(DRIFT_BOARD_STATES)
 const MONITORED_SUBAGENT_SET = new Set(MONITORED_SUBAGENTS)
-const STEP_CAP_RE = /\b(?:maximum|max)\s+steps?\b|\bsteps:\s*(?:maximum|limit|\d+)/i
+// OpenCode V2 runner/step.ts rejects tool calls on the final step; normal text wrap-up has no unique finish.
+const LAST_STEP_ERROR = "Tools are disabled on the last step."
 const MAX_SENSOR_ROWS = 5_000
 const MAX_SAMPLES = 5
 const NODE_ID = "fix"
@@ -297,7 +298,7 @@ function dbErrorReason(error) {
   return "db_unreadable"
 }
 
-function withReadOnlySqlite(file, requiredTables, fn, { expectedUserVersion = null } = {}) {
+function withReadOnlySqlite(file, fn, { expectedUserVersion = null } = {}) {
   if (typeof file !== "string" || file.trim().length === 0) return { ok: false, reason: "missing_db" }
   const target = file.trim()
   let stat
@@ -316,13 +317,6 @@ function withReadOnlySqlite(file, requiredTables, fn, { expectedUserVersion = nu
       const version = db.prepare("PRAGMA user_version").get()?.user_version
       if (version !== expectedUserVersion) return { ok: false, reason: "invalid_schema" }
     }
-    for (const table of requiredTables) {
-      const info = db.prepare(`PRAGMA main.table_list('${table}')`).get()
-      if (info?.type !== "table" || info.wr || info.ncol > 128 ||
-          db.prepare(`PRAGMA main.table_xinfo('${table}')`).all().some((col) => col.hidden || col.name.toLowerCase() === "_rowid_")) {
-        return { ok: false, reason: "invalid_schema" }
-      }
-    }
     return { ok: true, value: fn(db) }
   } catch (error) {
     return { ok: false, reason: dbErrorReason(error) }
@@ -336,7 +330,13 @@ function withReadOnlySqlite(file, requiredTables, fn, { expectedUserVersion = nu
 }
 
 // Limit the rowid walk before filtering. octet_length checks stored byte sizes without loading large blobs.
-function recentRows(db, table, columns, limit) {
+function recentRows(db, table, columns, limit, optional = false) {
+  const info = db.prepare(`PRAGMA main.table_list('${table}')`).get()
+  if (!info && optional) return []
+  if (info?.type !== "table" || info.wr || info.ncol > 128 ||
+      db.prepare(`PRAGMA main.table_xinfo('${table}')`).all().some((col) => col.hidden || col.name.toLowerCase() === "_rowid_")) {
+    throw new Error("Invalid sensor table schema")
+  }
   const fields = columns.map((name) => `CASE WHEN octet_length(${name}) <= ${name === "data" ? 32768 : 256} THEN ${name} END AS ${name}`)
   return db.prepare(`SELECT ${fields.join(", ")} FROM ${table} NOT INDEXED ORDER BY _rowid_ DESC LIMIT ?`).all(limit)
 }
@@ -350,11 +350,14 @@ export function resolveOpencodeDbPath({ opencodeDbPath, env = process.env, homeD
   return path.join(homeDir, ".local", "share", "opencode", "opencode.db")
 }
 
-function classifySubagentMessage(data) {
+function isLastStepTool(part) {
+  return part?.type === "tool" && part.state?.status === "error" && part.state.error?.message === LAST_STEP_ERROR
+}
+
+function classifySubagentMessage(data, lastStepTool) {
   const error = isPlainObject(data?.error) ? data.error : null
   const errorType = typeof error?.type === "string" ? error.type.trim() : ""
   const errorTypeLower = errorType.toLowerCase()
-  const errorMessage = typeof error?.message === "string" ? error.message : ""
   const finish = typeof data?.finish === "string" ? data.finish.trim() : ""
   const finishLower = finish.toLowerCase()
   if (
@@ -377,7 +380,7 @@ function classifySubagentMessage(data) {
       status: rawStatus,
     }
   }
-  if (["step_limit", "steps_limit", "max_steps"].includes(errorTypeLower) || finishLower === "max_steps" || STEP_CAP_RE.test(errorMessage)) {
+  if (lastStepTool || (Array.isArray(data.content) && data.content.some(isLastStepTool))) {
     return {
       kind: "step_cap",
       code: "step_limit",
@@ -402,6 +405,7 @@ export function detectSubagentErrors({
   const since = now - win
   const dbPath = resolveOpencodeDbPath({ opencodeDbPath })
 
+  const cappedMessages = new Map()
   let rows
   if (typeof readRows === "function") {
     try {
@@ -417,10 +421,15 @@ export function detectSubagentErrors({
       return { findings: [], unavailable: true, reason: dbErrorReason(error) }
     }
   } else {
-    const res = withReadOnlySqlite(dbPath, ["session_v2", "session_message"], (db) => {
+    const res = withReadOnlySqlite(dbPath, (db) => {
       const agents = new Map()
       for (const session of recentRows(db, "session_v2", ["id", "agent", "parent_id"], MAX_SENSOR_ROWS)) {
         if (session.id && session.parent_id && MONITORED_SUBAGENT_SET.has(session.agent)) agents.set(session.id, session.agent)
+      }
+      const parts = recentRows(db, "session_part", ["session_id", "message_id", "type", "data"], limit, true)
+      for (const part of parts) {
+        if (part.type !== "tool" || !agents.has(part.session_id) || !part.message_id) continue
+        if (isLastStepTool(safeJsonParse(part.data))) cappedMessages.set(part.message_id, part.session_id)
       }
       return recentRows(db, "session_message", ["id", "session_id", "type", "time_created", "data"], limit)
         .map((row) => ({ ...row, agent: agents.get(row.session_id) }))
@@ -429,55 +438,42 @@ export function detectSubagentErrors({
     rows = res.value
   }
 
-  // Group by (agent, kind, code, status), and per (session_id, groupKey) prefer assistant over idle
-  // so one failed turn emitting both assistant and idle messages counts once.
+  // The rowid tail is newest first. Only an adjacent matching idle in the same session echoes an assistant.
   const groups = new Map()
-  for (const row of rows) {
-    if (!row || typeof row.agent !== "string" || !MONITORED_SUBAGENT_SET.has(row.agent)) continue
+  const previous = new Map()
+  for (const row of rows.reverse()) {
+    if (!MONITORED_SUBAGENT_SET.has(row?.agent)) continue
+    const sessionId = safeId(row.session_id)
+    if (!sessionId) continue
+    const prior = previous.get(sessionId)
+    previous.delete(sessionId)
     const ts = Number(row.time_created)
     if (!Number.isFinite(ts) || ts < since || ts > now) continue
     const data = safeJsonParse(row.data)
     if (!data) continue
-    const messageType = String(row.message_type ?? row.type ?? data.type ?? "").trim().toLowerCase()
-    if (messageType !== "assistant" && messageType !== "idle") continue
-    const classified = classifySubagentMessage(data)
+    const type = row.message_type ?? row.type ?? data.type
+    if (type !== "assistant" && type !== "idle") continue
+    const classified = classifySubagentMessage(data, type === "assistant" && cappedMessages.get(row.id) === row.session_id)
     if (!classified) continue
-    const sessionId = safeId(row.session_id)
-    if (!sessionId) continue
     const agent = row.agent
     const groupKey = `${agent}|${classified.kind}|${classified.code}|${classified.status ?? "none"}`
-    const eventId = safeId(row.message_id ?? row.id) ?? `${sessionId}:${ts}`
-
+    if (type === "idle" && prior === groupKey) continue
+    if (type === "assistant") previous.set(sessionId, groupKey)
     let group = groups.get(groupKey)
     if (!group) {
-      group = { agent, ...classified, sessions: new Map() }
+      group = { agent, ...classified, sessions: new Set(), count: 0, firstSeenAt: ts, lastSeenAt: ts }
       groups.set(groupKey, group)
     }
-    let perSession = group.sessions.get(sessionId)
-    if (!perSession) {
-      perSession = { primary: new Map(), idle: new Map() }
-      group.sessions.set(sessionId, perSession)
-    }
-    const bucket = messageType === "idle" ? perSession.idle : perSession.primary
-    if (!bucket.has(eventId)) bucket.set(eventId, ts)
+    group.sessions.add(sessionId)
+    group.count++
+    group.firstSeenAt = Math.min(group.firstSeenAt, ts)
+    group.lastSeenAt = Math.max(group.lastSeenAt, ts)
   }
 
   const findings = []
   for (const group of groups.values()) {
-    let count = 0
-    let firstSeenAt = Infinity
-    let lastSeenAt = -Infinity
-    const sessionIds = []
-    for (const [sessionId, perSession] of group.sessions) {
-      const chosen = perSession.primary.size > 0 ? perSession.primary : perSession.idle
-      if (chosen.size === 0) continue
-      sessionIds.push(sessionId)
-      count += chosen.size
-      for (const ts of chosen.values()) {
-        if (ts < firstSeenAt) firstSeenAt = ts
-        if (ts > lastSeenAt) lastSeenAt = ts
-      }
-    }
+    const { count, firstSeenAt, lastSeenAt } = group
+    const sessionIds = [...group.sessions]
     if (count < minCount) continue
     const statusPart = group.status !== null ? String(group.status) : "none"
     const key = `subagent_error:${group.agent}:${group.kind}:${group.code}:${statusPart}`
@@ -512,7 +508,7 @@ function extractRefusalFromToolPart(row, since) {
   if (!state) return null
 
   const tool = name
-  const callId = safeId(data.callID ?? data.callId ?? row?.part_id ?? row?.id)
+  const callId = safeId(data.id ?? data.callID ?? data.callId)
   const rawInputTaskId = typeof state.input?.taskId === "string" && state.input.taskId.trim() ? state.input.taskId.trim() : null
 
   if (state.error != null) {
@@ -644,8 +640,8 @@ export function detectToolRefusals({
   let passUnavailable = false
 
   const opencodeEvents = []
-  const opencodeRes = withReadOnlySqlite(resolveOpencodeDbPath({ opencodeDbPath }), ["session_part"], (db) => (
-    recentRows(db, "session_part", ["id", "type", "time_created", "data"], limit)
+  const opencodeRes = withReadOnlySqlite(resolveOpencodeDbPath({ opencodeDbPath }), (db) => (
+    recentRows(db, "session_part", ["type", "time_created", "data"], limit)
   ))
   if (!opencodeRes.ok) {
     opencodeUnavailable = true
@@ -662,7 +658,7 @@ export function detectToolRefusals({
   if (snap && Array.isArray(snap.records)) {
     passEvents = extractRefusalsFromPassRecords(snap.records, since)
   } else if (typeof passDbPath === "string" && passDbPath.trim().length > 0) {
-    const passRes = withReadOnlySqlite(passDbPath, ["records"], (db) => (
+    const passRes = withReadOnlySqlite(passDbPath, (db) => (
       recentRows(db, "records", ["space", "key", "data"], limit)
     ), { expectedUserVersion: 1 })
     if (!passRes.ok) {

@@ -180,6 +180,21 @@ export function resolveOrderOrigin(snapshot, orderId, expectedProfile) {
   return best?.origin ?? null
 }
 
+// Kitchen-wide findings have no order. Use the installation's pinned Head or a scoped Pass origin,
+// never a session ID from sensor evidence. The dispatcher still checks the live root and agent.
+function sensorOrigin(snap, { policy, headSessionID }) {
+  if (typeof headSessionID === "string" && headSessionID) {
+    return { sessionID: headSessionID, root: policy.headRoot, profile: policy.profile }
+  }
+  let latest = null
+  for (const { space, data } of snap.records) {
+    if (space !== ORIGIN_SPACE || data?.profile !== policy.profile || data.root !== policy.headRoot) continue
+    if (typeof data.sessionID !== "string" || !data.sessionID) continue
+    if (!latest || (data.recordedAt ?? 0) > (latest.recordedAt ?? 0)) latest = data
+  }
+  return latest
+}
+
 /**
  * Enqueues a durable, deduplicated notification event in Pass `notify` space (write-once).
  * Never stores raw summary, brief, or untrusted prose.
@@ -628,6 +643,14 @@ async function drainNotifications({
       continue
     }
 
+    const sensor = !event.recipient && !event.orderId && (event.kind === "subagent_error" || event.kind === "tool_refusal")
+    if (sensor) {
+      if (findRecord(snap, event.kind, event.eventKey)?.data?.resolved !== false) continue
+      // Leave pending until a trusted destination and non-resuming transport are available.
+      if (typeof ctx?.session?.synthetic !== "function") continue
+      event.origin = sensorOrigin(snap, state)
+      if (!event.origin) continue
+    }
     const isSupervisor = event.recipient === SUPERVISOR_RECIPIENT
     const isOrder = event.recipient === ORDER_RECIPIENT
     let targetSessionID = null
@@ -818,7 +841,7 @@ async function drainNotifications({
           description: formatNotificationDescription(event),
           metadata,
           delivery: "queue",
-          resume: true,
+          resume: !sensor,
         })
       } else {
         // Fallback for older hosts without `ctx.session.synthetic`: lacks server-side `id`

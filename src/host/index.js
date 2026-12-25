@@ -198,6 +198,7 @@ export async function start(ctx, deps = {}) {
   const registrations = []
 
   const providers = pass && deps.providers?.profile === policy.profile ? deps.providers : null
+  state.headSessionID = providers?.headSessionID
   if (deps.providers) {
     // Only installation code supplies attestations. Never copy ctx.options into deps.
     deps = {
