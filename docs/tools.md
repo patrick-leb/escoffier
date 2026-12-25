@@ -102,7 +102,7 @@ Each node sets its **mode** via explicit `source` prefix or typed `mode` (`"buil
 
 A build or admin source must name its own order and node, and `<orderId>-<nodeId>` must fit in 64 characters.
 
-The order contains `id` and 1–64 nodes. Each node requires all five fields shown. Use unique [safe IDs](configuration.md#private-policy-fields), registered stations, a nonblank brief of at most 16,384 characters (a longer one is refused with `brief_too_long`, never cut) and unique source strings up to 200 characters. `after` lists distinct node IDs within this order. No cycles, unknown predecessors or self-links. Use short order IDs: generated proposal IDs also have a 64-character dispatch limit.
+The order contains `id` and 1–64 nodes. Each node requires all five fields shown. Use unique [safe IDs](configuration.md#private-policy-fields), registered stations, a nonblank brief of at most 16,384 characters (a longer one is refused with `brief_too_long`, never cut) and unique source strings up to 200 characters. `after` lists distinct node IDs within this order. No cycles, unknown predecessors or self-links. Generated proposal IDs have a 128-character dispatch limit.
 
 For a registered [Orchard catalog](orchard.md), the equivalent routing form is:
 

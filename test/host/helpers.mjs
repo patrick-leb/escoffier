@@ -80,6 +80,7 @@ export function createFakeCtx({
   formBehavior = "auto-approve", // "auto-approve" | "short-digest" | "reject" | "cancel" | "wrong-digest" | "tamper-metadata" | "pending" | fn
   permissionBehavior = "once", // "once" | "always" | "auto-allow" | "reject" | "bypass-hook"
   failPrompt = false,
+  failSwitchModel = false,
   disableForm = false,
   disablePermission = false,
   enableRpc = false,
@@ -116,6 +117,7 @@ export function createFakeCtx({
   const sessionHistory = new Map()
   const running = new Set()
   const interrupts = []
+  const modelSwitches = []
   const prompts = []
   const forms = new Map()
   const permissionAsserts = []
@@ -362,6 +364,15 @@ export function createFakeCtx({
         if (!s) throw new Error(`Session not found: ${sessionID}`)
         s.agent = agent
       },
+      async switchModel({ sessionID, model }) {
+        const s = sessions.get(sessionID)
+        if (!s) throw new Error(`Session not found: ${sessionID}`)
+        if (failSwitchModel || ctx.__test.failSwitchModel) {
+          throw new Error("Simulated switchModel failure")
+        }
+        modelSwitches.push({ sessionID, model })
+        s.model = model
+      },
       async prompt({ sessionID, text, delivery, metadata }) {
         const s = sessions.get(sessionID)
         if (!s) throw new Error(`Session not found: ${sessionID}`)
@@ -525,7 +536,9 @@ export function createFakeCtx({
       sessionHistory,
       running,
       interrupts,
+      modelSwitches,
       prompts,
+      failSwitchModel,
       forms,
       permissionAsserts,
       contextHooks,
