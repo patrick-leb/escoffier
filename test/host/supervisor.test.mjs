@@ -1581,6 +1581,30 @@ for (const reason of ["retained_worktree", "dirty_or_ignored_worktree", "station
   test(`pass_recover saves the answer without restarting when ${reason} blocks retry`, t => checkBlockedAnswer(t, reason))
 }
 
+for (const lookup of ["session", "checkout"]) {
+  test(`answer settles without restarting when the ${lookup} lookup throws`, async t => {
+    const { k, head, esc, sessionID } = await unheldFailedDecision(t)
+    const before = await k.pass.read()
+    const unavailable = async () => { throw new Error("database is locked") }
+    if (lookup === "session") {
+      const get = k.ctx.session.get
+      t.mock.method(k.ctx.session, "get", args => args.sessionID === sessionID ? unavailable() : get.call(k.ctx.session, args))
+    } else t.mock.method(k.worker, "releaseNode", unavailable)
+
+    const result = await k.invoke("pass_recover", { action: "answer", decisionId: esc.decisionId, answer: "B" },
+      { agent: HEAD_AGENT_ID, sessionID: head })
+    assert.deepEqual([result.ok, result.answerSaved, result.resumed, result.resumeReason],
+      [true, true, false, "station_evidence_unreadable"])
+    assert.match(result.nextAction, /retry the node with pass_recover/)
+    const after = await k.pass.read()
+    const decision = after.records.find(r => r.space === "decision" && r.key === esc.decisionId).data
+    assert.deepEqual([decision.status, decision.answer], ["consumed", "B"])
+    assert.deepEqual(after.orders, before.orders)
+    assert.deepEqual(after.tasks, before.tasks)
+    assert.equal(after.records.some(r => r.key === `order:decision:${esc.decisionId}:answered`), false)
+  })
+}
+
 test("answer survives an admission exception without duplicating the committed retry", async t => {
   const { k, head, esc } = await unheldFailedDecision(t)
   const admit = k.worker.admitWaitingNodes

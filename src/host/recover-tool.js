@@ -260,11 +260,15 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     let blocked = null
     let retry = null
     if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
-      const stationReg = state.policy.stationsById?.get(stationId)
-      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
-      const safe = binding.ok ? await checkRetry(orderId, nodeId) : binding
-      if (safe.ok) retry = binding
-      else blocked = safe
+      try {
+        const stationReg = state.policy.stationsById?.get(stationId)
+        const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
+        const safe = binding.ok ? await checkRetry(orderId, nodeId) : binding
+        if (safe.ok) retry = binding
+        else blocked = safe
+      } catch {
+        blocked = refuse("station_evidence_unreadable", retryAfter("Restore access to the station session and checkout."))
+      }
     }
 
     const ts = now()
