@@ -1671,20 +1671,68 @@ for (const blocked of [true, false]) {
   })
 }
 
-test("a dismissal during a blocked restart prevents saving a stale answer", async t => {
-  const { k, head, esc } = await unheldFailedDecision(t)
-  const caller = { agent: HEAD_AGENT_ID, sessionID: head }
-  t.mock.method(k.worker, "releaseNode", async () => {
-    const dismissed = await k.invoke("pass_recover", { action: "dismiss", orderId: "o5", nodeId: "n1", reason: "stop" }, caller)
-    assert.ok(dismissed.ok)
-    return { ok: false, reason: "dirty_or_ignored_worktree" }
+for (const expires of [false, true]) {
+  test(`a rejected restart batch ${expires ? "cannot consume an expired answer" : "saves a still-current answer without replaying retry"}`, async t => {
+    const { k, head, esc } = await unheldFailedDecision(t)
+    const decisionId = "race-question"
+    const expiresAt = k.now() + 60_000
+    const data = { ...esc.record.data, expiresAt }
+    assert.ok((await k.pass.apply({ type: "put", id: "ask-race", now: k.now(),
+      space: "decision", key: decisionId, version: 0, data })).ok)
+    const before = await k.pass.read()
+    t.mock.method(k.worker, "releaseNode", async () => {
+      const write = await k.pass.apply({ type: "put", id: "race", now: k.now(), space: "health", key: "race", version: 0, data: {} })
+      assert.ok(write.ok)
+      return { ok: true }
+    })
+    const apply = k.pass.apply
+    let batches = 0
+    t.mock.method(k.pass, "apply", async cmd => {
+      const result = await apply(cmd)
+      if (cmd.id.startsWith("decision:answer-retry:")) {
+        batches++
+        assert.equal(result.code, "stale")
+        if (expires) k.clock.t = expiresAt
+      }
+      return result
+    })
+    const answer = () => k.invoke("pass_recover", { action: "answer", decisionId, answer: "B" },
+      { agent: HEAD_AGENT_ID, sessionID: head })
+    const result = await answer()
+    const after = await k.pass.read()
+    assert.deepEqual(after.orders, before.orders)
+    assert.deepEqual(after.tasks, before.tasks)
+    const stored = after.records.find(r => r.key === decisionId).data
+    if (expires) {
+      assert.equal(result.reason, "decision_expired")
+      assert.deepEqual(stored, data)
+    } else {
+      assert.deepEqual([result.answerSaved, result.resumed, result.resumeReason], [true, false, "kitchen_changed"])
+      assert.match(result.nextAction, /retry the node/)
+      assert.deepEqual([stored.status, stored.answer, stored.consumedAt], ["consumed", "B", result.consumedAt])
+      assert.equal((await answer()).reason, "decision_already_settled")
+      assert.deepEqual(await k.pass.read(), after)
+    }
+    assert.equal(batches, 1)
   })
-  const result = await k.invoke("pass_recover", { action: "answer", decisionId: esc.decisionId, answer: "B" }, caller)
-  assert.equal(result.reason, "decision_answer_conflict")
-  const snap = await k.pass.read()
-  assert.equal(snap.records.find(r => r.key === esc.decisionId).data.status, "superseded")
-  assert.equal(snap.records.some(r => r.data.kind === "human_decision_answered"), false)
-})
+}
+
+for (const safe of [true, false]) {
+  test(`a dismissal during ${safe ? "successful" : "blocked"} preflight prevents saving a stale answer`, async t => {
+    const { k, head, esc } = await unheldFailedDecision(t)
+    const caller = { agent: HEAD_AGENT_ID, sessionID: head }
+    t.mock.method(k.worker, "releaseNode", async () => {
+      const dismissed = await k.invoke("pass_recover", { action: "dismiss", orderId: "o5", nodeId: "n1", reason: "stop" }, caller)
+      assert.ok(dismissed.ok)
+      return safe ? { ok: true } : { ok: false, reason: "dirty_or_ignored_worktree" }
+    })
+    const result = await k.invoke("pass_recover", { action: "answer", decisionId: esc.decisionId, answer: "B" }, caller)
+    assert.equal(result.reason, "decision_answer_conflict")
+    const snap = await k.pass.read()
+    assert.equal(snap.records.find(r => r.key === esc.decisionId).data.status, "superseded")
+    assert.equal(snap.records.some(r => r.data.kind === "human_decision_answered"), false)
+  })
+}
 
 test("answerDecision reopens an unheld failed node via retry and includes answer in fresh dispatch prompt", async (t) => {
   const { k, head, esc } = await unheldFailedDecision(t)

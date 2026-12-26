@@ -212,7 +212,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     return { ok: true, order, node, task, taskId }
   }
 
-  function inspectDecision(snap, decisionId) {
+  function inspectDecision(snap, decisionId, at = now()) {
     const rec = findRecord(snap, "decision", decisionId)
     if (!rec || !isPlainObject(rec.data)) return { ok: false, code: "missing", reason: "decision_not_found" }
     const data = rec.data
@@ -221,7 +221,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     const stale = { ok: false, code: "conflict", reason: "decision_superseded", nextAction: "Check pass_status for the current question." }
     if (data.status === "superseded") return stale
     if (data.status !== "pending") return { ok: false, code: "conflict", reason: "decision_already_settled", status: data.status }
-    if (humanQuestionExpired(data, now())) return { ok: false, code: "conflict", reason: "decision_expired" }
+    if (humanQuestionExpired(data, at)) return { ok: false, code: "conflict", reason: "decision_expired" }
     const node = decisionNode(snap.orders, data)
     if (node) {
       const taskId = `dispatch:${attemptKey(data.orderId, node)}`
@@ -271,9 +271,9 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       }
     }
 
-    const ts = now()
+    let ts = now()
     if (humanQuestionExpired(seen.record.data, ts)) return { ok: false, code: "conflict", reason: "decision_expired" }
-    const consumeDecisionCmd = {
+    const consumeDecisionCmd = () => ({
       type: "put",
       id: `decision:answer:${proposalId}`,
       now: ts,
@@ -287,7 +287,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         consumedAt: ts,
         settledAt: ts,
       },
-    }
+    })
 
     let res = null
     let activeTaskId = taskId
@@ -303,7 +303,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
           id: `decision:answer-resume:${proposalId}`,
           now: ts,
           commands: [
-            consumeDecisionCmd,
+            consumeDecisionCmd(),
             {
               type: "resume",
               id: `resume:${proposalId}`,
@@ -330,7 +330,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         id: `decision:answer-retry:${proposalId}`,
         now: ts,
         commands: [
-          consumeDecisionCmd,
+          consumeDecisionCmd(),
           {
             type: "retry",
             id: `retry:${proposalId}`,
@@ -350,10 +350,22 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       }
     }
 
-    // A refused preflight blocks only the restart. Never retry a failed atomic batch.
-    if (res === null) res = await pass.apply(consumeDecisionCmd)
+    // A rejected batch rolled back the answer too. Never replay the restart.
+    if (res?.ok === false) {
+      const fresh = await pass.read()
+      ts = now()
+      const current = inspectDecision(fresh, decisionId, ts)
+      const target = decisionNode(fresh.orders, seen.record.data)
+      if (!current.ok && current.reason === "decision_expired") return current
+      if (current.ok && current.record.version === seen.record.version && target && target.attempt === node.attempt &&
+          target.station === stationId && !fresh.orders.find(o => o.id === orderId)?.replacedBy) {
+        blocked = refuse("kitchen_changed", retryAfter("Check pass_status for changes to the failed attempt."))
+        res = null
+      }
+    }
+    if (res === null) res = await pass.apply(consumeDecisionCmd())
     if (!res.ok) {
-      return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status, then ask again." }
+      return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status for the current question." }
     }
     if (reopened) {
       try {
