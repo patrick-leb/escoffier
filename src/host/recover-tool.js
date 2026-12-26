@@ -16,6 +16,7 @@ const ALL_ACTIONS = [...Object.keys(ACTIONS), "answer"]
 const IN_FLIGHT = new Set(["leased", "sent", "uncertain"])
 
 const refuse = (reason, nextAction, extra = {}) => ({ ok: false, code: "blocked", reason, ...extra, nextAction })
+const retryAfter = instruction => `${instruction} Then retry the node with pass_recover.`
 const findRecord = (snap, space, key) => snap.records.find((r) => r.space === space && r.key === key) ?? null
 
 /** Only OpenCode's own "not found" counts as missing. Any other read error must stop the recovery. */
@@ -164,7 +165,7 @@ async function bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId = null) 
   const check = await revalidateBoundRoot({ ctx, binding, expectedRoot: stationReg.root, expectedAgent: STATION_AGENT_ID })
   if (check.ok) return { ok: true, rebind: false }
   if (!(await areIdle(ctx, await sessionTree(ctx, binding.sessionID)))) {
-    return refuse("station_session_in_use", "The station session was changed and is still running. Stop it in OpenCode, then ask again.", {
+    return refuse("station_session_in_use", retryAfter("The station session changed. Wait for it to finish or stop it in OpenCode."), {
       sessionID: binding.sessionID,
     })
   }
@@ -175,7 +176,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
   async function checkRetry(orderId, nodeId) {
     const safe = await worker.releaseNode({ orderId, nodeId, checkOnly: true })
     if (safe.ok) return safe
-    return refuse(safe.reason, "Station Chef de Partie must verify and reconcile the previous checkout and branch before retrying.", {
+    return refuse(safe.reason, retryAfter("Station Chef de Partie must verify and reconcile the previous checkout and branch."), {
       worktreePath: safe.worktreePath, branch: safe.branch,
     })
   }
@@ -411,7 +412,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         resumeReason: blocked.reason,
         nextAction: blocked.nextAction ?? (reopened
           ? "The new attempt is waiting for admission. Check pass_status; do not retry it."
-          : "Resolve the blocker, then retry the node with pass_recover."),
+          : retryAfter("Resolve the blocker.")),
       } : {}),
     }
   }

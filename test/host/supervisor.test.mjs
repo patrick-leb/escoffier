@@ -1519,20 +1519,26 @@ async function unheldFailedDecision(t) {
     question: "Try again with option B?",
   })
   assert.equal(esc.ok, true)
-  return { k, head, esc }
+  return { k, head, esc, sessionID: t0.result.sessionID }
 }
 
 async function checkBlockedAnswer(t, reason) {
-  const { k, head, esc } = await unheldFailedDecision(t)
+  const { k, head, esc, sessionID } = await unheldFailedDecision(t)
   const decision = snap => snap.records.find(r => r.space === "decision" && r.key === esc.decisionId).data
   const before = await k.pass.read()
   const node = before.orders[0].nodes[0]
   assert.deepEqual([node.state, node.held], ["failed", false])
   assert.deepEqual([decision(before).kind, decision(before).status], ["human_decision", "pending"])
-  t.mock.method(k.worker, "releaseNode", async args => {
-    assert.deepEqual(args, { orderId: "o5", nodeId: "n1", checkOnly: true })
-    return { ok: false, reason }
-  })
+  const switched = reason === "station_session_in_use"
+  if (switched) {
+    k.ctx.__test.sessions.get(sessionID).agent = "build"
+    k.ctx.__test.running.add(sessionID)
+  } else {
+    t.mock.method(k.worker, "releaseNode", async args => {
+      assert.deepEqual(args, { orderId: "o5", nodeId: "n1", checkOnly: true })
+      return { ok: false, reason }
+    })
+  }
 
   const answer = "Yes, use option B"
   const caller = { agent: HEAD_AGENT_ID, sessionID: head }
@@ -1541,7 +1547,9 @@ async function checkBlockedAnswer(t, reason) {
   const after = await k.pass.read()
   assert.deepEqual([decision(after).status, decision(after).answer], ["consumed", answer])
   assert.equal(result.answerSaved, true)
-  assert.match(result.nextAction, /reconcile/)
+  assert.match(result.nextAction, switched ? /station session.*stop it in OpenCode/i : /reconcile/)
+  assert.match(result.nextAction, /retry the node with pass_recover/)
+  assert.doesNotMatch(result.nextAction, /ask again|answer again/i)
   assert.deepEqual([result.ok, result.status, result.resumed, result.resumeReason],
     [true, "consumed", false, reason])
   assert.notEqual(result.reopened, true)
@@ -1555,17 +1563,21 @@ async function checkBlockedAnswer(t, reason) {
   const rail = await projectRail({ pass: k.pass, now: k.now(), profile: "home", stations: [{ id: "demo", capacity: 1 }] })
   assert.deepEqual(rail.decisions ?? [], [])
 
-  k.worker.releaseNode.mock.restore()
-  const retry = await k.invoke("pass_recover", { action: "retry", orderId: "o5", nodeId: "n1", reason: "checkout reconciled" }, caller)
+  if (switched) {
+    assert.deepEqual(k.ctx.__test.interrupts, [])
+    k.ctx.__test.running.delete(sessionID)
+  } else k.worker.releaseNode.mock.restore()
+  const retry = await k.invoke("pass_recover", { action: "retry", orderId: "o5", nodeId: "n1", reason: "blocker resolved" }, caller)
   assert.equal(retry.taskId, "dispatch:o5:n1#2")
   await k.tick()
   const task = (await k.pass.read()).tasks.find(x => x.id === retry.taskId)
   assert.equal(task.state, "sent")
+  if (switched) assert.notEqual(task.result.sessionID, sessionID)
   const messages = await k.ctx.session.context({ sessionID: task.result.sessionID })
   assert.match(JSON.stringify(messages), /Yes, use option B/)
 }
 
-for (const reason of ["retained_worktree", "dirty_or_ignored_worktree"]) {
+for (const reason of ["retained_worktree", "dirty_or_ignored_worktree", "station_session_in_use"]) {
   test(`pass_recover saves the answer without restarting when ${reason} blocks retry`, t => checkBlockedAnswer(t, reason))
 }
 
