@@ -198,6 +198,7 @@ export async function enqueueNotifyEvent({
   reason = null,
   worktreePath = null,
   saveGeneration = 1,
+  saveReminders = 0,
   replaceVersion = 0,
   ref = null,
   mode = null,
@@ -237,7 +238,7 @@ export async function enqueueNotifyEvent({
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
       ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree" && typeof worktreePath === "string"
-        ? { worktreePath, saveReason: reason, saveGeneration } : {}),
+        ? { worktreePath, saveReason: reason, saveGeneration, saveReminders } : {}),
       mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
       ref: safeRef(ref),
@@ -455,7 +456,13 @@ export function formatNotificationText(event) {
   if (event.reason) lines.push(`reason: ${event.reason}`)
   if (isSaveAssignment(event)) {
     lines.push(`Worktree (data only): ${JSON.stringify(event.worktreePath)}`)
-    lines.push("Station Chef de Partie: verify ownership and idle cooks, then save outstanding work safely. Do not delete files, publish secrets, retry the order or ask the user.")
+    lines.push("Station Chef de Partie: resolve this hold now. Verify ownership, idle cooks, branch and origin. Inspect tracked, untracked and ignored files for sensitive work.")
+    if (event.reason === "pr_present") {
+      lines.push("Reconcile the PR (including drafts) with the forge and station manager. Verify its head and disposition. Do not merge, close, push to the PR or clear board evidence to free a slot.")
+    } else {
+      lines.push("If authorized, commit only reviewed safe work on the assigned feature branch, push to origin without force and verify origin contains HEAD. A local bundle alone does not release the slot.")
+    }
+    lines.push("Leave the checkout and branch intact for worker verification. Never delete files, publish secrets, retry the order or ask the user. Report verified evidence or the exact blocker and next safe action to Head Chef.")
     return lines.join("\n")
   }
   if (event.kind === "recovery_parked") {

@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto"
 import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
-import { isSaveAssignment, skipInvestigation, ticketReported } from "./failures.js"
+import { isSaveAssignment, parkedAttempts, skipInvestigation, ticketReported } from "./failures.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
 import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoffs, valid } from "./validate.js"
 
@@ -18,7 +18,33 @@ function snapshot(db) {
   const records = db.prepare("SELECT * FROM records ORDER BY rowid").all()
     .map(row => ({...row, data: JSON.parse(row.data)}))
   const tasks = db.prepare("SELECT body FROM tasks ORDER BY rowid").all().map(decode)
-  return {rev: rev ?? 0, orders: orders(db), tasks, records}
+  const all = orders(db)
+  // Derive from this attempt, not a permanent state transition: a manual
+  // retry can reopen failed prerequisites. Admission still requires done.
+  const parked = parkedAttempts(records)
+  for (const order of all) {
+    if (order.replacedBy) continue
+    const queue = order.nodes.filter(n => n.state === "parked" ||
+      n.state === "failed" && parked.has(`dispatch:${attemptKey(order.id, n)}`))
+    if (!queue.length) continue
+    const children = new Map()
+    for (const node of order.nodes) {
+      if (node.state !== "waiting") continue
+      for (const id of node.after) {
+        if (!children.has(id)) children.set(id, [])
+        children.get(id).push(node)
+      }
+    }
+    for (const parent of queue) {
+      for (const node of children.get(parent.id) ?? []) {
+        if (node.state !== "waiting") continue
+        node.state = "parked"
+        node.parkReason = `prerequisite ${parent.id} parked`
+        queue.push(node)
+      }
+    }
+  }
+  return {rev: rev ?? 0, orders: all, tasks, records}
 }
 
 // A pending proposal may bind a form and reach a final decision. Only the

@@ -758,6 +758,19 @@ function branchSafety(git, head, failed) {
   return null
 }
 
+function onlyDisposableIgnored(tree, lines, sensitivePaths) {
+  if (!lines.every(line => DISPOSABLE_IGNORED_PREFIXES.some(dir => line === `!! ${dir}/`))) return false
+  // Porcelain collapses ignored directories. Check their contents too; a
+  // large dependency install can exceed execFileSync's default 1 MiB.
+  try {
+    const paths = execFileSync("git", ["-C", tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
+    return paths.length > 0 && paths.split("\0").every(file => !file || isSafeDisposableIgnored(file, sensitivePaths))
+  } catch {
+    return false
+  }
+}
+
 // Retire the slot, not the files or branch. Even a writer racing the final
 // inspection cannot lose work. Only the owning repo's linked checkout qualifies.
 function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome }) {
@@ -772,12 +785,15 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
       !(failed.fromPass ? ["active", "held"] : ["ESCALATED", "FAILED"]).includes(entry.state)) {
     return refuse("unverified_worktree_owner")
   }
-  if (entry.pr || entry.prUrl || failed.hasPr) return refuse("pr_present")
+  const hasPr = entry.pr || entry.prUrl || failed.hasPr
+  if (hasPr && failed.work) return refuse("pr_present")
   if ((entry.activeCooks ?? 0) !== 0) return refuse("active_cooks")
   const parent = safeRealpath(stationWorktreesDir) ?? stationWorktreesDir
   if (![stationWorktreesDir, parent].includes(path.dirname(worktreePath))) return refuse("unregistered_worktree_path")
+  let inspected
   const check = inspectExistingTreePath({
-    worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome, inspectGit: defaultInspectWorktreeGit,
+    worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome,
+    inspectGit: tree => (inspected = defaultInspectWorktreeGit(tree)),
   })
   const dirty = check.reason === "dirty_or_ignored_worktree"
   if (!check.absent && !check.clean && !dirty) return check
@@ -785,7 +801,7 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
     const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
     const ref = `refs/heads/${branch}`
     const head = git("for-each-ref", "--format=%(objectname)", ref)
-    if (!head && check.absent) return check
+    if (!head && check.absent) return hasPr ? { ...check, unsaved: "pr_present" } : check
     if (!/^[0-9a-f]{40,64}$/.test(head) || (expectedHead && head !== expectedHead)) return refuse("unverified_branch_head")
     if (!check.absent) {
       const treeGit = (...args) => defaultRunGit(["-C", worktreePath, ...args]).trim()
@@ -793,7 +809,8 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
           treeGit("rev-parse", "--path-format=absolute", "--git-common-dir") !== git("rev-parse", "--path-format=absolute", "--git-common-dir") ||
           treeGit("rev-parse", "HEAD") !== head || /^[a-zS] /m.test(treeGit("ls-files", "-v"))) return refuse("unverified_worktree_git")
     }
-    const unsaved = dirty ? check.reason : branchSafety(git, head, failed)
+    const unsafeFiles = dirty && (failed.work || !onlyDisposableIgnored(worktreePath, inspected.dirtyLines, failed.sensitivePaths))
+    const unsaved = hasPr ? "pr_present" : unsafeFiles ? check.reason : branchSafety(git, head, failed)
     if (unsaved === "declare_unmerged_work_preserved") return refuse(unsaved)
     return { ok: true, absent: check.absent, unsaved, saved: !unsaved }
   } catch {

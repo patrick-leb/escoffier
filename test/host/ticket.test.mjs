@@ -22,7 +22,7 @@ const head = { agent: "head-chef", sessionID: "head" }
 const tracker = "github:example/demo#42"
 const build = "build:check:n"
 
-async function kitchen(t, { source = build, resolved = false, early = false } = {}) {
+async function kitchen(t, { source = build, resolved = false, early = false, dependents = [] } = {}) {
   const sb = makeTempSandbox("escoffier-ticket-")
   const root = path.join(fs.realpathSync(sb.base), "demo")
   fs.mkdirSync(root)
@@ -69,7 +69,7 @@ async function kitchen(t, { source = build, resolved = false, early = false } = 
     },
     async submit(id, fields) {
       const node = { id: "n", station: "demo", after: [], brief: "Check", ...fields }
-      assert.ok((await k.pass.apply({ type: "submit", id, now: k.now, order: { id, nodes: [node] } })).ok)
+      assert.ok((await k.pass.apply({ type: "submit", id, now: k.now, order: { id, nodes: [node, ...dependents] } })).ok)
       await k.worker.tick()
     },
   }
@@ -207,6 +207,28 @@ test("status, briefing and Rail keep the receipt link across build registration 
     k.now = pending.ticket.retryAt + 1
     await k.worker.tick()
   }
+})
+
+test("parked prerequisites park waiting descendants without dispatch or success", async t => {
+  const dependents = [["last", "middle"], ["middle", "n"]].map(([id, parent]) =>
+    ({ id, after: [parent], station: "demo", source: `direct:check:${id}`, brief: "Follow up" }))
+  const k = await kitchen(t, { dependents })
+  assert.equal((await k.report()).finished, true)
+  await k.worker.tick()
+  const snap = await k.pass.read()
+  assert.deepEqual(snap.orders[0].nodes.map(n => n.state), ["parked", "parked", "parked"])
+  assert.equal(snap.tasks.filter(t => t.kind === "station").length, 1)
+  const status = await k.ctx.__test.invokeTool("pass_status", { orderId: "check" }, head)
+  assert.equal(status.orders[0].nodes[1].parkReason, "prerequisite middle parked")
+  const { briefing } = await k.ctx.__test.invokeTool("pass_briefing", {}, head)
+  assert.match(briefing, /Parked check:middle · prerequisite n parked/)
+  const rail = await projectRail({ pass: k.pass, now: k.now, evidence: new Map() })
+  assert.match(rail.cards[0].nodes[1].nodeStage, /prerequisite middle parked/)
+  assert.equal((await k.pass.apply({ type: "reserve", id: "force", orderId: "check", nodeId: "middle", now: k.now, limit: 2, occupied: [] })).code, "blocked")
+  assert.ok((await k.pass.apply({ type: "submit", id: "replace", now: k.now, order: {
+    id: "next", replaces: ["check"], nodes: [{ id: "n", station: "demo", source: "direct:next:n", after: [], brief: "Follow up" }],
+  } })).ok)
+  assert.equal((await k.pass.read()).orders[0].replacedBy, "next")
 })
 
 test("replacement preserves parked evidence in History without a checkout", async t => {

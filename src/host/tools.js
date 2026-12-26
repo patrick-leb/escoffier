@@ -495,7 +495,10 @@ export async function registerTools({
           const state = parked.has(id) && node.state === "failed" ? "parked" : node.state
           const issue = ticketIssue(delivery) ?? (state === "parked" && linkedIssue(node,
             policy.stationsById.get(node.station), policy.manifestsById.get(node.station)))
-          return { state, ...(issue ? { issueUrl: issue.url } : {}), ...(ticket ? { ticketOutcome: ticket.outcome, verification: ticket.status } : {}) }
+          const save = node.held && findRecord(snap, "notify", `supervisor:save:${attemptKey(order.id, node)}`)?.data
+          return { state, ...(node.parkReason ? { parkReason: node.parkReason } : {}),
+            ...(save?.saveReason && save.status !== "skipped" ? { holdReason: save.saveReason, stationAssignment: save.status } : {}),
+            ...(issue ? { issueUrl: issue.url } : {}), ...(ticket ? { ticketOutcome: ticket.outcome, verification: ticket.status } : {}) }
         }
         const dismissals = new Map(snap.records.filter((r) => r.space === "dismissed").map((r) => [r.key, r.data]))
         const orders = (orderId ? snap.orders.filter((o) => o.id === orderId) : snap.orders).map((o) => ({

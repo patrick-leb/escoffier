@@ -705,19 +705,20 @@ for (const replace of [false, true]) {
   })
 }
 
-for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
+for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy", "deps", "deps-secret", "pr"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
     const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
-    const safe = ["clean", "absent", "pass", "precommit", "crash", "rename"].includes(scenario)
+    const safe = ["clean", "absent", "pass", "precommit", "crash", "rename", "deps"].includes(scenario)
     manifest.maxConcurrentWorktrees = safe ? 1 : 2
     const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
     const saveIds = []
-    if (scenario === "dirty") ctx.session.synthetic = async ({ id, metadata }) => {
+    let clock = NOW
+    if (["dirty", "pr"].includes(scenario)) ctx.session.synthetic = async ({ id, metadata }) => {
       if (metadata.kind === "save_failed_worktree") saveIds.push(id)
     }
     const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308)] })
     const worker = (id, ledger = pass) => createWorker({
-      ctx, pass: ledger, policy, state: { policy, enabledAgents: {} }, now: () => NOW, kitchenHome: sb.kitchenHome, workerId: id,
+      ctx, pass: ledger, policy, state: { policy, enabledAgents: {} }, now: () => clock, kitchenHome: sb.kitchenHome, workerId: id,
       deps: { disableTimer: true, enableSupervisors: true, jobHandlers: {
         [JOB_ID]: (args) => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
       } },
@@ -732,12 +733,16 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
     const branch = `chef/${STATION_ID}/1307`
     const git = (dir, ...args) => execFileSync("git", ["-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
     git(realRepo, "init", "-b", "main")
-    fs.writeFileSync(path.join(realRepo, ".gitignore"), ".env\n")
+    fs.writeFileSync(path.join(realRepo, ".gitignore"), ".env\nnode_modules/\n")
     git(realRepo, "add", ".gitignore")
     git(realRepo, "commit", "-m", "base")
     git(realRepo, "update-ref", "refs/remotes/origin/main", "HEAD")
     if (scenario !== "absent") git(realRepo, "worktree", "add", "-b", branch, tree)
     if (scenario === "ignored") fs.writeFileSync(path.join(tree, ".env"), "secret")
+    if (scenario.startsWith("deps")) {
+      fs.mkdirSync(path.join(tree, "node_modules"))
+      fs.writeFileSync(path.join(tree, "node_modules", scenario === "deps" ? "index.js" : ".env"), "keep")
+    }
     if (scenario === "dirty") fs.appendFileSync(path.join(tree, ".gitignore"), "local")
     if (scenario === "untracked") fs.writeFileSync(path.join(tree, "local"), "work")
     if (scenario === "unpushed") git(tree, "commit", "--allow-empty", "-m", "local")
@@ -748,6 +753,7 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
     const board = path.join(sb.kitchenHome, "state", STATION_ID, "board.json")
     fs.mkdirSync(path.dirname(board), { recursive: true })
     const entry = { state: "ESCALATED", branch, worktreePath: tree, ticket: "1307", stationId: STATION_ID }
+    if (scenario === "pr") entry.pr = 1542
     if (scenario === "active") entry.activeCooks = 1
     if (scenario === "foreign") entry.orderId = "other"
     if (scenario === "busy") ctx.session.wait = async () => { throw new Error("cannot prove idle") }
@@ -887,6 +893,7 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
       assert.equal(checked.reason, "retained_branch")
     }
     assert.equal(fs.existsSync(tree), scenario !== "absent")
+    if (scenario === "deps") assert.equal(fs.readFileSync(path.join(tree, "node_modules/index.js"), "utf8"), "keep")
     if (!safe) {
       const note = snap.records.find(r => r.space === "notify" && r.data.kind === "save_failed_worktree")
       if (["active", "busy", "foreign", "symlink"].includes(scenario)) {
@@ -896,6 +903,27 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
       assert.equal(note.data.recipient, "supervisor")
       assert.ok(formatNotificationText(note.data).includes(tree))
       assert.ok(note.data.reason)
+      if (scenario === "pr") {
+        assert.equal(note.data.reason, "pr_present")
+        assert.match(formatNotificationText(note.data), /including drafts/)
+        for (const delta of [299_999, 1, 300_000, 300_000]) {
+          clock += delta
+          await worker(`reminder-${clock}`).tick()
+          if (delta === 299_999) assert.equal(saveIds.length, 1)
+        }
+        assert.equal(saveIds.length, 3)
+        assert.equal(new Set(saveIds).size, 3)
+        assert.equal(fs.readFileSync(board, "utf8"), raw)
+      } else assert.match(formatNotificationText(note.data), /push to origin without force/)
+      if (scenario === "unpushed") {
+        git(tree, "bundle", "create", path.join(dir, "private.bundle"), "HEAD")
+        await worker("bundle").tick()
+        assert.equal((await pass.read()).orders[0].nodes[0].held, true)
+        git(tree, "update-ref", `refs/remotes/origin/${branch}`, "HEAD")
+        await worker("published").tick()
+        assert.equal((await pass.read()).orders[0].nodes[0].held, false)
+        assert.ok(fs.existsSync(tree))
+      }
       assert.equal(nextDeadline(snap, policy, NOW), NOW + 60_000)
       if (scenario === "dirty") {
         assert.ok((await pass.apply({ type: "submit", id: "replace", now: NOW, order: {
