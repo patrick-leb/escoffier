@@ -15,7 +15,7 @@ import { createDemoManifest, createFakeCtx, makeTempSandbox, writePrivatePolicy,
 
 const HOUR = 60 * 60_000
 
-async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyConsent, landing = "merge", github = async () => JSON.stringify({ permissions: { push: true } }), extra = {}, breakPass } = {}) {
+async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyConsent, landing = "merge", github = async () => JSON.stringify({ permissions: { push: true } }), extra = {}, breakPass, retro = false } = {}) {
   const sb = makeTempSandbox("escoffier-sous-")
   const repo = path.join(fs.realpathSync(sb.base), "hq")
   fs.mkdirSync(repo)
@@ -23,9 +23,14 @@ async function kitchen(t, { on = true, mode = "auto", profile = "home", verifyCo
     writeStationManifest(repo, `.opencode/stations/${id}.json`, createDemoManifest(id, repo, { profile, maxConcurrentWorktrees: 9, ...extra }))
     return { id, manifest: `.opencode/stations/${id}.json`, forgeRepo: `Example/${id}`, jiraSite: null, legacy: {} }
   }
+  const stations = [station("shop"), station("escoffier", profile === "home" ? { landing } : {})]
+  if (retro) stations.push({ ...station("kitchen"), forgeRepo: "patrick-leb/kitchen" })
   const { dir } = writePrivatePolicy(sb.kitchenHome, profile, {
-    version: 1, profile, headRoot: repo, mode, memory: false, jobs: [], catalog: [], jiraReadTools: [],
-    locations: [{ root: repo, stations: [station("shop"), station("escoffier", profile === "home" ? { landing } : {})] }],
+    version: 1, profile, headRoot: repo, mode, memory: false, catalog: [], jiraReadTools: [],
+    jobs: retro ? [{ root: repo, stations: ["kitchen"], job: {
+      id: "weekly-retro", kind: "deterministic", cron: "0 15 * * 5", zone: "America/Toronto", paused: false, catchupMs: 3600000,
+    } }] : [],
+    locations: [{ root: repo, stations }],
     slack: { enabled: false, team: null, channels: [] },
   })
   if (on) fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ sousChef: "escoffier" }), { mode: 0o600 })
@@ -112,6 +117,34 @@ test("a failed order becomes one fix with a regression test that lands by itself
   await k.tick()
   assert.ok(k.synthetics.some((s) => s.sessionID === k.head.id && s.metadata.orderId === fix.id))
   assert.equal((await k.fixes()).length, 1, "the same problem is ordered once")
+})
+
+test("repeated weekly retro reader failures never order a Sous Chef repair", async t => {
+  let reads = 0
+  const k = await kitchen(t, { retro: true, extra: { providers: { profile: "home", jobs: {
+    "weekly-retro": { handler: "weekly-retro", readEvidence() {
+      if (++reads === 2) return { authorized: true, complete: false }
+      throw Error("private reader failure")
+    } },
+  } } } })
+  for (let i = 0; i < 3; i++) {
+    k.clock.t += PROBLEM_COUNT_EVERY_MS
+    const taskId = `manual:retro:${i}`
+    assert.ok((await k.pass.apply({ type: "enqueue", id: taskId, taskId, now: k.clock.t,
+      kind: "job", target: "weekly-retro", due: k.clock.t, payload: {} })).ok)
+    await k.tick()
+  }
+  await k.tick()
+  const snap = await k.pass.read()
+  assert.equal(reads, 3)
+  assert.deepEqual(snap.orders, [])
+  assert.equal(snap.records.some(r => r.space === "problem"), false)
+  assert.equal(snap.records.find(r => r.space === "schedule").data.lastError, "Weekly retro unavailable")
+  for (const task of snap.tasks) {
+    assert.equal(task.state, "failed")
+    assert.deepEqual(task.result, { reason: "job_failed", error: "Weekly retro unavailable" })
+  }
+  assert.doesNotMatch(JSON.stringify(snap), /private reader failure/)
 })
 
 test("a failed fix never starts another fix", async (t) => {

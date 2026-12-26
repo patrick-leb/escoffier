@@ -2,11 +2,13 @@ import assert from "node:assert/strict"
 import { generateKeyPairSync, sign } from "node:crypto"
 import fs from "node:fs"
 import path from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import test from "node:test"
 import { setImmediate } from "node:timers/promises"
 import * as entry from "opencode-escoffier"
 import { consentMessage, createEscoffierPlugin, createSignedConsentVerifier } from "opencode-escoffier/host"
 import { openPass } from "../../src/pass/index.js"
+import { runWeeklyRetro } from "../../src/host/weekly-retro.js"
 import {
   createDemoManifest, createFakeCtx, makeTempSandbox, writePrivatePolicy, writeStationManifest,
 } from "../host/helpers.mjs"
@@ -17,26 +19,31 @@ const policies = [{
   downstreamArea: "Web", downstreamStation: "web", matchPaths: ["api/**"],
 }]
 
-async function fixture(t, profile, ids, { formBehavior = "reject", jira = false } = {}) {
+const retro = { id: "weekly-retro", kind: "deterministic", cron: "0 15 * * 5",
+  zone: "America/Toronto", paused: true, catchupMs: 3600000 }
+
+async function fixture(t, profile, ids, { formBehavior = "reject", jira = false, weekly = false } = {}) {
   const sb = makeTempSandbox()
   const root = fs.realpathSync(sb.base)
   const previous = { home: process.env.OPENCODE_KITCHEN_HOME, profile: process.env.ESCOFFIER_PROFILE }
   process.env.OPENCODE_KITCHEN_HOME = sb.kitchenHome
   process.env.ESCOFFIER_PROFILE = profile
   const work = profile === "work"
-  const stations = ["core", "web"].map(id => {
+  const primary = weekly ? "kitchen" : "core"
+  const stations = [primary, "web"].map(id => {
     const manifest = `.opencode/stations/${id}.json`
     writeStationManifest(root, manifest, createDemoManifest(id, root,
       work ? { profile, intake: { provider: "jira-mcp", mcpServer: "jira", jql: "project = DEMO" } } : {}))
-    return { id, manifest, forgeRepo: `org/${id}`, jiraSite: work ? "jira.example.com" : null, legacy: {} }
+    const forgeRepo = id === "kitchen" ? "patrick-leb/kitchen" : `org/${id}`
+    return { id, manifest, forgeRepo, jiraSite: work ? "jira.example.com" : null, legacy: {} }
   })
   const { dir } = writePrivatePolicy(sb.kitchenHome, profile, {
     version: 1, profile, headRoot: root, mode: "auto", memory: false, locations: [{ root, stations }],
     jobs: ids.map(id => ({
-      root, stations: ["core"],
-      job: { id, kind: jira ? "agent" : "deterministic", cron: "0 0 * * *", zone: "UTC", paused: false, catchupMs: 60000 },
+      root, stations: [primary],
+      job: weekly ? retro : { id, kind: jira ? "agent" : "deterministic", cron: "0 0 * * *", zone: "UTC", paused: false, catchupMs: 60000 },
     })),
-    catalog: ["Core", "Web"].map(area => ({ product: "Demo", area, station: area.toLowerCase(), requires: [] })),
+    catalog: [weekly ? "Kitchen" : "Core", "Web"].map(area => ({ product: "Demo", area, station: area.toLowerCase(), requires: [] })),
     jiraReadTools: jira ? ["jira_search_issues"] : [],
     slack: work ? { enabled: true, team: "T123", channels: ["C123", "C456"] }
       : { enabled: false, team: null, channels: [] },
@@ -77,6 +84,137 @@ async function fixture(t, profile, ids, { formBehavior = "reject", jira = false 
   }
   return { ctx, pass, setup, run, headSessionID, root }
 }
+
+function retroData(t, root) {
+  const previous = process.env.XDG_DATA_HOME
+  process.env.XDG_DATA_HOME = root
+  t.after(() => {
+    if (previous === undefined) delete process.env.XDG_DATA_HOME
+    else process.env.XDG_DATA_HOME = previous
+  })
+  fs.mkdirSync(path.join(root, "opencode"))
+  new DatabaseSync(path.join(root, "opencode/opencode.db")).close()
+  return {
+    authorized: true, complete: true,
+    coverage: { openIssues: true, recentIssuesIncludingClosed: true, openPRs: true,
+      recentPRsIncludingClosed: true, cookReviewer: true, kitchenMemory: true, passKnowledge: true },
+    items: [1, 1, 2, 3].map(number => ({
+      repo: "patrick-leb/escoffier", kind: "pr", state: "closed", number, matches: [],
+      cookReviewer: ["missing-regression-test", ...(number < 3 ? ["private-log-output"] : [])],
+      body: "private text",
+    })),
+    knowledge: ["aaaaaaaaaaaaaaaa", "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"].map(
+      fingerprint => ({ source: "pass_knowledge", reason: "contradicted", fingerprint })),
+  }
+}
+
+test("paused kitchen declaration resumes into a passive, bounded weekly report only", async t => {
+  const { ctx, setup, run, root, headSessionID } = await fixture(t, "home", [retro.id], { weekly: true })
+  const evidence = retroData(t, root)
+  let reads = 0
+  await setup({ jobs: { [retro.id]: { handler: retro.id, readEvidence({ repos, since, until }) {
+    reads++
+    assert.deepEqual(repos, ["patrick-leb/kitchen", "patrick-leb/escoffier"])
+    assert.equal(until - since, 35 * 86400000)
+    return evidence
+  } } } })
+  assert.equal((await run(retro.id)).tasks[0].state, "pending")
+  assert.equal(reads, 0)
+  assert.equal((await ctx.__test.invokeTool("pass_schedule", { jobId: retro.id, action: "resume" },
+    { agent: "head-chef", sessionID: headSessionID })).ok, true)
+  const snap = await run()
+  assert.equal(reads, 1)
+  const { briefing, recommendations } = snap.tasks[0].result
+  assert.match(briefing, /7d vs preceding 28d/)
+  assert.equal(recommendations.length, 3)
+  assert.match(recommendations[0], /regression test.*pull\/1 .*pull\/2 .*pull\/3/)
+  assert.match(recommendations[1], /contradicted/)
+  assert.match(recommendations[2], /bbbbbbbbbbbbbbbb/)
+  assert.doesNotMatch(JSON.stringify(snap), /private text|private-log-output|cccccccccccccccc/)
+  assert.deepEqual(ctx.__test.prompts, [])
+  assert.deepEqual(snap.orders, [])
+  assert.ok(!snap.records.some(r => ["candidate", "knowledge", "delivery"].includes(r.space)))
+})
+
+test("documented weekly retro queries separate the last report from newer attempts", t => {
+  const docs = fs.readFileSync(new URL("../../docs/providers.md", import.meta.url), "utf8")
+  const sql = docs.split("## Weekly retro (report only)")[1].split("```sql")[1].split("```")[0]
+  const db = new DatabaseSync(":memory:")
+  t.after(() => db.close())
+  db.exec("CREATE TABLE tasks (id TEXT PRIMARY KEY, body TEXT NOT NULL)")
+  const [report, attempt] = sql.trim().split(";").slice(0, 2).map(query => db.prepare(query))
+  function add(due, state, result, target = retro.id) {
+    db.prepare("INSERT INTO tasks VALUES (?,?)").run(String(due), JSON.stringify({ kind: "job", target, due, state, result }))
+  }
+  add(1, "done", { briefing: "older" })
+  add(2, "done", { briefing: "latest" })
+  add(3, "done", {})
+  add(4, "failed", { reason: "job_failed" })
+  assert.equal(JSON.parse(report.get().report).briefing, "latest")
+  assert.equal(attempt.get().reason, "job_failed")
+  add(5, "pending")
+  add(6, "done", { briefing: "unrelated" }, "other")
+  assert.equal(report.get().due, 2)
+  assert.equal(attempt.get().state, "pending")
+})
+
+test("weekly retro cannot fall back to prompting or read without authorization", async t => {
+  const { ctx, setup, run, headSessionID } = await fixture(t, "home", [retro.id], { weekly: true })
+  const denied = { jobs: { [retro.id]: { handler: retro.id, readEvidence: () => ({
+    authorized: false, private: "private text",
+  }) } } }
+  const dispose = await setup(denied)
+  assert.equal((await ctx.__test.invokeTool("pass_schedule", { jobId: retro.id, action: "resume" },
+    { agent: "head-chef", sessionID: headSessionID })).ok, true)
+  await dispose()
+  for (const handler of ["briefing", retro.id]) {
+    const cleanup = await setup({ jobs: { [retro.id]: { handler } } })
+    assert.equal((await run(retro.id)).tasks[0].state, "pending")
+    await cleanup()
+  }
+  await setup(denied)
+  const snap = await run()
+  assert.equal(snap.tasks[0].state, "failed")
+  assert.equal(snap.records.find(r => r.space === "schedule").data.paused, true)
+  assert.doesNotMatch(JSON.stringify(snap), /private text/)
+  assert.deepEqual(ctx.__test.prompts, [])
+})
+
+test("weekly retro checks closed duplicates, uses real scorecard windows and sanitizes failures", async t => {
+  const { root } = await fixture(t, "home", [retro.id], { weekly: true })
+  const evidence = retroData(t, root)
+  const at = Date.now()
+  const args = { policy: { profile: "home" }, now: () => at, job: retro, stations: [{
+    reg: { id: "kitchen", forgeRepo: "patrick-leb/kitchen" }, manifest: { forge: { type: "github" } },
+  }] }
+  const db = new DatabaseSync(path.join(process.env.OPENCODE_KITCHEN_HOME, "escoffier/home/pass.sqlite"))
+  for (const days of [1, 10, 36]) {
+    const updatedAt = at - days * 86400000
+    db.prepare("INSERT INTO orders VALUES (?,?)").run(`private-${days}`, JSON.stringify({
+      createdAt: updatedAt - days * 1000, updatedAt, nodes: [{ attempt: 3 }],
+    }))
+  }
+  db.close()
+  evidence.items.pop()
+  evidence.knowledge = []
+  const report = () => runWeeklyRetro(args, () => evidence)
+  const result = await report()
+  assert.match(result.briefing, /durationMs 1000 vs 10000/)
+  assert.equal(result.recommendations.length, 1)
+  assert.match(result.recommendations[0], /Issue draft:.*separate consented admin/)
+  evidence.items.push({ repo: "patrick-leb/kitchen", number: 7, kind: "issue", state: "closed", matches: ["reviewChurn"] })
+  assert.match((await report()).recommendations[0], /Already tracked.*issues\/7/)
+  evidence.coverage.openPRs = false
+  await assert.rejects(report, /Weekly retro unavailable/)
+  evidence.coverage.openPRs = true
+  await assert.rejects(() => runWeeklyRetro(args, () => { throw Object.assign(Error("private text"), { status: 403 }) }),
+    { message: "Weekly retro unavailable", authFailure: true })
+  fs.unlinkSync(path.join(root, "opencode/opencode.db"))
+  const degraded = await report()
+  assert.deepEqual(degraded.recommendations, [])
+  assert.match(degraded.warnings.join(), /opencode: missing; comparison incomplete/)
+  assert.ok(!JSON.stringify(degraded).includes(root))
+})
 
 test("Work opt-in verifyConsent requires a pinned signature on this form and proposal; without verifyConsent, Work proceeds permissively", async t => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519")

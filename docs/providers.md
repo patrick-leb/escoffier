@@ -91,12 +91,63 @@ The example starts **paused** and has no independent verifier. No calls should o
 | `{handler:"forge", forgeRead}` | `forgeRead(ref)` returns independent normalized evidence for matching `pr-open` records. | Counts recommended actions. No review attestation, task completion or merge. |
 | `{handler:"drift", targets, policies, readMergedChanges}` | Scoped upstream history plus [validated impact rules](orchard.md#customize-the-rules). | Persists evidence and follow-up candidates. No automatic dispatch. |
 | `{handler:"briefing"}` | Top-level `headSessionID` for an existing Head root at `headRoot`. | Queues a station-scoped briefing after checking the current session. A queue receipt is not a human acknowledgment. |
+| `{handler:"weekly-retro", readEvidence}` | [Home kitchen only](#weekly-retro-report-only). Trusted read-only evidence adapter. | A passive Head Chef report in the job result. No agent prompt. |
 
 Functions may return values or promises. A forge `ref` is `{forge,repo,number,base,head}`. Return exactly those independently observed fields plus `{state,mergeSha,files,ci,approvals,unresolved,mergeable,complete}`. Use `open`, `closed` or `merged`; CI is `passed`, `failed`, `pending` or `unknown`. Counts are nonnegative integers. Never manufacture a matching ref from untrusted input or mark partial reads complete.
 
 Throw on transport failure, with numeric `status` or `code` where available. For read handlers, `401`, non-rate-limit `403`, or `authFailure:true` pauses the job. Confirmed GitHub primary/secondary rate limits (including `403` with `x-ratelimit-remaining: 0`, `retry-after`, or confirmed rate-limit / abuse-detection text) and confirmed transient reads (`429`, `502`, `503`, `504` or `transient:true`) can retry after 30, 120 and 480 seconds, respecting longer `retryAfterMs`, `retry-after`, or `x-ratelimit-reset` clamped to 1 hour (`MAX_RETRY_AFTER_MS`). Other failures stop the run. The wrapper suppresses raw error messages. A lower-level custom handler returning `{ok:false}` fails rather than advancing `lastSuccess`. Do not treat a missing handler, failed read or queued briefing as evidence that the source is current.
 
 `providers` is **not** a valid project option. Claim, memory and delivery verifiers are not factory ports; the factory includes a read-only [GitHub claim check](#check-a-github-claim) for Home. When installed, independent consent authorizes new dispatches and tool-driven schedule changes, not the execution of each already enabled job. Start jobs paused; withdrawing a verifier alone does not pause existing jobs.
+
+## Weekly retro (report only)
+
+Leave the portable declaration paused. After review, install a trusted wrapper as above, preserving existing bindings and consent checks:
+
+```js
+import { createEscoffierPlugin } from "opencode-escoffier/host"
+import { readEvidence } from "./approved-home-reader.js"
+
+export default createEscoffierPlugin({
+  profile: "home",
+  jobs: { "weekly-retro": { handler: "weekly-retro", readEvidence } }
+})
+```
+
+**Required local adapter, not bundled:** `readEvidence({repos,since,until})` must independently verify current permission for Home telemetry, both GitHub repositories (`patrick-leb/kitchen`, `patrick-leb/escoffier`), reviewer records and both knowledge stores. Give it only bounded, timed, read-only access. Check every open issue and PR, plus all updated in the last 35 days (UTC milliseconds), including closed and merged items. Follow pagination. Never treat gaps, stale snapshots, ambiguous matches or truncated reads as complete. Throw on failure (`status:403` for denied access), or return the following normalized object:
+
+- `authorized:true`, `complete:true`, and `coverage` with **all** of `openIssues`, `recentIssuesIncludingClosed`, `openPRs`, `recentPRsIncludingClosed`, `cookReviewer`, `kitchenMemory`, `passKnowledge` set to `true` for that request.
+- `items` (max 500 relevant records): `{repo,number,kind:"issue"|"pr",state:"open"|"closed",matches,cookReviewer}`. Map merged to closed. `matches` lists verified duplicates by scorecard flag (`silentFailures`, `reviewChurn`, `efficiencyOutliers`), finding code or knowledge fingerprint. For PRs, `cookReviewer` lists exact, authenticated `cook-reviewer` findings: `missing-regression-test`, `unchecked-permissions`, `private-log-output`. Use one code per identical finding, not fuzzy categories or claims in PR text. Both arrays allow up to ten codes; use `[]` for none.
+- `knowledge` (max 50): `{source:"kitchen-memory"|"pass_knowledge",fingerprint,reason:"stale"|"contradicted"}`. Use a stable 16-character lowercase hex digest per verified pruning candidate. Supply high-impact items first. Never return private logs, prompts, note text or forge bodies.
+
+The handler uses #41's `collectScorecard` (7 days vs preceding 28) with Home defaults. Check `OPENCODE_KITCHEN_HOME` and `XDG_DATA_HOME` point to the approved Home data. It disables ambient `gh` discovery in favor of the scoped reader. Database warnings omit paths and suppress recommendations. The report prioritizes one-line cook prompt proposals (same finding on three distinct PRs in one repo), pruning proposals, then flagged gaps. Existing matches get links instead of new drafts. Three items total, not three per category.
+
+1. Confirm the active local `kitchen` station uses `patrick-leb/kitchen` on GitHub. Read `pass_settings` with `{"action":"get"}`. Preserve **all** existing jobs. Append this entry to the full `changes.jobs` array in `{"action":"apply","changes":{"jobs":[...]}}`, substituting the canonical registered root:
+
+```json
+{
+  "root": "/absolute/kitchen/root",
+  "stations": ["kitchen"],
+  "job": {"id":"weekly-retro","kind":"deterministic","cron":"0 15 * * 5","zone":"America/Toronto","paused":true,"catchupMs":3600000}
+}
+```
+
+2. Omit project `options.jobs` or include the exact inner job. Do not configure backlog or `dryRun`. Restart the server. Verify paused status, including any pre-existing schedule override. Only after separate operator approval, use `pass_schedule` with `{"jobId":"weekly-retro","action":"resume"}`. Use `pause` to stop. Install a signed verifier before registration if independent approval must be enforced.
+3. Read the latest successful report locally for Head Chef with `sqlite3 -readonly` on the Home `pass.sqlite`. Check the latest attempt separately: a newer pending or failed run means the report may be out of date.
+
+```sql
+SELECT json_extract(body,'$.due') AS due, json_extract(body,'$.result') AS report FROM tasks
+WHERE json_extract(body,'$.kind')='job' AND json_extract(body,'$.target')='weekly-retro'
+  AND json_extract(body,'$.state')='done'
+  AND json_type(body,'$.result.briefing')='text' AND length(trim(json_extract(body,'$.result.briefing'))) > 0
+ORDER BY due DESC, rowid DESC LIMIT 1;
+
+SELECT json_extract(body,'$.due') AS due, json_extract(body,'$.state') AS state,
+       json_extract(body,'$.result.reason') AS reason FROM tasks
+WHERE json_extract(body,'$.kind')='job' AND json_extract(body,'$.target')='weekly-retro'
+ORDER BY due DESC, rowid DESC LIMIT 1;
+```
+
+Only normal scheduler bookkeeping and the sanitized task result persist. No session, Slack, build, order, issue, PR, merge, file, prompt or knowledge action follows. A selected issue draft needs a separate consented admin filing outside this job.
 
 ## Check a GitHub claim
 

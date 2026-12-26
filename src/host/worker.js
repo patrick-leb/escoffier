@@ -227,6 +227,8 @@ export function createWorker({
 
   /** Saves an error of the kitchen itself, and wakes the Sous Chef at HQ once it keeps coming back. */
   async function report(where, error) {
+    // A report-only job must never seed a Sous Chef repair, even after repeated failures.
+    if (where === "job:weekly-retro") return
     const policy = getPolicy()
     if (!await reportProblem({ pass, policy, kitchenHome, now, where, error })) return
     wakeHead(policy.headRoot)
