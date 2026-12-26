@@ -2412,14 +2412,14 @@ export async function registerTools({
             if (!verification.ok) {
               if (verification.reason === "preflight_verified") {
                 return jsonContent({ ok: false, code: "blocked", reason: verification.reason,
-                  nextAction: "Review and forge checks passed. Follow merge-guard and station policy; this does not authorize landing. Report done after merge." })
+                  nextAction: "Review and forge checks passed. Follow merge-guard and station policy; this does not authorize landing. Before landing, check the PR title and every commit subject against the project's own commit and title rule (its station notes, AGENTS.md, CONTRIBUTING or docs; if none, type(scope): summary). Report done after merge." })
               }
               if (verification.reason === "ready_to_land") {
                 return jsonContent({
                   ok: false,
                   code: "blocked",
                   reason: "ready_to_land",
-                  nextAction: "Every check passed. Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
+                  nextAction: "Every check passed. First check the PR title and every commit subject against the project's own commit and title rule (its station notes, AGENTS.md, CONTRIBUTING or docs; if none, type(scope): summary). Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
                 })
               }
               if (verification.reason !== "delivery_not_verified") {

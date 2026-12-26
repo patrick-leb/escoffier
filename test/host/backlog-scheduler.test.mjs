@@ -928,7 +928,10 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
         assert.equal(saveIds.length, 3)
         assert.equal(new Set(saveIds).size, 3)
         assert.equal(fs.readFileSync(board, "utf8"), raw)
-      } else assert.match(formatNotificationText(note.data), /push to origin without force/)
+      } else {
+        assert.match(formatNotificationText(note.data), /push to origin without force/)
+        assert.match(formatNotificationText(note.data), /the project's own commit rule \(.*AGENTS\.md.*if none, type\(scope\): summary\)/)
+      }
       if (scenario === "unpushed") {
         git(tree, "bundle", "create", path.join(dir, "private.bundle"), "HEAD")
         await worker("bundle").tick()

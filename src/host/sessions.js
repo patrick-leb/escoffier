@@ -419,6 +419,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
           ]
         : [`- Start with a verified claim checkpoint before creating a worktree. Follow station manifest rules and report checkpoints via pass_report.`]),
     ...(reportOnly || admin ? [] : [
+      `- Commit subjects and pull request titles: this project's own rule wins (its notes below, AGENTS.md, CONTRIBUTING or docs). If it has none, write every commit subject, including fixups, reverts and merges of the base branch, and the PR title as type(scope): summary, and a squash subject as the PR title plus (#N). Check and correct them before opening the PR and again before landing, never by force-pushing or rewriting the base branch. Tell every cook you send.`,
       `- Spawn a fresh direct cook-reviewer child for this attempt and each changed head. Give it the worktree path, base, full SHA and these instructions: ${REVIEW_FORMAT}`,
       `- Record PASS with --head-sha and report done before cleanup. If already merged but refused, reconcile only: never report failed, redo or land again.`,
       ...(build ? [] : [`- Before entering a merge train or landing, preflight with pass_report done on the open PR. Require preflight_verified AND merge-guard and station approval. Report done again after merge.`]),

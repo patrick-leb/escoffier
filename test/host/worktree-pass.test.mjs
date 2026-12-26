@@ -2,6 +2,7 @@ import assert from "node:assert/strict"
 import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
+import { isValidSubject } from "../../.github/scripts/check-commit-titles.mjs"
 import { WORKTREE_SPACE } from "../../src/host/constants.js"
 import {
   cleanupHostWorktree,
@@ -274,6 +275,8 @@ test("saveDirtyWorktreeBranch refuses sensitive files and commits/pushes safe fa
   assert.equal(res.pushed, true)
   assert.equal(res.record.data.state, "held")
   assert.equal(res.record.data.savedBranch, "chef/demo/o2-n1")
+  const commitArgs = calls.find((c) => c.includes("commit"))
+  assert.equal(isValidSubject(commitArgs.at(-1)), true, "recovery commit subject follows the default rule")
   assert.equal(calls.some((c) => c.includes("push") && c.includes("chef/demo/o2-n1")), true)
 })
 
