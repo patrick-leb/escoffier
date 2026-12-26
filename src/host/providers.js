@@ -27,9 +27,18 @@ async function notifyHead(ctx, state, sessionID, text) {
   await ctx.session.prompt({ sessionID, text, delivery: "queue" })
 }
 
-export function matchesRepo({ reg, manifest }, ref) {
-  return ref && ref.repo.toLowerCase() === reg.forgeRepo && ref.forge === manifest.forge?.type &&
-    ref.base === manifest.forge?.baseBranch
+export function refRepoMismatch({ reg, manifest }, ref) {
+  if (!ref || ref.repo.toLowerCase() !== reg.forgeRepo || ref.forge !== manifest.forge?.type) {
+    return "ref_outside_station_repo"
+  }
+  if (ref.base !== manifest.forge?.baseBranch) {
+    return "ref_base_branch_mismatch"
+  }
+  return null
+}
+
+export function matchesRepo(station, ref) {
+  return refRepoMismatch(station, ref) === null
 }
 
 async function briefing({ pass, service, policy, stations, now, job }, send) {
