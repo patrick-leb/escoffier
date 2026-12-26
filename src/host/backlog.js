@@ -842,10 +842,40 @@ export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
     "",
     "Workflow:",
     `1. Verify claim ownership before starting work (open, unassigned, exact repo ${repo}, claim label applied, no blocked label). If unavailable or already claimed, report claim-conflict and stop.`,
-    "2. Assess relevance first: close the issue ONLY if verified obsolete or already resolved with concrete evidence. Comment why, close with a reason and report resolved-without-change.",
+    "2. Report claimed with ref null and wait for acceptance. Assess relevance first: close the issue ONLY if verified obsolete or already resolved with concrete evidence. Comment why, close with a reason and report resolved-without-change (or triaged before starting a build after removing any clean investigation worktree).",
     "3. If information is missing, comment what is needed, leave it open, apply needs-info or needs-human and report parked. Interrupt only for security or product purpose.",
     "4. Otherwise execute normal build and landing per station rules (including farm/train and review holds).",
   ].join("\n")
+}
+
+export async function verifyBacklogClosure({ snap, order, node, stationReg, gh }) {
+  const repo = normalizeRepo(stationReg.forgeRepo)
+  const [, name, number] = GITHUB_SOURCE_RE.exec(node.source) ?? []
+  if (!repo || name !== repo || order.nodes.length !== 1 || node.id !== "n1") return false
+
+  // A manual order can copy both the generated ID and the entire brief.
+  const authorized = snap.records.some(({ space, key, data }) =>
+    space === BACKLOG_STATE_SPACE && data?.jobId === key && data.stationId === stationReg.id &&
+    data.repo === repo && order.id === makeBacklogOrderId(key, number) &&
+    Array.isArray(data.activeOrders) && data.activeOrders.some(entry =>
+      entry?.state === "active" && entry.orderId === order.id && entry.nodeId === node.id &&
+      entry.submitId === `submit:${order.id}` && entry.source === node.source &&
+      entry.issueNumber === Number(number) && entry.handedOffAt === order.createdAt))
+  if (!authorized || typeof gh !== "function") return false
+  try {
+    const timeline = await fetchBacklogPages(gh, repo,
+      page => `repos/${repo}/issues/${number}/timeline?per_page=${BACKLOG_PER_PAGE}&page=${page}`)
+    if (timeline.some(event => !isPlainObject(event) || event.source?.issue?.pull_request != null ||
+        event.subject?.pull_request != null || event.pull_request != null)) return false
+    const prs = await fetchBacklogPages(gh, repo,
+      page => `repos/${repo}/pulls?state=open&per_page=${BACKLOG_PER_PAGE}&page=${page}`)
+    if (prs.some(pr => extractLinkedIssueNumbersFromPr(pr, repo).has(Number(number)))) return false
+    const { data } = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${number}`), repo)
+    validateIssueObject(data, repo, Number(number))
+    return data.state === "closed" && !Object.hasOwn(data, "pull_request")
+  } catch {
+    return false
+  }
 }
 
 export async function suppressBacklogSource({ pass, now, source, reason, jobId = "backlog" }) {
@@ -1271,7 +1301,7 @@ function findOtherOrderWithSource(snap, source, excludeOrderId) {
   return null
 }
 
-function isTaskLiveOrUncertain(task) {
+export function isTaskLiveOrUncertain(task) {
   if (!task) return false
   // Treat leased (even if expired), sent, and uncertain as live/uncertain because Pass submit is un-fenced.
   return task.state === "leased" || task.state === "sent" || task.state === "uncertain"
@@ -1336,6 +1366,16 @@ export async function reconcilePendingBacklogHandoff({
   const lockTaskId = typeof pendingEntry.lockTaskId === "string" && pendingEntry.lockTaskId.length > 0 ? pendingEntry.lockTaskId : null
   const ts = now()
 
+  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
+    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+  }
+  if (lockTaskId) {
+    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
+    if (isTaskLiveOrUncertain(task)) {
+      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
+    }
+  }
+
   if (orderId && findMatchingOrderNode(snap, orderId, nodeId, source)) {
     const promoted = await promotePendingHandoff({
       pass,
@@ -1352,16 +1392,6 @@ export async function reconcilePendingBacklogHandoff({
       nodeId,
       source,
       lockTaskId,
-    }
-  }
-
-  if (lockTaskId && currentTaskId && lockTaskId === currentTaskId) {
-    return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
-  }
-  if (lockTaskId) {
-    const task = (snap.tasks ?? []).find((t) => t.id === lockTaskId)
-    if (isTaskLiveOrUncertain(task)) {
-      return { action: "deferred_live_task", jobId, orderId, source, lockTaskId }
     }
   }
 

@@ -8,14 +8,14 @@ When a station finishes an order, fails, stalls on an uncertain dispatch, hits a
 2. **Pre-upgrade fallback:** If an order has no `origin` record, `resolveOrderOrigin` falls back to a consumed `dispatch_order` decision record whose `proposal.profile` matches the active profile. Live session revalidation still checks that the session sits at `policy.headRoot` and runs as `head-chef`.
 3. **Durable outbox:** Because OpenCode's event stream (`ctx.event.subscribe`) is live-only without replay, notification state lives in The Pass (`space: "notify"`, keyed by `eventKey`).
 4. **HQ worker & supervisor drain:** Each Head location worker tick calls `drainHeadNotifications`, capped at `8` events per tick (`NOTIFY_MAX_PER_TICK`). Non-Head station workers return immediately with zero `ctx.session.*` calls for Head Chef. Notifications created with `recipient: "supervisor"` are drained directly to the station's persistent `supervisor:<stationId>` session (`drainSupervisorNotifications`) and never routed to Head Chef.
-5. **Event-driven wake:** Pass `onWrite` (plus cross-process `fs.watch` on `pass.sqlite`) immediately wakes all live workers for the profile whenever `pass_report` records terminal outcomes (`done` / `failed`), `earlyTerminal` reports, `claim-conflict`, `delivery_not_verified` blockers, `external_merge_detected`, or `human_decision_answered` events (which omit raw answer prose).
+5. **Event-driven wake:** Pass `onWrite` (plus cross-process `fs.watch` on `pass.sqlite`) immediately wakes all live workers for the profile whenever `pass_report` records terminal outcomes (`done` / `failed` / `triaged`), `earlyTerminal` reports, `claim-conflict`, `delivery_not_verified` blockers, `external_merge_detected`, or `human_decision_answered` events (which omit raw answer prose).
 
 ## Which events notify
 
 | Emits a notification | Does not emit |
 |---|---|
 | Station task terminal state (`done`, `failed`) for report-only (`direct:`), build (`build:`), admin (`admin:`) and issue orders | `pass_progress` step updates |
-| Durable `delivery` records with `done`, `failed`, or `claim-conflict` | `claimed`, `worktree-ready`, and `pr-open` checkpoints |
+| Durable `delivery` records with `done`, `failed`, `triaged`, or `claim-conflict` | `claimed`, `worktree-ready`, and `pr-open` checkpoints |
 | A cook without activity for 60 minutes (`cook_stalled`), when the [Sous Chef](sous-chef.md) is on | Kitchen problems without an originating chat, such as a failed update |
 | Station tasks in `uncertain` state | Synchronous `pass_plan`, `pass_schedule`, `pass_settings`, or `pass_recover` proposals |
 | `delivery_not_verified` blockers from `pass_report`, deduplicated once per `(taskId, reason)` | Orders whose `origin` is missing or belongs to another profile |

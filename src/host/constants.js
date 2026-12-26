@@ -25,10 +25,13 @@ export const VALID_REPORT_OUTCOMES = new Set([
   "claim-conflict",
   "worktree-ready",
   "pr-open",
+  "triaged",
   "done",
   "failed",
 ])
-export const TERMINAL_OUTCOMES = new Set(["done", "failed", "parked"])
+export const TERMINAL_OUTCOMES = new Set(["done", "failed", "parked", "triaged"])
+// Pass tracks successful completion separately from what the station accomplished.
+export const taskStateForOutcome = outcome => outcome === "triaged" ? "done" : outcome
 
 export const MAX_CATCHUP_MS = 86_400_000
 export const MAX_INTAKE_ITEMS = 100

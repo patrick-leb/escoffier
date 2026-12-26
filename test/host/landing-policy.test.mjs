@@ -48,6 +48,7 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true, wra
     ".opencode/stations/shop.json",
     createDemoManifest("shop", shop, {
       landing,
+      sharedPaths: ["**/shared/**"],
       maxConcurrentWorktrees: 2,
       approvalGate: {
         requireInternalReviewer: true,
@@ -158,6 +159,7 @@ async function setupKitchen(t, { landing = "pull-request", requireCi = true, wra
     shopWorker,
     setLanding,
     ref,
+    boardPath,
     writeBoard,
     setPr,
     report,
@@ -352,6 +354,85 @@ test("legacy pre-binding order without landing record fails closed to pull-reque
     { landing: "pull-request", source: "legacy", boundLanding: "pull-request", currentLanding: "merge" },
   )
 })
+
+test("merged delivery after cleanup requires one exact archived review and no active entry", async (t) => {
+  const k = await setupKitchen(t)
+  const plan = await k.headCall("pass_plan", {
+    product: "Shop", areas: ["main"], orderId: "archive", brief: "Build feature", mode: "build",
+  })
+  assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+  await k.shopWorker.tick()
+  const sessionID = k.shopCtx.__test.prompts.at(-1).sessionID
+  const report = () => k.report("dispatch:archive:n1", sessionID, "done", "Cleaned up")
+  k.writeBoard("archive", "n1")
+  const ticket = "archive-n1"
+  const board = JSON.parse(fs.readFileSync(k.boardPath))
+  const entry = { ...board.active[ticket], ticket, state: "MERGED", pr: k.ref.number }
+  const merged = { state: "merged", mergeSha: "c".repeat(40), mergeable: false }
+  const write = (history, active = {}, stationId = "shop") =>
+    fs.writeFileSync(k.boardPath, JSON.stringify({ stationId, active, history }))
+
+  for (const [label, history, observation = merged, active, station] of [
+    ["open", [entry], {}],
+    ["wrong station", [entry], merged, {}, "elsewhere"],
+    ["wrong entry station", [{ ...entry, stationId: "elsewhere" }]],
+    ["wrong source", [{ ...entry, source: "build:other:n1" }]],
+    ["wrong ticket", [{ ...entry, ticket: "other", source: "build:archive:n1" }]],
+    ["wrong PR", [{ ...entry, pr: 13 }]],
+    ["missing PR", [{ ...entry, pr: null }]],
+    ["conflicting URL", [{ ...entry, prUrl: "https://github.com/example/shop/pull/13" }]],
+    ["stale head", [{ ...entry, headSha: "b".repeat(40) }]],
+    ["missing head", [{ ...entry, headSha: null }]],
+    ["not merged", [{ ...entry, state: "FAILED" }]],
+    ["not passed", [{ ...entry, internalReviewVerdict: "CHANGES_REQUESTED" }]],
+    ["ambiguous", [entry, entry]],
+    ["active veto", [entry], merged, { [ticket]: { ...entry, state: "ESCALATED" } }],
+    ["red CI", [entry], { ...merged, ci: "failed" }],
+    ["sensitive", [entry], { ...merged, files: ["src/auth/login.js"] }],
+  ]) {
+    write(history, active, station)
+    k.setPr(observation)
+    assert.equal((await report()).reason, "delivery_not_verified", label)
+  }
+
+  write([entry])
+  k.setPr(merged)
+  const done = await report()
+  assert.equal(done.ok, true, JSON.stringify(done))
+  assert.equal(done.reconciliation.action, "external-merge")
+  assert.deepEqual(JSON.parse(fs.readFileSync(k.boardPath)).active, {})
+})
+
+for (const [flag, file, reason] of [
+  ["humanApproved", "src/auth/login.js", "sensitive-paths-unapproved"],
+  ["sharedAudited", "src/shared/types.js", "shared-paths-unaudited"],
+]) {
+  test(`archived ${flag} must be literal true for merged delivery`, async (t) => {
+    const k = await setupKitchen(t)
+    const plan = await k.headCall("pass_plan", {
+      product: "Shop", areas: ["main"], orderId: "flags", brief: "Build feature", mode: "build",
+    })
+    assert.equal((await k.headCall("pass_dispatch", { proposalId: plan.proposalId })).ok, true)
+    await k.shopWorker.tick()
+    const sessionID = k.shopCtx.__test.prompts.at(-1).sessionID
+    k.setPr({ state: "merged", mergeSha: "c".repeat(40), files: [file] })
+    const report = (value) => {
+      const entry = {
+        ticket: "flags-n1", state: "MERGED", pr: k.ref.number, headSha: k.ref.head,
+        internalReviewVerdict: "PASS", [flag]: value,
+      }
+      fs.mkdirSync(path.dirname(k.boardPath), { recursive: true })
+      fs.writeFileSync(k.boardPath, JSON.stringify({ stationId: "shop", active: {}, history: [entry] }))
+      return k.report("dispatch:flags:n1", sessionID, "done", "Cleaned up")
+    }
+    for (const value of ["false", "true", 1, {}, []]) {
+      const refused = await report(value)
+      assert.equal(refused.reason, "delivery_not_verified", JSON.stringify(refused))
+      assert.deepEqual(refused.reconcile.reasons, [`${reason}:${file}`])
+    }
+    assert.equal((await report(true)).ok, true)
+  })
+}
 
 test("externally merged squash PR requires strict verification and only then unlocks downstream node", async (t) => {
   const k = await setupKitchen(t, { landing: "pull-request" })
