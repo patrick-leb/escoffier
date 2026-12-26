@@ -760,15 +760,17 @@ async function drainNotifications({
     const existing = notifyRecords.get(event.eventKey) ?? null
     const existingStatus = existing?.data?.status ?? null
     const terminal = event.headVersion != null
-    const changedHead = terminal && currentHead && existing?.data?.sessionID && currentHead !== existing.data.sessionID
-    // Reopen undelivered notices on handoff, never accepted or ambiguous
-    // prompts. Bound the pre-upgrade backlog to the last day.
+    // A validated visit can restore an unavailable session after an agent switch.
+    const freshTarget = terminal && currentHead && existing?.data?.sessionID &&
+      (currentHead !== existing.data.sessionID ||
+        existingStatus === "unavailable" && event.headVersion > (existing.data.headVersion ?? 0))
+    // Never replay accepted or ambiguous prompts. Bound the pre-upgrade backlog to the last day.
     const replayable = terminal && existing?.data?.transport === "synthetic" && existing.data.messageID
     const restoredTransport = terminal && useSynthetic && (
       existingStatus === "failed" && existing.data.reason === "session_transport_unavailable" ||
       existingStatus === "uncertain" && replayable && existing.data.reason === "prompt_delivery_unconfirmed"
     )
-    const retryHandoff = changedHead && (existingStatus === "unavailable" ||
+    const retryHandoff = freshTarget && (existingStatus === "unavailable" ||
       existingStatus === "failed" && existing.data.reason === "max_attempts_exceeded")
     const reopen = (retryHandoff || restoredTransport) && existing.data.transport !== "prompt" &&
       (existing.data.headVersion != null || existing.data.createdAt >= now() - 86_400_000)
@@ -779,7 +781,7 @@ async function drainNotifications({
       continue
     }
     if (
-      existingStatus === "retrying" && !changedHead &&
+      existingStatus === "retrying" && !freshTarget &&
       Number.isFinite(existing.data.nextAttemptAt) &&
       existing.data.nextAttemptAt > now()
     ) {
@@ -906,7 +908,7 @@ async function drainNotifications({
     if (!live.ok) {
       if (isSupervisor && (live.reason === "bound_session_missing" || live.reason === "bound_session_not_found") ||
           terminal && live.transient) {
-        await retryOrUnavailable(existing, event, live.reason, changedHead ? 1 : (existing?.data?.attempts ?? 0) + 1, targetSessionID)
+        await retryOrUnavailable(existing, event, live.reason, freshTarget ? 1 : (existing?.data?.attempts ?? 0) + 1, targetSessionID)
       } else {
         await persistNotify(existing, event, {
           status: "unavailable",
@@ -958,7 +960,7 @@ async function drainNotifications({
                 : event.eventKey,
             }))
       : null
-    const attempts = changedHead ? 1 : (existing?.data?.attempts ?? 0) + 1
+    const attempts = freshTarget ? 1 : (existing?.data?.attempts ?? 0) + 1
 
     // Pass fences this reservation against replacement during session validation.
     const sending = await persistNotify(existing, event, {

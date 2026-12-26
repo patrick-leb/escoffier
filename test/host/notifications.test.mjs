@@ -442,6 +442,31 @@ test("Head handoff survives restart, retries unavailable terminals, and leaves o
   }
 })
 
+test("a fresh Head visit recovers the same switched session without replaying accepted notices", async t => {
+  const k = await setupKitchen(t, {
+    syntheticHandler: async (input, { synthetics }) => {
+      if (input.metadata.orderId === "recover" && synthetics.length === 2) throw new Error("offline")
+    },
+  })
+  const sessionID = await k.createHeadSession()
+  await visitHead(k, sessionID)
+  await finishDirectOrder(k, "accepted", { sessionID })
+  await finishDirectOrder(k, "recover", { sessionID, state: "failed" })
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  k.clock.t += RETRY_DELAYS_MS[0]
+  await k.ctx.session.switchAgent({ sessionID, agent: "build" })
+  assert.equal((await drainHeadNotifications(k)).unavailable, 1)
+  await k.ctx.session.switchAgent({ sessionID, agent: HEAD_AGENT_ID })
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  await visitHead(k, sessionID)
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  await visitHead(k, sessionID)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.deepEqual(k.synthetics.map(s => s.metadata.orderId), ["accepted", "recover", "recover"])
+  assert.equal(k.synthetics[1].id, k.synthetics[2].id)
+  assert.equal(k.prompts.length, 0)
+})
+
 test("upgrade recovers recent unavailable terminals, not historical or already queued passive notices", async t => {
   const k = await setupKitchen(t)
   const a = await k.createHeadSession()
@@ -975,6 +1000,10 @@ test("prompt fallback delivers and checks session.context before retrying interr
   const recs = await k.notifyRecords()
   assert.equal(recs.get(confKey).status, "delivered")
   assert.equal(recs.get(unconfKey).status, "uncertain")
+  const { synthetics } = attachSynthetic(k.ctx)
+  await visitHead(k, head)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.equal(synthetics.length, 0)
 })
 
 test("unavailable sessions (deleted, archived, switched, child, wrong location) are not retried", async (t) => {

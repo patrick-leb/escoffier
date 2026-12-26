@@ -3,6 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
 import { PROGRAM_SPACE, KNOWLEDGE_SPACE } from "../../src/host/constants.js"
+import { buildNotificationEvents, recordOrderOrigin } from "../../src/host/notifications.js"
 import {
   MAX_FANOUT_ITEMS,
   MAX_GATE_DECISIONS,
@@ -403,6 +404,39 @@ test("readConfinedStageManifest enforces confinement, size, JSON validity, and f
   } finally {
     sandbox.cleanup()
   }
+})
+
+test("restart immediately after stage submission retains the program origin", async t => {
+  const sandbox = makeTempSandbox()
+  let pass = await createTestPass(sandbox)
+  t.after(async () => {
+    await pass.close()
+    sandbox.cleanup()
+  })
+  const policy = makePolicy({ stations: [{ id: "api", root: sandbox.base }] })
+  const now = () => 1_000_000
+  await putProgram(pass, {
+    id: "restart", profile: "home", status: "running", currentStageIndex: 0, stageState: {},
+    stages: [{ id: "first", kind: "order", station: "api", brief: "Step 1" }],
+  })
+  await recordOrderOrigin({ pass, now, orderId: "program:restart", profile: "home", sessionID: "original" })
+  const interrupted = {
+    read: pass.read,
+    async apply(command) {
+      const result = await pass.apply(command)
+      assert.ok(result.ok)
+      if ((await pass.read()).orders.length) throw new Error("crash after submit")
+      return result
+    },
+  }
+  await assert.rejects(advancePrograms({ pass: interrupted, policy, now }), /crash after submit/)
+  await pass.close()
+  pass = await createTestPass(sandbox)
+  await finishOrderNodes(pass, "prg-restart-first")
+  await advancePrograms({ pass, policy, now: () => 3_000_000 })
+  const snap = await pass.read()
+  assert.equal(snap.orders.length, 1)
+  assert.deepEqual(buildNotificationEvents(snap, policy).map(e => [e.outcome, e.origin.sessionID]), [["done", "original"]])
 })
 
 test("advancePrograms executes order stage, handles pauseAfter, and handles failed orders", async () => {

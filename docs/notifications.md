@@ -69,7 +69,7 @@ Completed (`done`), failed and parked orders wake Head Chef for internal follow-
 - The `session.prompt` fallback lacks server-side `id` idempotency and synthetic labeling, and runs `prompt` hooks.
 - OpenCode does not start an agent when the target session has a staged revert.
 - `ctx.event.subscribe` is live-only, so delivery depends on the durable `notify` outbox drained by the HQ worker.
-- A deleted, archived, switched, child or wrong-root target is `unavailable`. Escoffier never guesses a replacement. A different validated Head can receive undelivered terminal notices. Pre-upgrade unavailable notices qualify only if created in the last 24 hours. Accepted messages are not replayed.
+- A deleted, archived, switched, child or wrong-root target is `unavailable`. Escoffier never guesses a replacement. A new validated Head visit can recover undelivered terminal notices, even in the same session after switching back to Head Chef. Pre-upgrade unavailable notices qualify only if created in the last 24 hours. Accepted messages are not replayed.
 
 ## Restart recovery, retries, and loop guards
 
