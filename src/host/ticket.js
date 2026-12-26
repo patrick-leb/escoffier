@@ -144,6 +144,8 @@ export async function reportTicket({ pass, policy, settings, order, task, node, 
     ...(pending ? { retryAt: at + 60_000 } : observation) }
   const data = {
     taskId: task.id, stationId, source, summary, ref: null, reportedAt: at,
+    // Opt in at verification, not on upgrade: never replay historical tickets.
+    ...(verified && !triage ? { notifyHead: true } : {}),
     earlyTerminal: verified && task.state === "leased",
     ...(triage ? { outcome, evidence: { source, observedState: "closed" } }
       : { ticket, outcome: verified ? state : `verification-${status}` }),

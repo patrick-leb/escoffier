@@ -376,7 +376,7 @@ test("recipient: 'supervisor' routes notifications to supervisor:<stationId>, ne
   assert.notEqual(supMsg.sessionID, head)
 })
 
-test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervisor notify -> 3 recovers -> one passive park (no approval or restart)", async (t) => {
+test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervisor notify -> 3 recovers -> one quiet park wake (no approval or restart)", async (t) => {
   const k = await setupKitchen(t, { limit: 1 })
   const head = await k.createHeadSession()
   await ensureSupervisorBinding({
@@ -459,7 +459,8 @@ test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervis
   }
   const notices = k.synthetics.filter(s => s.sessionID === head && s.metadata.kind === "recovery_parked")
   assert.equal(notices.length, 1)
-  assert.equal(notices[0].resume, false)
+  assert.equal(notices[0].resume, true)
+  assert.match(notices[0].text, /Do not interrupt the user or restart automatically/)
   assert.match(notices[0].text, /max_auto_recovers_exceeded/)
   await k.planAndDispatch({ id: "other", nodes: [
     { id: "n1", station: "demo", source: "direct:other:n1", after: [], brief: "Next" },

@@ -4,6 +4,7 @@ import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
 import { start } from "../../src/host/index.js"
+import { buildNotificationEvents, recordOrderOrigin } from "../../src/host/notifications.js"
 import { linkedIssue } from "../../src/host/ticket.js"
 import { formatNotificationText } from "../../src/host/notifications.js"
 import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
@@ -108,6 +109,34 @@ async function views(k, phase) {
   assert.equal(retry.ok, false)
   assert.equal(briefing.includes("Delivered since 1970-01-01T00:00:00.000Z: check:n"), phase === "resolved-without-change")
 }
+
+for (const resolved of [true, false]) test(`verified ticket, resolved=${resolved}: wakes Head once without prompting or replaying history`, async t => {
+  const k = await kitchen(t, { resolved })
+  const { id: sessionID } = await k.ctx.session.create({ agent: head.agent })
+  const notices = []
+  k.ctx.session.synthetic = async input => notices.push(input)
+  await recordOrderOrigin({ pass: k.pass, now: () => ++k.now, orderId: "check", sessionID, root: k.root, profile: "home" })
+  k.down = true
+  const pending = await k.report()
+  await k.worker.tick()
+  assert.equal(notices.length, 0)
+  k.down = false
+  k.now = pending.ticket.retryAt + 1
+  await k.worker.tick()
+  await k.worker.tick()
+  assert.equal(notices.length, 1)
+  assert.equal(notices[0].sessionID, sessionID)
+  assert.equal(notices[0].resume, true)
+  assert.match(notices[0].text, resolved ? /outcome: done/ : /outcome: parked/)
+  assert.match(notices[0].text, /Do not interrupt the user/)
+  assert.ok(!notices[0].text.includes(k.input.summary))
+  const snap = await k.pass.read()
+  const stale = await k.pass.apply({ type: "put", id: "late", now: ++k.now, space: "notify", key: "late", version: 0,
+    data: { status: "sending", kind: "ticket_refused", taskId } })
+  assert.equal(stale.code, "stale")
+  delete snap.records.find(r => r.space === "delivery").data.notifyHead
+  assert.deepEqual(buildNotificationEvents(snap, { profile: "home" }), [])
+})
 
 for (const resolved of [true, false]) test(`verified ticket, resolved=${resolved}: quiet, visible and frees the slot`, async t => {
   const k = await kitchen(t, { resolved, source: resolved ? build : tracker })

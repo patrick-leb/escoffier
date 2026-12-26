@@ -387,6 +387,8 @@ test("an admin order creates a milestone and seven issues while every worktree s
 
 test("Head Chef's session is notified when an admin order ends", async (t) => {
   const k = await kitchen(t)
+  const notices = []
+  k.ctx.session.synthetic = async input => notices.push(input)
   const session = await k.ctx.session.create({ title: "head", location: { directory: k.repo } })
   await k.ctx.session.switchAgent({ sessionID: session.id, agent: "head-chef" })
   const head = { agent: "head-chef", sessionID: session.id }
@@ -398,6 +400,8 @@ test("Head Chef's session is notified when an admin order ends", async (t) => {
   await k.worker.tick()
   const notify = (await k.pass.read()).records.filter((r) => r.space === "notify")
   assert.deepEqual(notify.map((r) => [r.data.status, r.data.mode, r.data.outcome, r.data.orderComplete]), [["delivered", "admin", "done", true]])
+  assert.deepEqual(notices.map(n => [n.sessionID, n.resume]), [[session.id, true]])
+  assert.match(notices[0].text, /Do not interrupt the user/)
 })
 
 test("sending the same operations again never creates anything twice", async (t) => {

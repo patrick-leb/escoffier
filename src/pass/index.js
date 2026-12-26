@@ -209,8 +209,23 @@ function put(db, {space, key, version, data, now, rev}) {
   // A slow session lookup must not revive an old nudge or correction after
   // verification. Saving a checkout remains independent of ticket status.
   if (space === "notify" && data?.status === "sending" && data.taskId && !isSaveAssignment(data)) {
+    if (data.headVersion != null) {
+      const head = db.prepare("SELECT version FROM records WHERE space='head' AND key='current'").get()
+      if ((head?.version ?? 0) !== data.headVersion) return fail("stale")
+    }
     const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(data.taskId)
-    if (row && ticketReported(JSON.parse(row.data))) return fail("stale")
+    const receipt = row && JSON.parse(row.data)
+    if (ticketReported(receipt)) {
+      // Only the terminal Head notice for this verified receipt may pass.
+      if (receipt.ticket.status !== "verified" || receipt.notifyHead !== true ||
+          data.source !== "projected" || data.recipient || data.kind !== "task_terminal" ||
+          data.outcome !== receipt.outcome || data.stationId !== receipt.stationId ||
+          key !== `order:${data.orderId}:node:${data.nodeId}:task:${data.taskId}:outcome:${data.outcome}`) return fail("stale")
+      const taskRow = db.prepare("SELECT body FROM tasks WHERE id=?").get(data.taskId)
+      const task = taskRow && decode(taskRow)
+      if (task?.kind !== "station" || task.state !== data.outcome ||
+          task.payload.orderId !== data.orderId || task.payload.nodeId !== data.nodeId) return fail("stale")
+    }
   }
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
@@ -352,12 +367,17 @@ function transition(db, c) {
   return saveTask(db, {...task, state: c.state, result: c.result, worker: null, until: null})
 }
 
+function backlogState(db, order) {
+  const job = backlogJob(order)
+  if (!job) return null
+  const row = db.prepare("SELECT data FROM records WHERE space='backlog' AND key=?").get(job)
+  return row && JSON.parse(row.data)
+}
+
 // Submission and both reopening paths must make the same decision inside SQLite.
-function conflictingHandoff(db, order, all) {
+function conflictingHandoff(db, order, all, latest = backlogState(db, order)) {
   const job = backlogJob(order)
   if (!job) return false
-  const row = db.prepare("SELECT data FROM records WHERE space='backlog' AND key=?").get(job)
-  const latest = row && JSON.parse(row.data)
   const activeOrders = Array.isArray(latest?.activeOrders) ? latest.activeOrders : []
   const otherPending = activeOrders.some(e => e?.state === "pending_submit" && e.orderId !== order.id) ||
     (latest?.state === "pending_submit" && latest.orderId !== order.id)
@@ -439,7 +459,8 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
 function execute(db, c) {
   switch (c.type) {
     case "submit": {
-      if (conflictingHandoff(db, c.order)) return fail("conflict")
+      const backlog = backlogState(db, c.order)
+      if (conflictingHandoff(db, c.order, undefined, backlog)) return fail("conflict")
       // A Sous Chef lookup can outlive the attempt that prompted it. Check
       // that attempt under the same write lock as the new order.
       if (c.ifTask) {
@@ -459,8 +480,14 @@ function execute(db, c) {
       const all = replaces.length ? orders(db) : []
       const error = replacementError(all, replaces)
       if (error) return {ok: false, ...error}
+      // Keep provenance after the scheduler releases the slot and rotates history.
+      const [node] = c.order.nodes
+      const scheduled = backlog?.stationId === node.station && Array.isArray(backlog.activeOrders) &&
+        backlog.activeOrders.some(e => e?.state === "pending_submit" && e.submitId === c.id &&
+          e.orderId === c.order.id && e.nodeId === node.id && e.source === node.source && e.handedOffAt === c.now)
       const order = {
         id: c.order.id,
+        ...(scheduled ? {backlogJobId: backlog.jobId} : {}),
         ...(replaces.length ? {replaces} : {}),
         createdAt: c.now,
         updatedAt: c.now,

@@ -238,7 +238,7 @@ test("replacement during asynchronous session validation fences notification sen
   assert.ok([...await k.notifyRecords()].every(([, data]) => data.status !== "sending"))
 })
 
-test("report-only done and failed deliver to exact originating session without raw summary", async (t) => {
+test("report-only done and failed follow the current Head without raw summary", async (t) => {
   const k = await setupKitchen(t)
   const headA = await k.createHeadSession({ title: "Head A" })
   const headB = await k.createHeadSession({ title: "Head B" })
@@ -284,7 +284,7 @@ test("report-only done and failed deliver to exact originating session without r
 
   const nDone = k.synthetics.find((s) => s.metadata.orderId === "rep-done")
   const nFail = k.synthetics.find((s) => s.metadata.orderId === "rep-fail")
-  assert.equal(nDone.sessionID, headA)
+  assert.equal(nDone.sessionID, headB)
   assert.equal(nFail.sessionID, headB)
 
   // Deterministic ^msg_ idempotency ID, queue delivery, description, resume, metadata
@@ -293,7 +293,7 @@ test("report-only done and failed deliver to exact originating session without r
     nDone.id,
     notificationMessageID({
       profile: "home",
-      sessionID: headA,
+      sessionID: headB,
       eventKey: "order:rep-done:node:n1:task:dispatch:rep-done:n1:outcome:done",
     }),
   )
@@ -379,6 +379,258 @@ async function finishDirectOrder(k, orderId, { sessionID, root = k.headRepo, pro
     result: { outcome: state },
   })
 }
+
+const visitHead = (k, sessionID) => k.invoke("pass_status", {}, { agent: HEAD_AGENT_ID, sessionID })
+
+for (const first of ["older", "newer"]) test(`a newer visit to current Head A beats competing B when ${first} validation finishes first`, async t => {
+  const k = await setupKitchen(t)
+  const a = await k.createHeadSession()
+  const b = await k.createHeadSession()
+  await visitHead(k, a)
+  const get = k.ctx.session.get
+  const gates = new Map([a, b].map(id => [id, { entered: Promise.withResolvers(), release: Promise.withResolvers() }]))
+  k.ctx.session.get = async input => {
+    const gate = gates.get(input.sessionID)
+    gate.entered.resolve()
+    await gate.release.promise
+    return get(input)
+  }
+  const older = visitHead(k, b)
+  await gates.get(b).entered.promise
+  const newer = visitHead(k, a)
+  await gates.get(a).entered.promise
+  const order = [[b, older], [a, newer]]
+  for (const [id, call] of first === "older" ? order : order.reverse()) {
+    gates.get(id).release.resolve()
+    await call
+  }
+  k.ctx.session.get = get
+  const binding = (await k.pass.read()).records.find(r => r.space === "head")
+  assert.equal(binding.data.sessionID, a)
+  assert.equal(binding.version, first === "older" ? 3 : 2)
+  await finishDirectOrder(k, "ordered", { sessionID: b })
+  await drainHeadNotifications(k)
+  assert.deepEqual(k.synthetics.map(s => s.sessionID), [a])
+})
+
+test("Head handoff survives restart, retries unavailable terminals, and leaves origin and decisions alone", async t => {
+  const k = await setupKitchen(t)
+  const a = await k.createHeadSession()
+  const b = await k.createHeadSession()
+  await visitHead(k, a)
+  await finishDirectOrder(k, "handoff", { sessionID: a, state: "failed" })
+  k.ctx.__test.sessions.get(a).time = { archived: k.now() }
+  assert.equal((await drainHeadNotifications(k)).unavailable, 1)
+  await visitHead(k, b)
+  delete k.ctx.__test.sessions.get(a).time
+  await k.pass.apply({
+    type: "put", id: "decision:keep", now: k.now(), space: "decision", key: "keep", version: 0,
+    data: { status: "pending", kind: "human_decision", origin: { sessionID: a, profile: "home", root: k.headRepo } },
+  })
+  await k.pass.close()
+  const pass = await openPass({ file: path.join(k.sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
+  try {
+    assert.equal((await drainHeadNotifications({ ...k, pass })).sent, 2)
+    assert.equal((await drainHeadNotifications({ ...k, pass })).sent, 0)
+    assert.equal(resolveOrderOrigin(await pass.read(), "handoff", "home").sessionID, a)
+    assert.equal(k.synthetics.find(s => s.metadata.kind === "human_decision").sessionID, a)
+    const terminal = k.synthetics.find(s => s.metadata.kind === "task_terminal")
+    assert.equal(terminal.sessionID, b)
+    assert.equal(terminal.resume, true)
+  } finally {
+    await pass.close()
+  }
+})
+
+test("a fresh Head visit recovers the same switched session without replaying accepted notices", async t => {
+  const k = await setupKitchen(t, {
+    syntheticHandler: async (input, { synthetics }) => {
+      if (input.metadata.orderId === "recover" && synthetics.length === 2) throw new Error("offline")
+    },
+  })
+  const sessionID = await k.createHeadSession()
+  await visitHead(k, sessionID)
+  await finishDirectOrder(k, "accepted", { sessionID })
+  await finishDirectOrder(k, "recover", { sessionID, state: "failed" })
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  k.clock.t += RETRY_DELAYS_MS[0]
+  await k.ctx.session.switchAgent({ sessionID, agent: "build" })
+  assert.equal((await drainHeadNotifications(k)).unavailable, 1)
+  await k.ctx.session.switchAgent({ sessionID, agent: HEAD_AGENT_ID })
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  await visitHead(k, sessionID)
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  await visitHead(k, sessionID)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.deepEqual(k.synthetics.map(s => s.metadata.orderId), ["accepted", "recover", "recover"])
+  assert.equal(k.synthetics[1].id, k.synthetics[2].id)
+  assert.equal(k.prompts.length, 0)
+})
+
+test("upgrade recovers recent unavailable terminals, not historical or already queued passive notices", async t => {
+  const k = await setupKitchen(t)
+  const a = await k.createHeadSession()
+  const b = await k.createHeadSession()
+  for (const id of ["old", "queued", "recent"]) {
+    await finishDirectOrder(k, id, { sessionID: a, state: "failed" })
+    const key = `order:${id}:node:n1:task:dispatch:${id}:n1:outcome:failed`
+    const data = {
+      source: "projected", eventKey: key, kind: "task_terminal", sessionID: a,
+      createdAt: k.now() - (id === "old" ? 48 * 60 * 60_000 : 0),
+      status: id === "queued" ? "delivered" : "unavailable",
+    }
+    assert.ok((await k.pass.apply({ type: "put", id: `legacy:${id}`, now: k.now(), space: NOTIFY_SPACE,
+      key, version: 0, data })).ok)
+    await k.worker.tick()
+  }
+  await visitHead(k, b)
+  await drainHeadNotifications(k)
+  assert.deepEqual(k.synthetics.map(s => [s.metadata.orderId, s.sessionID, s.resume]), [["recent", b, true]])
+})
+
+test("upgrade reopens only uncertain synthetic outcomes with a saved ID", async t => {
+  const k = await setupKitchen(t)
+  const sessionID = await k.createHeadSession()
+  for (const transport of ["prompt", "synthetic"]) {
+    await finishDirectOrder(k, transport, { sessionID })
+    const key = `order:${transport}:node:n1:task:dispatch:${transport}:n1:outcome:done`
+    const data = {
+      eventKey: key, sessionID, transport, createdAt: k.now(),
+      status: "uncertain", reason: "prompt_delivery_unconfirmed",
+      messageID: transport === "synthetic" ? "msg_saved" : null,
+    }
+    assert.ok((await k.pass.apply({ type: "put", id: `legacy:${transport}`, now: k.now(),
+      space: NOTIFY_SPACE, key, version: 0, data })).ok)
+  }
+  await drainHeadNotifications(k)
+  assert.deepEqual(k.synthetics.map(s => s.id), ["msg_saved"])
+  assert.equal(k.prompts.length, 0)
+})
+
+test("invalid callers cannot take over Head; a handoff during validation fences the old target", async t => {
+  const k = await setupKitchen(t)
+  const a = await k.createHeadSession()
+  const b = await k.createHeadSession()
+  await visitHead(k, a)
+  for (const options of [{ archived: true }, { parentID: a }, { directory: "/other" }, { agent: "build" },
+    { metadata: { escoffierProfile: "work" } }]) {
+    await visitHead(k, await k.createHeadSession(options))
+  }
+  const binding = (await k.pass.read()).records.find(r => r.space === "head")
+  assert.equal(binding.data.sessionID, a)
+  assert.equal(binding.version, 1)
+  await finishDirectOrder(k, "race", { sessionID: a })
+  const get = k.ctx.session.get
+  k.ctx.session.get = async input => {
+    if (input.sessionID === a) await visitHead(k, b)
+    return get(input)
+  }
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  await visitHead(k, a)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.deepEqual(k.synthetics.map(s => s.sessionID), [b])
+})
+
+test("a lost synthetic acknowledgement cannot duplicate an accepted notice across Head sessions", async t => {
+  const k = await setupKitchen(t)
+  const a = await k.createHeadSession()
+  const b = await k.createHeadSession()
+  await finishDirectOrder(k, "accepted", { sessionID: a })
+  const admit = k.ctx.session.synthetic
+  k.ctx.session.synthetic = async input => {
+    await admit(input)
+    throw new Error("lost acknowledgement")
+  }
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  k.ctx.session.synthetic = admit
+  await visitHead(k, b)
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  assert.equal(k.synthetics[0].id, k.synthetics[1].id)
+  assert.equal(k.ctx.__test.sessionHistory.get(a).length, 1)
+  assert.equal(k.ctx.__test.sessionHistory.get(b).length, 0)
+  assert.equal((await drainHeadNotifications(k)).failed, 0)
+})
+
+test("idle Head wakes once after restart between failure and delivery, even if the queue acknowledgement is lost", async t => {
+  const k = await setupKitchen(t)
+  const head = await k.createHeadSession()
+  await finishDirectOrder(k, "idle", { sessionID: head, state: "failed" })
+  await k.pass.close()
+  const file = path.join(k.sb.kitchenHome, "escoffier", "home", "pass.sqlite")
+  async function restartAndDrain() {
+    const pass = await openPass({ file, profile: "home" })
+    try {
+      return await drainHeadNotifications({ ...k, pass })
+    } finally {
+      await pass.close()
+    }
+  }
+  const admit = k.ctx.session.synthetic
+  k.ctx.session.synthetic = async input => {
+    await admit(input)
+    throw new Error("lost acknowledgement")
+  }
+  assert.equal((await restartAndDrain()).failed, 1)
+  const [notice] = k.synthetics
+  assert.equal(notice.sessionID, head)
+  assert.equal(notice.resume, true)
+  assert.equal(notice.delivery, "queue")
+  assert.match(notice.text, /Do not interrupt the user/)
+  k.ctx.session.synthetic = admit
+  k.clock.t += RETRY_DELAYS_MS[0]
+  assert.equal((await restartAndDrain()).sent, 1)
+  assert.equal((await restartAndDrain()).sent, 0)
+  assert.deepEqual(k.synthetics.map(s => s.id), [notice.id, notice.id])
+  assert.equal(k.ctx.__test.sessionHistory.get(head).length, 1)
+  assert.equal(k.prompts.length, 0)
+})
+
+test("terminal notices retry transient session lookup errors before sending", async t => {
+  const k = await setupKitchen(t)
+  await finishDirectOrder(k, "lookup", { sessionID: await k.createHeadSession() })
+  const get = k.ctx.session.get
+  k.ctx.session.get = async () => { throw new Error("service starting") }
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  k.ctx.session.get = get
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  k.clock.t += RETRY_DELAYS_MS[0]
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  assert.equal(k.synthetics.length, 1)
+})
+
+for (const state of ["done", "failed"]) test(`${state} waits for synthetic support and retries transient errors without prompting`, async t => {
+  const k = await setupKitchen(t, { withSynthetic: false })
+  await finishDirectOrder(k, "quiet", { sessionID: await k.createHeadSession(), state })
+  await drainHeadNotifications(k)
+  assert.equal(k.prompts.length, 0)
+  const { synthetics } = attachSynthetic(k.ctx, {
+    handler: async () => {
+      if (synthetics.length === 1) throw new Error("temporary network error")
+    },
+  })
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  k.clock.t += RETRY_DELAYS_MS[0]
+  const send = k.ctx.session.synthetic
+  delete k.ctx.session.synthetic
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  const pending = (await k.notifyRecords()).get(synthetics[0].metadata.escoffierNotificationId)
+  assert.equal(pending.reason, "session_transport_unavailable")
+  assert.equal(pending.messageID, synthetics[0].id)
+  assert.equal(pending.attempts, 1)
+  const nextHead = await k.createHeadSession()
+  await visitHead(k, nextHead)
+  k.ctx.session.synthetic = send
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.equal(synthetics.length, 2)
+  assert.equal(synthetics[1].sessionID, nextHead)
+  assert.equal(synthetics[0].id, synthetics[1].id)
+  assert.equal(synthetics[1].resume, true)
+  assert.match(synthetics[1].text, /Follow up internally only\. Do not interrupt the user/)
+  assert.equal(k.prompts.length, 0)
+})
 
 test("build order emits claim-conflict, deduplicated delivery_not_verified blocker, and accurate multi-node orderComplete", async (t) => {
   let observed = {
@@ -702,13 +954,14 @@ test("prompt fallback delivers and checks session.context before retrying interr
   const k = await setupKitchen(t, { withSynthetic: false })
   const head = await k.createHeadSession()
 
-  // Normal prompt fallback delivery
-  await finishDirectOrder(k, "fb-ok", { sessionID: head })
+  // Non-terminal blockers still support prompt fallback.
+  await recordOrderOrigin({ ...k, orderId: "fb-ok", sessionID: head, profile: "home", root: k.headRepo })
+  await enqueueNotifyEvent({ ...k, orderId: "fb-ok", eventKey: "fb-blocked", kind: "node_blocked" })
   await k.worker.tick()
   const sentPrompt = k.prompts.find((p) => p.sessionID === head && p.metadata.orderId === "fb-ok")
   assert.ok(sentPrompt)
   assert.equal(sentPrompt.delivery, "queue")
-  assert.equal((await k.notifyRecords()).get("order:fb-ok:node:n1:task:dispatch:fb-ok:n1:outcome:done").status, "delivered")
+  assert.equal((await k.notifyRecords()).get("fb-blocked").status, "delivered")
 
   // Interrupted prompt `sending` WITH metadata already in session.context -> delivered without resending
   await finishDirectOrder(k, "fb-confirmed", { sessionID: head })
@@ -747,6 +1000,10 @@ test("prompt fallback delivers and checks session.context before retrying interr
   const recs = await k.notifyRecords()
   assert.equal(recs.get(confKey).status, "delivered")
   assert.equal(recs.get(unconfKey).status, "uncertain")
+  const { synthetics } = attachSynthetic(k.ctx)
+  await visitHead(k, head)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  assert.equal(synthetics.length, 0)
 })
 
 test("unavailable sessions (deleted, archived, switched, child, wrong location) are not retried", async (t) => {
@@ -1034,7 +1291,10 @@ test("interrupted synthetic downgraded to prompt-only host checks context and ne
   assert.equal(res.notifications.failed, 1)
   const recs = await k.notifyRecords()
   assert.equal(recs.get(confKey).status, "delivered")
-  assert.equal(recs.get(unconfKey).status, "uncertain")
+  assert.equal(recs.get(unconfKey).reason, "session_transport_unavailable")
+  const { synthetics } = attachSynthetic(k.ctx)
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  assert.deepEqual(synthetics.map(s => s.id), [recs.get(unconfKey).messageID])
 })
 
 test("stats.sent is not incremented when persisting delivered status fails CAS", async (t) => {

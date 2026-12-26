@@ -443,8 +443,8 @@ async function ensureHumanDecision({ pass, snap, key, data, ts }) {
   return res
 }
 
-async function saveProgramState({ pass, programId, version, nextData, ts }) {
-  const res = await pass.apply({
+async function saveProgramState({ pass, programId, version, nextData, ts, order }) {
+  const put = {
     type: "put",
     id: `prg-state:${programId}:v${version}:${digestObject({ status: nextData.status, idx: nextData.currentStageIndex, stageState: nextData.stageState })}`,
     now: ts,
@@ -452,8 +452,13 @@ async function saveProgramState({ pass, programId, version, nextData, ts }) {
     key: programId,
     version,
     data: nextData,
-  })
-  if (res.ok) return { ok: true, record: res.value }
+  }
+  // A submitted order must never be visible without its stage provenance.
+  const res = await pass.apply(order ? {
+    type: "batch", id: put.id, now: ts,
+    commands: [{ type: "submit", id: `submit:${order.id}`, now: ts, order }, put],
+  } : put)
+  if (res.ok) return { ok: true, record: order ? res.value[1] : res.value }
   return res
 }
 
@@ -470,31 +475,26 @@ async function advanceOrderLikeStage({ pass, snap, program, version, stage, node
   const existingOrder = snap.orders.find((o) => o.id === orderId)
 
   if (!existingOrder) {
-    const res = await pass.apply({
-      type: "submit",
-      id: `submit:${orderId}`,
-      now: ts,
-      order: { id: orderId, nodes },
-    })
-    if (!res.ok) {
-      const nextData = {
+    const saved = await saveProgramState({
+      pass, programId: program.id, version, ts, order: { id: orderId, nodes },
+      nextData: {
         ...program,
-        status: "failed",
-        error: `submit_${stage.id}_failed`,
+        status: "running",
         stageState: {
           ...program.stageState,
-          [stage.id]: { ...(program.stageState?.[stage.id] ?? {}), status: "failed", orderId, error: res.reason ?? res.code },
+          [stage.id]: { ...(program.stageState?.[stage.id] ?? {}), status: "running", orderId, startedAt: ts },
         },
         updatedAt: ts,
-      }
-      return { saved: await saveProgramState({ pass, programId: program.id, version, nextData, ts }), continueLoop: false }
-    }
+      },
+    })
+    if (saved.ok || saved.code === "stale") return { saved, continueLoop: false }
     const nextData = {
       ...program,
-      status: "running",
+      status: "failed",
+      error: `submit_${stage.id}_failed`,
       stageState: {
         ...program.stageState,
-        [stage.id]: { ...(program.stageState?.[stage.id] ?? {}), status: "running", orderId, startedAt: ts },
+        [stage.id]: { ...(program.stageState?.[stage.id] ?? {}), status: "failed", orderId, error: saved.reason ?? saved.code },
       },
       updatedAt: ts,
     }
