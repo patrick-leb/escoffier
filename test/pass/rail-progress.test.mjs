@@ -17,7 +17,7 @@ test("verified triage shows the closure evidence instead of a missing PR", () =>
   const shown = progress({ state: "done", build: false, outcome: "triaged", summary: "Already resolved" })
   assert.equal(marks(shown), "xxx")
   assert.equal(shown.steps.at(-1).text, "Issue closed without a build")
-  assert.equal(noted(shown), "Report: Already resolved")
+  assert.match(noted(shown), /closed without a build/)
 })
 
 test("every board state lands on the step it proves", () => {
@@ -38,7 +38,7 @@ test("every board state lands on the step it proves", () => {
 
   const unknown = progress({ board: { state: "BAKING\u0007 <b>" } })
   assert.equal(marks(unknown), "x>...")
-  assert.equal(noted(unknown), "The station says: BAKING <b>")
+  assert.equal(noted(unknown), null)
 })
 
 test("without a board only The Pass counts", () => {
@@ -52,24 +52,22 @@ test("without a board only The Pass counts", () => {
   assert.equal(noted(progress({ quiet: "no news for 3h" })), "no news for 3h")
 })
 
-test("a report order has its own short list and a preview of the report", () => {
+test("a report order has its own short list without exposing the report", () => {
   const report = { report: true, build: false }
   assert.equal(marks(progress({ ...report, state: "leased", started: false })), ">..")
   assert.equal(marks(progress(report)), "x>.")
   const done = progress({ ...report, state: "done", summary: "Cart is fine.\nNo edits." })
   assert.equal(marks(done), "xxx")
-  assert.equal(noted(done), "Report: Cart is fine. No edits.")
+  assert.equal(noted(done), "The cook delivered a report. Ask Head Chef for the details.")
 })
 
 test("stopped work says why, as short plain text", () => {
   const failed = progress({ state: "failed", board: { state: "CODING" }, summary: `No\u202e access\u0000 <img>${" word".repeat(4000)}` })
   assert.equal(marks(failed), "x!...")
-  assert.match(noted(failed), /^Failed\. Reason: No access <img> word/)
-  assert.match(noted(failed), /Head Chef has the full report\.$/)
-  assert.ok(noted(failed).length < 380)
-  assert.equal(noted(progress({ state: "failed" })), "Failed. No reason was recorded.")
-  assert.equal(noted(progress({ state: "cancelled", summary: "Wrong repo" })), "Cancelled. Reason: Wrong repo")
-  assert.match(noted(progress({ state: "uncertain", summary: "timeout" })), /check it before retrying\. Reason: timeout$/)
+  assert.equal(noted(failed), "The work stopped before it finished. Head Chef will review what went wrong.")
+  assert.equal(noted(progress({ state: "failed" })), noted(failed))
+  assert.match(noted(progress({ state: "cancelled", summary: "Wrong repo" })), /cancelled. No further work/)
+  assert.match(noted(progress({ state: "uncertain", summary: "timeout" })), /Head Chef will check before retrying/)
 })
 
 test("a cook's list replaces the fixed steps but never proves delivery", () => {
@@ -91,7 +89,7 @@ test("a cook's list replaces the fixed steps but never proves delivery", () => {
 test("merged work awaiting reconciliation stops without showing success or failure", () => {
   const p = progress({ outcome: "landed-reconciliation", summary: "Do not redo", pr: PR })
   assert.equal(marks(p), "xxx!.")
-  assert.match(noted(p), /Merged — reconciliation required.*Do not redo/)
+  assert.match(noted(p), /was merged. Head Chef will check the delivery record/)
 })
 
 test("cook steps are bounded plain text", () => {
@@ -161,7 +159,7 @@ test("a cancelled node is called cancelled, not failed", async () => {
   })
   assert.deepEqual([out.card.column, out.card.stage, out.card.blocked], ["served", "cancelled", false])
   assert.equal(out.card.nodes[0].state, "cancelled")
-  assert.equal(noted(out.card.nodes[0].progress), "Cancelled. Reason: Wrong repo")
+  assert.equal(noted(out.card.nodes[0].progress), "The work was cancelled. No further work is planned.")
 
   // Its slot is still waiting for cleanup.
   out = await board({ nodes: [node("n1", "failed", { held: true })], tasks: [task("dispatch:o:n1", "n1", "failed", cancelled)] })
@@ -184,15 +182,15 @@ test("a failed order says why and leaves Cooking once its slot is free", async (
   assert.deepEqual([held.card.column, held.card.stage], ["cooking", "failed"])
 
   const released = await failed(false, 5000 + 500 * HOUR)
-  assert.deepEqual([released.card.column, released.card.stage, released.card.blocked], ["orders", "failed, needs you", true])
+  assert.deepEqual([released.card.column, released.card.stage, released.card.blocked], ["orders", "failed", true])
   assert.deepEqual(released.counts, { orders: 1, cooking: 0, served: 0 })
   assert.equal(released.card.startedAt, null)
   assert.equal(released.stations[0]?.activeCount ?? 0, 0)
-  assert.equal(noted(released.card.nodes[0].progress), "Failed. Reason: Tests cannot run here")
+  assert.equal(noted(released.card.nodes[0].progress), "The work stopped before it finished. Head Chef will review what went wrong.")
 
   // Without a report, the reason on the task is used.
   const { card } = await board({ nodes: [node("n1", "failed")], tasks: [task("dispatch:o:n1", "n1", "failed", { reason: "station_gone" })] })
-  assert.equal(noted(card.nodes[0].progress), "Failed. Reason: station_gone")
+  assert.equal(noted(card.nodes[0].progress), "The station became unavailable. Head Chef will check where to resume.")
 })
 
 test("board changes and agent activity count as news", async () => {

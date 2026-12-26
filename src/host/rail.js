@@ -214,7 +214,10 @@ function sanitizeDecisions(raw) {
   if (!Array.isArray(raw) || raw.length > MAX_DECISIONS) return null
   const out = []
   for (const item of raw) {
-    if (!hasExactKeys(item, DECISION_KEYS)) return null
+    if (!isPlainObject(item)) return null
+    const { category, ...rest } = item
+    if (!hasExactKeys(rest, DECISION_KEYS)) return null
+    if (category !== undefined && !["security", "product-purpose", "uncategorized"].includes(category)) return null
     if (typeof item.id !== "string" || !SAFE_DECISION_ID_RE.test(item.id)) return null
     if (item.stationId !== null && (typeof item.stationId !== "string" || !isSafeId(item.stationId))) return null
     if (item.orderId !== null && (typeof item.orderId !== "string" || !isSafeId(item.orderId))) return null
@@ -246,6 +249,7 @@ function sanitizeDecisions(raw) {
       id: item.id,
       stationId: item.stationId,
       orderId: item.orderId,
+      ...(category !== undefined ? { category } : {}),
       question: sanitizeDecisionText(item.question, MAX_DECISION_QUESTION_LEN),
       options,
       createdAt: item.createdAt,

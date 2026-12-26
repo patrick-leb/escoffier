@@ -1,4 +1,5 @@
-import { lastReports, parkedAttempts, ticketIssue } from "../pass/failures.js"
+import { reasons } from "../gui/reasons.js"
+import { parkedAttempts, ticketIssue } from "../pass/failures.js"
 import { classifyNodeLane } from "./grouping.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { attemptKey, githubIssue, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
@@ -207,7 +208,8 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
       id,
       stationId,
       orderId,
-      question: prefix + sanitizePlainText(data.question ?? data.summary ?? data.reason, MAX_DECISION_QUESTION_LEN - prefix.length, "Decision needed"),
+      category: decisionCategory(data),
+      question: prefix + sanitizePlainText(data.question ?? data.summary, MAX_DECISION_QUESTION_LEN - prefix.length, "Decision needed"),
       options,
       createdAt,
       reason,
@@ -476,17 +478,11 @@ function nodeProgress(order, node, state, task, news, disposition) {
   const { admin = null, board = null, pr = null, issue = null, prState, landing, activity = null } = news.evidence?.get(id) ?? {}
   const label = state === "sent" ? runningLabel(lastNewsAt(order, node, news), news.asOf) : "running"
   const delivery = news.deliveries.get(id)
-  const result = task?.result
-  const recorded = result?.note ?? result?.summary ?? result?.reason
-  // The last report before a cancel is not the reason for it.
-  const summary = state === "cancelled" ? result?.note : delivery?.summary || recorded
-  const parked = !order.replacedBy && news.parked.get(id)
-  const lastReport = news.reports.get(id.split("#")[0]) ?? result?.summary
   const original = ticketIssue(delivery)
   const pinned = original && githubIssue({ forge: "github", repo: original.repo, issue: original.number ?? node.issue })
   if (disposition) {
     const link = githubIssue({ source: node.source }) ?? pinned ?? issue
-    const reason = sanitizePlainText(lastReport, 300, "No report recorded.")
+    const reason = reasons.get(disposition.phase === "parked" ? news.parked.get(id) : disposition.phase)
     return {
       claimed: false, title: sanitizePlainText(board?.title, 120, null), activity: null, pr,
       steps: [{ text: disposition.stage, status: disposition.phase === "resolved-without-change" ? "completed" : "pending", note: reason }],
@@ -502,7 +498,7 @@ function nodeProgress(order, node, state, task, news, disposition) {
     state,
     quiet: label === "running" ? null : label.slice("running, ".length),
     board,
-    summary: parked ? `Parked (${parked}). ${sanitizePlainText(lastReport, 400, "No report recorded.")}` : summary,
+    failure: task?.result?.reason,
     outcome: delivery?.outcome,
     pr,
     issue: pinned ?? issue,
@@ -551,7 +547,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
       phase: parked ? "parked" : pending ? "verifying" : "resolved-without-change",
       lane: node.held ? "cooking" : "served",
       stage: pending ? "unverified · checking GitHub" :
-        (parked ? `Parked (${parked})` : "resolved without change") + (node.held ? " · slot held" : ""),
+        (parked ? "Parked" : "resolved without change") + (node.held ? " · slot held" : ""),
       dismissed: false,
     } : null
     const holdReason = resolveNodeHoldReason(node, state, task, evidence?.get(id)?.board ?? null)
@@ -639,7 +635,7 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   } else if (hasFailed && nothingActive) {
     // Nobody cooks it any more, and unlike served work it must not expire unseen.
     column = "orders"
-    stage = "failed, needs you"
+    stage = "failed"
   } else if (nothingActive && projectedNodes.some(n => n.state === "parked")) {
     column = "served"
     stage = "parked"
@@ -1040,7 +1036,6 @@ export async function projectRail({
   // `evidence` holds what the host read outside The Pass, by task id. Without it there are no checklists.
   const news = {
     parked: parkedAttempts(records),
-    reports: lastReports(records),
     deliveries: indexRecords(records, "delivery"),
     reported: indexRecords(records, "progress"),
     dismissals: indexRecords(records, "dismissed"),

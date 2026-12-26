@@ -539,7 +539,7 @@ test("respects display settings, disables polling at autoRefreshSeconds=0, handl
     height: 700,
   })
   assert.ok(findByKey(errTree, "rail-error"))
-  assert.ok(collectText(errTree).includes("Pass unavailable"))
+  assert.ok(collectText(errTree).includes("Rail could not load the latest data. Try refreshing the board."))
 
   // Retry succeeds with display toggles off & autoRefreshSeconds = 0
   findByKey(errTree, "rail-error-retry").props.onPress({})
@@ -906,7 +906,7 @@ test("regression: failed initial and filtered requests show error + Retry (never
       if (input.query === "") {
         initialAttempts += 1
         if (initialAttempts === 1) {
-          return { ok: false, status: 503, error: "Initial pass down" }
+          return { ok: false, status: 503, error: "Initial pass down at /tmp/file.js:42 ses_technical" }
         }
         return {
           ok: true,
@@ -984,12 +984,14 @@ test("regression: failed initial and filtered requests show error + Retry (never
   const initSidebarErr = renderSidebar()
   assert.equal(findByKey(initSidebarErr, "rail-sidebar-loading"), null)
   assert.ok(findByKey(initSidebarErr, "rail-sidebar-error"))
-  assert.ok(collectText(initSidebarErr).includes("Initial pass down"))
+  assert.ok(collectText(initSidebarErr).includes("Rail could not load the latest data. Try refreshing the board."))
 
   const initPanelErr = renderPanel()
   assert.equal(findByKey(initPanelErr, "rail-loading"), null)
   assert.ok(findByKey(initPanelErr, "rail-error"))
-  assert.ok(collectText(initPanelErr).includes("Initial pass down"))
+  assert.ok(collectText(initPanelErr).includes("Rail could not load the latest data. Try refreshing the board."))
+
+  assert.doesNotMatch(collectText(initPanelErr).join(" "), /file.js|ses_technical/)
 
   // Retry from sidebar recovers and loads LIVE-ONLY-1
   findByKey(initSidebarErr, "rail-sidebar-retry").props.onPress({})
@@ -1003,13 +1005,13 @@ test("regression: failed initial and filtered requests show error + Retry (never
   const searchSidebarErr = renderSidebar()
   assert.equal(findByKey(searchSidebarErr, "rail-sidebar-loading"), null)
   assert.ok(findByKey(searchSidebarErr, "rail-sidebar-error"))
-  assert.ok(collectText(searchSidebarErr).includes("Search timeout"))
+  assert.ok(collectText(searchSidebarErr).includes("Rail could not load the latest data. Try refreshing the board."))
   assert.equal(collectText(searchSidebarErr).includes("Updating rail…"), false)
 
   const searchPanelErr = renderPanel()
   assert.equal(findByKey(searchPanelErr, "rail-loading"), null)
   assert.ok(findByKey(searchPanelErr, "rail-error"))
-  assert.ok(collectText(searchPanelErr).includes("Search timeout"))
+  assert.ok(collectText(searchPanelErr).includes("Rail could not load the latest data. Try refreshing the board."))
   assert.equal(collectText(searchPanelErr).includes("LIVE-ONLY-1"), false)
 
   // Retry from panel recovers and shows NEEDLE-99
@@ -1697,7 +1699,7 @@ test("regression: unwraps { output } RPC envelope for valid snapshots and surfac
     height: 700,
   })
   assert.ok(findByKey(invalidTree, "rail-error"))
-  assert.ok(collectText(invalidTree).includes("Snapshot missing valid asOf timestamp"))
+  assert.ok(collectText(invalidTree).includes("Rail could not load the latest data. Try refreshing the board."))
 
   host.dispose()
 })

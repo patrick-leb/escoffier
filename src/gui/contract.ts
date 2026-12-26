@@ -1,3 +1,5 @@
+import { progressNote, reasons, safeFact } from "./reasons.js"
+
 export const RAIL_RPC_ID = "escoffier.rail"
 export const RAIL_RPC_METHOD = "snapshot"
 export const RAIL_PAGE_SIZE = 60
@@ -123,6 +125,7 @@ export interface RailDecision {
   stationId: string | null
   orderId: string | null
   question: string
+  personal: boolean
   options: RailDecisionOption[]
   createdAt: number | null
   reason: string | null
@@ -323,20 +326,10 @@ const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorizat
 const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
 const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
 const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
-const HOLD_REASON_LABELS: Record<string, string> = {
-  worktree_dirty: "Worktree dirty",
-  dirty: "Worktree dirty",
-  sensitive_path: "Sensitive path",
-  external_pr_open: "External PR open",
-  pr_open: "External PR open",
-  waiting_recovery: "Waiting recovery",
-  unverified_release: "Release unverified",
-  slot_held: "Slot held",
-  escalated: "Escalated",
-  uncertain: "Waiting recovery",
-  head_not_pushed: "Commits not pushed",
-  redacted_reason: "Hold reason redacted",
-}
+const HOLD_REASON_LABELS = new Map([
+  ["dirty", "worktree_dirty"], ["pr_open", "external_pr_open"],
+  ["dirty_sensitive_file", "sensitive_path"], ["sensitive_ignored_file", "sensitive_path"],
+])
 
 function isSecretLike(value: string): boolean {
   SECRET_TOKEN_RE.lastIndex = 0
@@ -367,7 +360,7 @@ function normalizeHoldReason(raw: unknown): string | undefined {
 
 export function formatHoldReason(reason: string | null | undefined): string {
   if (!reason) return ""
-  return HOLD_REASON_LABELS[reason] ?? reason.replaceAll("_", " ")
+  return reasons.get(HOLD_REASON_LABELS.get(reason) ?? reason) ?? reasons.get("held")
 }
 
 function normalizeSupervisor(raw: unknown): RailSupervisor | undefined {
@@ -415,11 +408,16 @@ function normalizeDecision(raw: unknown): RailDecision | null {
       })
     }
   }
+  // Older servers encode decisionCategory as a fixed prefix. Never infer it from prose.
+  const question = sanitizeDecisionText(raw.question, 400, "Decision needed")
+  const prefix = ["security", "product-purpose", "uncategorized"].find(category => question.startsWith(`[${category}] `))
+  const category = raw.category ?? prefix
   return {
     id,
     stationId,
     orderId,
-    question: sanitizeDecisionText(raw.question, 400, "Decision needed"),
+    question: prefix ? question.slice(prefix.length + 3) : question,
+    personal: category === "security" || category === "product-purpose",
     options,
     createdAt: asNullableNumber(raw.createdAt),
     reason: asSafeCode(raw.reason),
@@ -601,12 +599,12 @@ function normalizePrState(raw: unknown): RailPrState | undefined {
 }
 
 /** Null when the server sent none (an older one) or sent something else than a checklist. */
-function normalizeProgress(raw: unknown): RailProgress | null {
+function normalizeProgress(raw: unknown, state: string, phase?: string): RailProgress | null {
   if (!isRecord(raw) || !Array.isArray(raw.steps)) return null
   const steps = raw.steps.filter(isRecord).map((s) => ({
-    text: asString(s.text),
+    text: phase === "parked" ? "Parked" : asString(s.text),
     status: RAIL_STEP_STATUSES.find((known) => known === s.status) ?? "pending",
-    note: asString(s.note) || null,
+    note: progressNote(s.note, s.status, state, phase),
   }))
   if (steps.length === 0) return null
   const pr = isRecord(raw.pr) ? raw.pr : null
@@ -617,8 +615,8 @@ function normalizeProgress(raw: unknown): RailProgress | null {
   return {
     claimed: asBoolean(raw.claimed, false),
     steps,
-    facts: Array.isArray(raw.facts) ? raw.facts.filter((f): f is string => typeof f === "string") : [],
-    title: asString(raw.title) || null,
+    facts: Array.isArray(raw.facts) ? raw.facts.filter(safeFact) : [],
+    title: sanitizeDecisionText(raw.title, 120) || null,
     pr: pr && typeof pr.number === "number" ? { number: pr.number, url: PR_URL_RE.test(url) ? url : null } : null,
     ...(prState ? { prState } : {}),
     links: (Array.isArray(raw.links) ? raw.links : [])
@@ -636,6 +634,13 @@ function normalizeProgress(raw: unknown): RailProgress | null {
   }
 }
 
+function displayStage(stage: string, phase?: string) {
+  if (phase === "parked" || stage.startsWith("Parked (")) return "Parked"
+  if (stage === "failed, needs you") return "failed"
+  if (stage === "escalated, needs you") return "escalated"
+  return stage
+}
+
 function normalizeNode(raw: unknown): RailNode | null {
   if (!isRecord(raw)) return null
   const id = asString(raw.id).trim()
@@ -651,11 +656,11 @@ function normalizeNode(raw: unknown): RailNode | null {
     id,
     station: asString(raw.station, "unknown"),
     state: asString(raw.state, "unknown"),
-    progress: normalizeProgress(raw.progress),
+    progress: normalizeProgress(raw.progress, asString(raw.state), phase),
     ...(holdReason !== undefined ? { holdReason } : {}),
     ...(VALID_COLUMNS.has(lane) ? { lane: lane as RailColumn } : {}),
     ...(phase !== undefined ? { phase } : {}),
-    ...(nodeStage !== undefined ? { nodeStage } : {}),
+    ...(nodeStage !== undefined ? { nodeStage: displayStage(nodeStage, phase) } : {}),
     ...(dependsOn !== undefined ? { dependsOn } : {}),
     ...(waitingOn !== undefined ? { waitingOn } : {}),
     ...(dismissed !== undefined ? { dismissed } : {}),
@@ -682,7 +687,7 @@ function normalizeCard(raw: unknown): RailCard | null {
   return {
     id,
     column: column as RailColumn,
-    stage: asString(raw.stage, column),
+    stage: displayStage(asString(raw.stage, column)),
     ...(typeof raw.replacedBy === "string" ? { replacedBy: raw.replacedBy } : {}),
     stations,
     agent,
@@ -1345,7 +1350,7 @@ export function classifyNodeLane(input: {
     return { lane: "served", phase: "cancelled", stage: "cancelled", blocked: false, activeVerified: false, dismissed: false }
   }
   if (state === "failed" || state === "uncertain" || board === "ESCALATED") {
-    const stage = board === "ESCALATED" ? "escalated, needs you" : state === "uncertain" ? "uncertain" : "failed, needs you"
+    const stage = board === "ESCALATED" ? "escalated" : state === "uncertain" ? "uncertain" : "failed"
     return { lane: "orders", phase: "blocked", stage, blocked: true, activeVerified: false, dismissed: false }
   }
   if (needsApproval) {

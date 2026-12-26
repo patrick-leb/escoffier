@@ -434,7 +434,7 @@ test("dismiss hides a failed order, keeps it in History, and a new failure shows
   await k.order("o1", "direct", ["n2"])
   assert.equal((await k.recover("dismiss")).reason, "cannot_dismiss_waiting_node")
   await fail("dispatch:o1:n1")
-  const shown = [["o1", "orders", "failed, needs you", true]]
+  const shown = [["o1", "orders", "failed", true]]
   assert.deepEqual((await k.state()).node, ["failed", false])
   assert.deepEqual(await board(), shown)
   assert.match(service.briefing(await k.pass.read(), k.now()), /Blocked .*o1:n1, o1:n2/)

@@ -104,15 +104,21 @@ const DECISION_OPTION_SCHEMA = {
 const DECISIONS_SCHEMA = {
   type: "array",
   maxItems: 50,
-  items: closed({
-    id: { type: "string", maxLength: 128 },
-    stationId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-    orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-    question: { type: "string", maxLength: 400 },
-    options: { type: "array", maxItems: 8, items: DECISION_OPTION_SCHEMA },
-    createdAt: NULLABLE_NUMBER,
-    reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
-  }),
+  items: {
+    type: "object",
+    required: ["id", "stationId", "orderId", "question", "options", "createdAt", "reason"],
+    additionalProperties: false,
+    properties: {
+      category: { type: "string", enum: ["security", "product-purpose", "uncategorized"] },
+      id: { type: "string", maxLength: 128 },
+      stationId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+      orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+      question: { type: "string", maxLength: 400 },
+      options: { type: "array", maxItems: 8, items: DECISION_OPTION_SCHEMA },
+      createdAt: NULLABLE_NUMBER,
+      reason: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
+    },
+  },
 }
 
 const PROGRAMS_SCHEMA = {

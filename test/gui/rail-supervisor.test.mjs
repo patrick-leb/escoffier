@@ -236,6 +236,7 @@ test("projection: extracts supervisor state, knowledgePending count, open human_
           profile: "home",
           stationId: "core",
           orderId: "ord-held",
+          category: "security",
           question: "Worktree has uncommitted changes. Use glpat-1234567890abcdef password=hunter2 at /Users/alice/secret.env? " + "x".repeat(450),
           options: [
             { id: "save", label: "Save & clean" },
@@ -370,6 +371,7 @@ test("projection: extracts supervisor state, knowledgePending count, open human_
     ["dec-kitchen-wide", "dec-open-1"],
   )
   const d1 = snap.decisions.find((d) => d.id === "dec-open-1")
+  assert.equal(d1.category, "security")
   assert.equal(d1.stationId, "core")
   assert.equal(d1.orderId, "ord-held")
   assert.equal(d1.reason, "worktree_dirty")
@@ -418,6 +420,7 @@ test("RPC schema and sanitizeSnapshotOutput accept optional observability fields
           id: "dec-1",
           stationId: "core",
           orderId: "ORD-1",
+          category: "product-purpose",
           question: "Merge PR?",
           options: [{ id: "yes", label: "Yes" }],
           createdAt: 1_700_000_000_000,
@@ -465,6 +468,10 @@ test("RPC schema and sanitizeSnapshotOutput accept optional observability fields
   })
   assert.equal(valid.ok, true)
   assert.equal(valid.value.decisions.length, 1)
+  assert.equal(valid.value.decisions[0].category, "product-purpose")
+  assert.equal(sanitizeSnapshotOutput({
+    ...valid.value, decisions: [{ ...valid.value.decisions[0], category: "operational" }],
+  }).ok, false)
   assert.equal(valid.value.cards[0].holdReason, "worktree_dirty")
   assert.equal(valid.value.stations[0].supervisor.knowledgePending, 1)
 
@@ -754,7 +761,7 @@ test("Desktop GUI: renders calm supervisor status, knowledgePending, open decisi
     height: 700,
   })
   const boardText = collectText(boardTree).join(" | ")
-  assert.match(boardText, /Worktree dirty/i)
+  assert.match(boardText, /workspace has unsaved changes/i)
   assert.match(boardText, /Keep uncommitted edits\?/)
   assert.match(boardText, /Pause overnight intake\?/)
   assert.match(boardText, /ORD-HELD/)
@@ -796,7 +803,9 @@ test("Desktop GUI: renders calm supervisor status, knowledgePending, open decisi
   const coreText = collectText(coreCard).join(" | ")
   assert.match(coreText, /degraded/i)
   assert.match(coreText, /3.*knowledge/i)
-  assert.match(coreText, /rate_limited/)
+  assert.match(coreText, /Head Chef will check the station/)
+  assert.doesNotMatch(coreText, /rate_limited/)
+  assert.ok(findAll(coreCard, n => n.type === "text").every(n => n.props.selectable))
   const quietText = collectText(quietCard).join(" | ")
   assert.match(quietText, /Supervisor: idle/i)
   assert.doesNotMatch(quietText, /error|warning|degraded|knowledge|0k tok/i)
@@ -849,7 +858,7 @@ test("GUI and TUI contract normalizers handle optional supervisor, decisions, an
   assert.equal(guiMinimal.ok, true)
   assert.equal(guiMinimal.snapshot.decisions, null)
   assert.equal(isSupervisorAttentionNeeded(null), false)
-  assert.equal(formatHoldReason("worktree_dirty"), "Worktree dirty")
+  assert.match(formatHoldReason("worktree_dirty"), /workspace has unsaved changes/)
   assert.equal(formatTuiHoldReason("external_pr_open"), "External PR open")
 
   const raw = makeBaseGuiSnapshot({

@@ -453,7 +453,8 @@ test("a partial failure blocks done, stays readable, and a retry of the order fi
   const words = JSON.stringify(progress)
   assert.match(words, /Admin order: no code changes/)
   assert.match(words, /1 created, 3 failed/)
-  assert.match(words, /Failed: Step 2 \(github_422:title_invalid\)/)
+  assert.match(words, /Head Chef will check the affected items/)
+  assert.doesNotMatch(words, /github_422:title_invalid/)
   assert.deepEqual(progress.links.map((l) => l.url), [`https://github.com/${REPO}/issues/1`, `https://github.com/${REPO}/issues/2`])
   assert.doesNotMatch(words, /merge|pull request|Writing the code|review/i)
 

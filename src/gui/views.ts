@@ -47,11 +47,14 @@ import type {
   StationFilter,
 } from "./store.ts"
 
-type TriageBucket = "needs_you" | "cooking" | "queued" | "served"
+const LOAD_FAILURE = "Rail could not load the latest data. Try refreshing the board."
 
-const TRIAGE_BUCKETS: readonly TriageBucket[] = ["needs_you", "cooking", "queued", "served"]
+type TriageBucket = "needs_you" | "handling" | "cooking" | "queued" | "served"
+
+const TRIAGE_BUCKETS: readonly TriageBucket[] = ["needs_you", "handling", "cooking", "queued", "served"]
 
 const TRIAGE_META: Record<TriageBucket, { title: string; titleColor: string }> = {
+  handling: { title: "Head Chef handling", titleColor: "text-weak" },
   needs_you: { title: "Needs You", titleColor: "status-danger" },
   cooking: { title: "Cooking", titleColor: "text-strong" },
   queued: { title: "Queued", titleColor: "text-weak" },
@@ -292,7 +295,7 @@ export function renderSidebarSummary(input: SidebarViewInput): any {
         },
         [
           ui.icon("circle-exclamation", { size: 13, color: "status-danger" }),
-          ui.text(state.error, { size: 11, color: "status-danger-strong", grow: 1, truncate: true }),
+          ui.text(LOAD_FAILURE, { size: 11, color: "status-danger-strong", grow: 1, truncate: true }),
           ui.button({
             key: "rail-sidebar-retry",
             text: "Retry",
@@ -572,6 +575,7 @@ export interface PanelViewInput {
   onDismissAutomationNotice?: () => void
   onOpenOrder?: (orderId: string) => void
   onOpenUrl: (url: string) => void
+  onCopyCard: (text: string) => void
   onSelectCompactColumn: (col: CompactColumnFilter) => void
   onPrevPage: () => void
   onNextPage: () => void
@@ -744,7 +748,7 @@ function renderStatusBanner(input: PanelViewInput): any {
   const message = !isLive
     ? "Server offline — showing last known snapshot."
     : state.error
-      ? `Refresh failed (${state.error}) — showing cached data.`
+      ? "Rail could not refresh. The last available data is still on screen."
       : "Snapshot may be stale."
 
   return ui.frame(
@@ -818,7 +822,7 @@ function renderPanelBody(
       [
         ui.icon("circle-exclamation", { size: 22, color: "status-danger" }),
         ui.text("Unable to load Escoffier Rail", TEXT_TITLE),
-        ui.text(state.error, { size: 12, color: "text-weak", textAlign: "center", maxW: 360 }),
+        ui.text(LOAD_FAILURE, { size: 12, color: "text-weak", textAlign: "center", maxW: 360 }),
         ui.button({
           key: "rail-error-retry",
           text: "Try again",
@@ -834,7 +838,7 @@ function renderPanelBody(
   const snapshot = matchingSnapshot
   if (!snapshot) return null
 
-  if (snapshot.cards.length === 0) {
+  if (snapshot.cards.length === 0 && !snapshot.decisions?.length) {
     const mode = deriveMode(state.query)
     return ui.col(
       { key: "rail-empty", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
@@ -876,9 +880,9 @@ function renderPanelBody(
 
   const mode = deriveMode(state.query)
   const flattened = flattenCardsToTaskItems(snapshot.cards)
-  const orders = groupTasksToOrders(snapshot.cards, flattened.items, flattened.orderSummaries, mode, settings)
+  const orders = groupTasksToOrders(snapshot.cards, flattened.items, flattened.orderSummaries, mode, settings, snapshot.decisions ?? [])
 
-  if (orders.length === 0) {
+  if (orders.length === 0 && !snapshot.decisions?.length) {
     return ui.col(
       { key: "rail-empty", w: "full", grow: 1, center: true, pad: 24, gap: 10 },
       [
@@ -902,6 +906,7 @@ function renderPanelBody(
 
   const byBucket: Record<TriageBucket, OrderViewModel[]> = {
     needs_you: [],
+    handling: [],
     cooking: [],
     queued: [],
     served: [],
@@ -912,6 +917,7 @@ function renderPanelBody(
 
   const orderedVisible = [
     ...byBucket.needs_you,
+    ...byBucket.handling,
     ...byBucket.cooking,
     ...byBucket.queued,
     ...byBucket.served,
@@ -929,7 +935,7 @@ function renderPanelBody(
   const listWidth = Math.max(240, Math.min(310, Math.round((width > 0 ? width : 780) * 0.37)))
 
   const listPane = renderTriageList(input, byBucket, selected, totalWorking, settings, isCompact ? undefined : listWidth, listDecisions)
-  const inspectorPane = selected ? renderInspector(input, selected, settings, isCompact, allDecisions) : null
+  const inspectorPane = selected ? renderInspector(cardInput(input, `detail:${selected.card.id}`), selected, settings, isCompact, allDecisions) : null
 
   if (isCompact) {
     if (state.compactDetailOpen && inspectorPane) {
@@ -957,14 +963,44 @@ function renderPanelBody(
   )
 }
 
-function classifyOrderBucket(card: RailCard, tasks: RailTaskItem[]): TriageBucket {
-  if (
-    card.blocked ||
-    card.needsApproval ||
-    tasks.some((t) => t.phase === "blocked" || t.phase === "awaiting-approval")
-  ) {
-    return "needs_you"
+// Memoize native text leaves, not snapshots: clocks and live activity can change
+// independently. Never register onDrag or menuTrigger over selectable text: the
+// host owns selection and emits press on click or keyboard activation.
+function cardInput(input: PanelViewInput, scope: string): PanelViewInput {
+  const { ui, view } = input
+  let index = 0
+  const text = (value: string, props: any = {}) => {
+    const key = `rail-text:${scope}:${index++}`
+    return view.Memo(key, JSON.stringify([value, props]), () =>
+      ui.text(value, { ...props, key: props.key ?? key, selectable: true, cursor: "text" }))
   }
+  // Badges and button labels do not support selection. Use native text in
+  // focusable rows for links and disclosures, keeping their accessible names.
+  const tones: Record<BadgeTone, string> = {
+    accent: "accent", warning: "status-warning", danger: "status-danger",
+    success: "status-success", neutral: "text-base", subtle: "text-weak",
+  }
+  return { ...input, ui: {
+    frame: ui.frame, col: ui.col, row: ui.row, icon: ui.icon, spacer: ui.spacer, loader: ui.loader, divider: ui.divider,
+    text,
+    badge: (p: any) => text(p.text, {
+      key: p.key, size: 11, weight: "medium", color: tones[p.variant as BadgeTone], mono: p.mono, wrap: true,
+    }),
+    button: ui.button,
+    action: (p: any) => ui.row({
+      key: p.key, role: p.icon === "outline-arrow-up-right" ? "link" : "button",
+      focusable: true, label: p.label ?? p.text, cursor: "pointer", align: "center", gap: 4, py: 3, onPress: p.onPress,
+    }, [
+      p.icon ? ui.icon(p.icon, { size: 12, color: "icon-weak" }) : null,
+      text(p.text, { size: 11, color: "accent", wrap: true }),
+    ]),
+  } }
+}
+
+function classifyOrderBucket(card: RailCard, tasks: RailTaskItem[], decisions: RailDecision[]): TriageBucket {
+  if (card.needsApproval || decisions.some(d => d.orderId === card.id && d.personal)) return "needs_you"
+  if (card.blocked || card.holdReason || tasks.some(t => t.blocked || t.phase === "awaiting-approval" || t.node.holdReason) ||
+      decisions.some(d => d.orderId === card.id)) return "handling"
   const hasCooking = card.column === "cooking" || tasks.some((t) => t.lane === "cooking")
   const hasMixedProgress =
     tasks.length > 1 &&
@@ -986,7 +1022,7 @@ function phaseDisplayLabel(phase: string, stage: string): string {
 
 function phaseTextColor(phase: string, lane: RailColumn): string {
   if (phase === "parked") return "text-weak"
-  if (phase === "blocked") return "status-danger"
+  if (phase === "blocked") return "text-weak"
   if (phase === "awaiting-approval" || phase === "ci-wait" || phase === "review-wait" || phase === "merge-wait") {
     return "status-warning"
   }
@@ -1042,6 +1078,7 @@ function groupTasksToOrders(
   orderSummaries: Map<string, RailOrderSummary>,
   mode: string,
   settings: RailSettings,
+  decisions: RailDecision[],
 ): OrderViewModel[] {
   const tasksByOrder = new Map<string, RailTaskItem[]>()
   for (const item of flattenedItems) {
@@ -1057,21 +1094,16 @@ function groupTasksToOrders(
     if (!tasks || tasks.length === 0) continue
     const summary = orderSummaries.get(card.id)
     if (!summary) continue
-    const bucket = classifyOrderBucket(card, tasks)
+    const bucket = classifyOrderBucket(card, tasks, decisions)
     const quietTask = tasks.find((t) => /^running, no news/i.test(t.state))
     const quietState =
       quietTask ? quietTask.state : /^running, no news/i.test(card.stage) ? card.stage : null
-    const singleTitle = tasks.length === 1 ? tasks[0].progress?.title : null
-    const stageLabel =
-      tasks.length === 1
-        ? phaseDisplayLabel(tasks[0].phase, tasks[0].stage)
-        : bucket === "needs_you"
-          ? card.stage
-          : bucket === "cooking"
-            ? "Running"
-            : bucket === "queued"
-              ? card.stage
-              : card.stage
+    const words = card.id.split(/[-_]+/).filter(Boolean).join(" ")
+    const title = tasks.find(t => t.blocked && t.progress?.title)?.progress?.title
+      ?? tasks.find(t => t.progress?.title)?.progress?.title
+      ?? (words.charAt(0).toUpperCase() + words.slice(1))
+    const stageLabel = tasks.length === 1 ? phaseDisplayLabel(tasks[0].phase, tasks[0].stage)
+      : bucket === "cooking" ? "Running" : card.stage
     const activeAgents = tasks.reduce((sum, t) => sum + (t.activeVerified ? t.activeCount : 0), 0)
 
     models.push({
@@ -1079,7 +1111,7 @@ function groupTasksToOrders(
       tasks,
       summary,
       bucket,
-      title: singleTitle || card.id,
+      title: title || card.id,
       listSubtitle: buildOrderListSubtitle(card, tasks, summary, bucket, quietState, settings),
       stageLabel,
       quietState,
@@ -1102,6 +1134,7 @@ function renderOrderStatusDot(ui: any, order: OrderViewModel, settings: RailSett
     }
     return ui.icon("circle-exclamation", { size: 12, color: "status-danger" })
   }
+  if (order.bucket === "handling") return ui.icon("clock", { size: 12, color: "icon-weak" })
   if (order.bucket === "cooking") {
     return ui.frame({ w: 7, h: 7, radius: 4, fill: "accent" })
   }
@@ -1160,7 +1193,6 @@ function renderOpenDecisionNotice(
   input?: PanelViewInput,
   links: { label: string; url: string }[] = [],
 ): any {
-  const reasonText = decision.reason ? formatHoldReason(decision.reason) : null
   const scopeParts: string[] = []
   if (keyPrefix !== "rail-order-decision") {
     if (decision.orderId) scopeParts.push(decision.orderId)
@@ -1181,7 +1213,7 @@ function renderOpenDecisionNotice(
       ? ui.row(
           { ...ROW_WRAP, w: "full", gap: 4 },
           links.map((link, i) =>
-            ui.button({
+            ui.action({
               key: `${keyPrefix}-${decision.id}-link-${i}`,
               text: link.label,
               icon: "outline-arrow-up-right",
@@ -1201,23 +1233,22 @@ function renderOpenDecisionNotice(
       py: 8,
       gap: 4,
       radius: 7,
-      fill: "status-warning-bg",
-      border: "status-warning",
+      fill: decision.personal ? "status-warning-bg" : "bg-weak",
+      border: decision.personal ? "status-warning" : "border-weak",
       borderWidth: 1,
       label: `Open decision ${decision.id}`,
     },
     [
       ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
-        ui.icon("warning", { size: 12, color: "status-warning" }),
-        ui.text("Decision needed", { size: 11, weight: "semibold", color: "text-strong" }),
-        reasonText ? ui.badge({ text: reasonText, variant: "warning" }) : null,
+        decision.personal ? ui.icon("warning", { size: 12, color: "status-warning" }) : null,
+        ui.text(decision.personal ? "Decision needed" : "Head Chef handling", { size: 11, weight: "semibold", color: "text-strong" }),
         ui.spacer(),
         scopeText ? ui.text(scopeText, { size: 11, mono: true, color: "text-weak" }) : null,
       ]),
       ui.text(decision.question, { size: 12, color: "text-strong", wrap: true }),
       ...optionRows,
       linkRow,
-      ui.text("Answer in Head Chef", { size: 11, color: "text-weaker" }),
+      decision.personal ? ui.text("Answer in Head Chef", { size: 11, color: "text-weaker" }) : null,
     ],
   )
 }
@@ -1231,7 +1262,7 @@ function renderTriageList(
   width: number | undefined,
   globalDecisions: RailDecision[] = [],
 ): any {
-  const { ui, view, nowMs } = input
+  const { ui, view, nowMs } = cardInput(input, "list")
   const sections: any[] = []
   const ordersById = new Map<string, OrderViewModel>()
   for (const bucket of TRIAGE_BUCKETS) {
@@ -1282,16 +1313,16 @@ function renderTriageList(
     ])
 
     const rows = bucketOrders.map((order) => {
+      const { ui } = cardInput(input, `order:${order.card.id}`)
       const isSelected = selected?.card.id === order.card.id
       const showApproval = settings.highlightApprovals && order.card.needsApproval
-      const isBlocked = order.card.blocked || order.tasks.some((t) => t.blocked)
       const elapsedSource =
         order.bucket === "cooking"
           ? (order.card.startedAt ?? order.card.updatedAt ?? order.card.createdAt)
           : (order.card.updatedAt ?? order.card.createdAt)
       const elapsedLabel = settings.showElapsedTime ? formatElapsed(elapsedSource, nowMs) : ""
-      const borderColor = showApproval ? "status-warning" : isBlocked ? "status-danger" : "border-weak"
-      const borderWidth = showApproval || isBlocked ? 1 : 0
+      const borderColor = showApproval ? "status-warning" : "border-weak"
+      const borderWidth = showApproval ? 1 : 0
       const orderLinks = order.bucket !== "served" ? collectOrderGitHubLinks(order.tasks) : []
 
       return ui.frame(
@@ -1309,7 +1340,10 @@ function renderTriageList(
           cursor: "pointer",
           focusable: true,
           label: `Inspect order ${order.card.id}`,
-          onPress: view.Handler(() => input.onSelectOrder?.(order.card.id)),
+          onPress: view.Handler((event: any) => {
+            if (event?.cancelled || (event?.kind && event.kind !== "press")) return
+            input.onSelectOrder?.(order.card.id)
+          }),
         },
         [
           ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -1318,7 +1352,7 @@ function renderTriageList(
               size: 12,
               weight: isSelected ? "semibold" : "medium",
               color: "text-strong",
-              truncate: true,
+              wrap: true,
               grow: 1,
             }),
             elapsedLabel
@@ -1330,6 +1364,8 @@ function renderTriageList(
                 })
               : null,
           ]),
+          order.title !== order.card.id
+            ? ui.text(order.card.id, { pl: 18, mono: true, size: 11, color: "text-weaker", wrap: true }) : null,
           ui.row({ w: "full", pl: 18 }, [
             ui.text(
               order.card.holdReason
@@ -1338,7 +1374,7 @@ function renderTriageList(
               {
                 size: 11,
                 color: order.quietState || order.card.holdReason ? "status-warning" : "text-weak",
-                truncate: true,
+                wrap: true,
                 grow: 1,
               },
             ),
@@ -1347,7 +1383,7 @@ function renderTriageList(
             ? ui.row(
                 { ...ROW_WRAP, w: "full", pl: 18, gap: 4 },
                 orderLinks.map((link, i) =>
-                  ui.button({
+                  ui.action({
                     key: `rail-row-link-${order.card.id}-${i}`,
                     text: link.label,
                     icon: "outline-arrow-up-right",
@@ -1398,7 +1434,7 @@ function renderPrControl(input: PanelViewInput, key: string, progress: RailProgr
   if (!pr) return null
   const label = formatPrStatusLabel(pr, progress.prState)
   if (pr.url) {
-    return ui.button({
+    return ui.action({
       key: `rail-pr-${key}`,
       text: label,
       icon: "outline-arrow-up-right",
@@ -1416,7 +1452,7 @@ function renderTaskMarker(ui: any, item: RailTaskItem): any {
     return ui.icon("circle-check", { size: 14, color: item.dismissed || item.phase === "replaced" ? "icon-weak" : "status-success" })
   }
   if (item.blocked) {
-    return ui.icon("circle-x", { size: 14, color: "status-danger" })
+    return ui.icon("clock", { size: 14, color: "icon-weak" })
   }
   if (item.lane === "cooking" || item.phase === "awaiting-pickup") {
     return ui.frame({ w: 8, h: 8, radius: 4, fill: "accent" })
@@ -1463,7 +1499,7 @@ function renderInspector(
     [
       ui.row({ w: "full", align: "start", gap: 8 }, [
         isCompact
-          ? ui.button({
+          ? ui.action({
               key: "rail-inspector-back",
               text: "Back",
               icon: "chevron-left",
@@ -1497,6 +1533,12 @@ function renderInspector(
           ? ui.badge({ text: order.quietState, variant: "warning" })
           : null,
       ]),
+      ui.button({
+        size: "small", variant: "outline",
+        key: `rail-copy-${card.id}`,
+        text: "Copy for Head Chef",
+        onPress: view.Handler(() => input.onCopyCard(`[Card: ${order.title} - ${card.id}]`)),
+      }),
       order.title !== card.id
         ? ui.text(card.id, { size: 11, color: "text-weaker", mono: true, wrap: true })
         : null,
@@ -1505,7 +1547,8 @@ function renderInspector(
 
   const bodyChildren: any[] = []
   const orderDecisions = decisions.filter((d) => d.orderId === card.id)
-  if (card.holdReason) {
+  const holdReason = card.holdReason ?? tasks.find(t => t.node.holdReason)?.node.holdReason
+  if (holdReason) {
     bodyChildren.push(
       ui.frame(
         {
@@ -1524,7 +1567,7 @@ function renderInspector(
         [
           ui.icon("warning", { size: 12, color: "status-warning" }),
           ui.text(
-            `Hold reason: ${formatHoldReason(card.holdReason)} · Read-only — ask Head Chef to inspect or recover.`,
+            formatHoldReason(holdReason),
             { size: 11, color: "text-strong", grow: 1, wrap: true },
           ),
         ],
@@ -1564,7 +1607,7 @@ function renderInspector(
           [
             renderPrControl(input, item.key, item.progress),
             ...nonAdminLinks.map((link, i) =>
-              ui.button({
+              ui.action({
                 key: `rail-link-${item.key}-${i}`,
                 text: link.label,
                 icon: "outline-arrow-up-right",
@@ -1586,7 +1629,7 @@ function renderInspector(
         ui.col({ key: `rail-links-${item.key}`, w: "full", gap: 4 }, [
           ui.text("Created on GitHub", { size: 12, weight: "semibold", color: "text-strong" }),
           ...item.progress.links.map((link, i) =>
-            ui.button({
+            ui.action({
               key: `rail-link-${item.key}-${i}`,
               text: link.label,
               icon: "outline-arrow-up-right",
@@ -1606,7 +1649,7 @@ function renderInspector(
         }))
       } else if (item.lane === "served") {
         bodyChildren.push(
-          ui.button({
+          ui.action({
             key: `rail-checklist-toggle-${item.key}`,
             text: `${expanded ? "Hide" : "Show"} recorded cook steps (${item.progress.steps.length})`,
             icon: expanded ? "chevron-down" : "chevron-right",
@@ -1723,7 +1766,7 @@ function renderInspector(
             ? ui.row(
                 { ...ROW_WRAP, w: "full", gap: 4 },
                 taskLinks.map((link, i) =>
-                  ui.button({
+                  ui.action({
                     key: `rail-link-${item.key}-${i}`,
                     text: link.label,
                     icon: "outline-arrow-up-right",
@@ -1868,7 +1911,7 @@ function renderChecklist(
 
   if (collapseDone) {
     rows.push(
-      ui.button({
+      ui.action({
         key: `rail-done-steps-toggle-${key}`,
         text: `${currentIdx} completed steps`,
         icon: "chevron-right",
@@ -1886,7 +1929,7 @@ function renderChecklist(
       if (!pendingToggleAdded) {
         pendingToggleAdded = true
         rows.push(
-          ui.button({
+          ui.action({
             key: `rail-pending-steps-toggle-${key}`,
             text: `${pendingAfterIndices.length - 2} more upcoming steps`,
             icon: "chevron-right",
@@ -1913,7 +1956,7 @@ function renderChecklist(
     ui.col({ w: "full", gap: 6, role: "list", label: "Progress" }, rows),
     ...(!opts.suppressLinks
       ? (progress.links ?? []).map((link, i) =>
-          ui.button({
+          ui.action({
             key: `rail-link-${key}-${i}`,
             text: link.label,
             icon: "outline-arrow-up-right",
@@ -1967,7 +2010,7 @@ function renderStationsBody(
         ui.icon("circle-exclamation", { size: 22, color: "status-danger" }),
         ui.text(!isLive ? "Server offline" : "Unable to load brigade stations", TEXT_TITLE),
         ui.text(
-          state.error || "Connect to your Escoffier server to view live station status.",
+          state.error ? LOAD_FAILURE : "Connect to your Escoffier server to view live station status.",
           { size: 12, color: "text-weak", textAlign: "center", maxW: 360 },
         ),
         ui.button({
@@ -2455,13 +2498,12 @@ function renderSupervisorLine(ui: any, stationId: string, supervisor: RailSuperv
   if (supervisor.lastError) {
     children.push(
       ui.badge({
-        text: supervisor.lastError,
+        text: "The supervisor reported a problem. Head Chef will check the station.",
         variant: "danger",
-        mono: true,
       }),
     )
   }
-  if (needsAttention) {
+  if (needsAttention && !supervisor.lastError) {
     children.push(ui.text("Check with Head Chef", { size: 11, color: "text-weaker" }))
   }
   return ui.row({ ...ROW_WRAP, key: `rail-station-supervisor-${stationId}`, w: "full", gap: 6 }, children)
@@ -2472,7 +2514,8 @@ function renderStationCard(
   station: RailStation,
   settings: RailSettings,
 ): any {
-  const { ui } = input
+  const card = cardInput(input, `station:${station.id}`)
+  const { ui } = card
   const meta = STATION_STATUS_META[station.status]
   const showApprovalHighlight = settings.highlightApprovals && station.needsApproval
   const borderColor = station.blocked
@@ -2575,7 +2618,7 @@ function renderStationCard(
           { key: `rail-station-active-${station.id}`, w: "full", gap: 6 },
           [
             ...station.active.map((assignment) =>
-              renderStationAssignment(input, station.id, assignment, settings),
+              renderStationAssignment(card, station.id, assignment, settings),
             ),
             extraActive > 0
               ? ui.text(`+${extraActive} more Pass reservations`, {
@@ -2877,7 +2920,7 @@ function renderAutomationsBody(
         ui.icon("circle-exclamation", { size: 22, color: "status-danger" }),
         ui.text(!isLive ? "Server offline" : "Unable to load automations", TEXT_TITLE),
         ui.text(
-          state.error || "Connect to your Escoffier server to view automation status.",
+          state.error ? LOAD_FAILURE : "Connect to your Escoffier server to view automation status.",
           { size: 12, color: "text-weak", textAlign: "center", maxW: 360 },
         ),
         ui.button({
@@ -3083,7 +3126,7 @@ function renderAutomationCard(
   auto: RailAutomation,
   isCompact: boolean,
 ): any {
-  const { ui, view, state } = input
+  const { ui, view, state } = cardInput(input, `automation:${auto.jobId}`)
   const status = deriveAutomationStatus(auto)
   const meta = AUTOMATION_STATUS_META[status]
   const expanded = Boolean(state?.expandedAutomations.has(auto.jobId))
@@ -3202,10 +3245,9 @@ function renderAutomationCard(
         },
         [
           ui.icon("refresh", { size: 12, color: "accent" }),
-          ui.text(`Active run lock: ${auto.lockState ?? "active"}`, {
+          ui.text("A run is already active. The next run will wait.", {
             size: 11,
             color: "text-strong",
-            mono: true,
             wrap: true,
           }),
         ],
@@ -3230,10 +3272,9 @@ function renderAutomationCard(
         },
         [
           ui.icon("circle-exclamation", { size: 12, color: "status-danger" }),
-          ui.text(`Last error: ${auto.lastError}`, {
+          ui.text("The last run had a problem. Head Chef will check it.", {
             size: 11,
             color: "status-danger-strong",
-            mono: true,
             wrap: true,
           }),
         ],
@@ -3244,7 +3285,7 @@ function renderAutomationCard(
   const linkItems: any[] = []
   if (auto.activeIssueUrl && isSafeGitHubIssueUrl(auto.activeIssueUrl)) {
     linkItems.push(
-      ui.button({
+      ui.action({
         key: `rail-automation-issue-${auto.jobId}`,
         text: auto.activeSource ?? "Open issue",
         icon: "outline-arrow-up-right",
@@ -3259,7 +3300,7 @@ function renderAutomationCard(
   }
   if (auto.activeOrderId) {
     linkItems.push(
-      ui.button({
+      ui.action({
         key: `rail-automation-order-${auto.jobId}`,
         text: `Order: ${auto.activeOrderId}`,
         icon: "checklist",
@@ -3307,7 +3348,7 @@ function renderAutomationCard(
         }),
     ui.spacer(),
     auto.history.length > 0
-      ? ui.button({
+      ? ui.action({
           key: `rail-automation-history-toggle-${auto.jobId}`,
           text: expanded ? `Hide history (${auto.history.length})` : `History (${auto.history.length})`,
           icon: expanded ? "chevron-down" : "chevron-right",
@@ -3365,7 +3406,9 @@ function renderAutomationCard(
                 }),
                 ui.badge({ text: entry.status, variant: nodeStateBadgeVariant(entry.status) }),
                 entry.reason
-                  ? ui.text(entry.reason, { size: 11, mono: true, color: "text-base" })
+                  ? ui.text(entry.status === "skipped"
+                    ? "This run was skipped. Head Chef can check the schedule."
+                    : "The schedule recorded a problem. Head Chef can check this run.", { size: 11, color: "text-base", wrap: true })
                   : null,
                 ui.spacer(),
                 ui.text(formatSkipBreakdown(entry.skips), { size: 11, color: "text-weaker" }),
@@ -3373,7 +3416,7 @@ function renderAutomationCard(
               entry.issueUrl && isSafeGitHubIssueUrl(entry.issueUrl) || entry.orderId
                 ? ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
                     entry.issueUrl && isSafeGitHubIssueUrl(entry.issueUrl)
-                      ? ui.button({
+                      ? ui.action({
                           key: `rail-automation-hist-issue-${auto.jobId}-${idx}`,
                           text: entry.issueNumber ? `Issue #${entry.issueNumber}` : "Open issue",
                           icon: "outline-arrow-up-right",
@@ -3383,7 +3426,7 @@ function renderAutomationCard(
                         })
                       : null,
                     entry.orderId
-                      ? ui.button({
+                      ? ui.action({
                           key: `rail-automation-hist-order-${auto.jobId}-${idx}`,
                           text: `Order: ${entry.orderId}`,
                           size: "small",

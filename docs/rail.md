@@ -36,7 +36,7 @@ The Rail groups cards into three columns—`orders`, `cooking` and `served`—wi
 
 | Column | Stages |
 |---|---|
-| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed, needs you`, `cancelled` (when later nodes were still waiting for the cancelled one) |
+| `orders` | `awaiting-approval`, `waiting for a cook`, `queued`, `failed`, `cancelled` (when later nodes were still waiting for the cancelled one) |
 | `cooking` | `failed`, `uncertain`, `awaiting-approval`, `held`, `running`, `leased`, `waiting for a cook`, `waiting`, `cancelled` (while its slot is still held) |
 | `served` | `parked`, `resolved without change`, `dismissed` (History only), `cancelled`, `served`, or `report delivered` when every node was report-only and no code changed (only when every node is `done` with no hold, no pending approval and no failure/uncertainty) |
 
@@ -56,7 +56,7 @@ Display options only control presentation of those fields: `showAgent` toggles t
 
 **Per-node task lanes and order grouping.** Each order node renders once in its own lane (`orders`, `cooking` or `served`) based strictly on its own state and evidence—never a sibling's state. A `sent` node without verified active session activity or CI/review/merge evidence stays in `orders` as `awaiting pickup` rather than claiming to cook. Each task card carries a deterministic, collision-free order badge (non-color symbol + label) and shared order progress (`done/total done`, adding `· N blocked` when blocked). Click an order badge (Desktop) or press `o` (Terminal) to isolate that order across lanes; clear the filter with **Clear filter** (Desktop) or `c` / `Esc` (Terminal).
 
-**Admin orders.** A node that changes [issues and milestones](tools.md#manage-issues-and-milestones) reads `admin · updating GitHub` while it works and `admin done` at the end. It shows three steps, **Picked up by a cook**, **Updating GitHub** and **Checked on GitHub**, never pull request or merge steps. Below them are the counts (created, updated, skipped, failed, withdrawn), the reason of each failed item, and links to the first 30 items. It does not count toward the station's active worktrees.
+**Admin orders.** A node that changes [issues and milestones](tools.md#manage-issues-and-milestones) reads `admin · updating GitHub` while it works and `admin done` at the end. It shows three steps, **Picked up by a cook**, **Updating GitHub** and **Checked on GitHub**, never pull request or merge steps. Below them are the counts (created, updated, skipped, failed, withdrawn), a summary of failed updates, and links to the first 30 items. It does not count toward the station's active worktrees.
 
 ## Progress checklist
 
@@ -66,9 +66,11 @@ Each started or stopped node shows its steps. Done steps are ticked, the current
 
 **Who is working.** While an agent really works on the order, the icon of the current step spins, with the number of agents and each agent's role and session title. This is read from OpenCode's session activity at each refresh, not from the stored state. Otherwise the icon is still, with **No agent working right now** or **Activity unknown**. It is unknown when the snapshot is stale, when OpenCode does not answer in time, or when several running orders share the station's session. Only the station's session and its direct helpers are counted. The Cooking header counts only **verified active** agents (`N working`) and never counts `sent` tasks without verified active activity. With reduced motion, the icon stays still and the step says “working”.
 
-**Why it stopped.** A failed, cancelled or uncertain node shows the reason at the step where it stopped: the start of the cook's report, or the recorded reason. A delivered report-only order shows the start of its report.
+**Why it stopped.** Rail explains outcomes with short, fixed sentences based on recorded events, not report excerpts. Ask Head Chef for the technical report. Desktop groups failures under **Head Chef handling**. **Needs You** is for a pending security or product-purpose decision or an approval reserved for you.
 
-**Text from agents that is now shown:** report excerpts (up to 300 characters), checklist steps, and the titles of board entries and helper sessions. It appears as plain text, without control characters and shortened. Ask Head Chef for a full report. `showAgent: false` hides the roles and session titles, but not the count. Pull request links are built from the station's registered repository, never copied from agent text. A self-managed GitLab shows the number without a link.
+**Select and copy on Desktop.** Drag across card or inspector text and use the normal Copy shortcut. Click a card to inspect it. **Copy for Head Chef** copies `[Card: Readable title - order-id]` to the clipboard. Paste it into the conversation you choose. Rail never changes a draft or sends a message.
+
+**Text from agents that is now shown:** checklist steps, and the titles of board entries and helper sessions. It appears as plain text, without control characters and shortened. Ask Head Chef for a full report. `showAgent: false` hides the roles and session titles, but not the count. Pull request links are built from the station's registered repository, never copied from agent text. A self-managed GitLab shows the number without a link.
 
 ## Live Stations
 
