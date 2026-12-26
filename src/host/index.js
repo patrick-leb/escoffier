@@ -9,6 +9,7 @@ import * as product from "../product/index.js"
 import { runAdminForge } from "./admin.js"
 import { registerAndVerifyAgents } from "./agents.js"
 import { registerCompactionModelTransform, registerPreCompactionHook } from "./compaction.js"
+import { STATION_AGENT_ID } from "./constants.js"
 import { handleCompactionEvent } from "./knowledge.js"
 import { loadAndIntersectPolicy, resolveKitchenHome, safeRealpath } from "./policy.js"
 import { bindProviders, subscribeSlack } from "./providers.js"
@@ -29,6 +30,37 @@ export {
   summarizeProgramPlan,
   validateProgramSpec,
 } from "./programs.js"
+
+const SUPERVISOR_BINDING_PREFIX = "supervisor:"
+
+/**
+ * Resolves a validated station ID from a binding record against `policy.stationsById`.
+ * Supports explicit `data.stationId`, `supervisor:<stationId>`, and per-order
+ * `<stationId>:<orderId>` / `<stationId>:<orderId>:<nodeId>` station bindings.
+ */
+export function resolveStationIdFromBinding(binding, policy) {
+  const stationsById = policy?.stationsById
+  if (!binding || !stationsById || typeof stationsById.has !== "function") {
+    return null
+  }
+  const explicitStationId = binding?.data?.stationId
+  if (typeof explicitStationId === "string" && stationsById.has(explicitStationId)) {
+    return explicitStationId
+  }
+  if (binding?.data?.agent === STATION_AGENT_ID && typeof binding.key === "string") {
+    let stationId = ""
+    if (binding.key.startsWith(SUPERVISOR_BINDING_PREFIX)) {
+      stationId = binding.key.slice(SUPERVISOR_BINDING_PREFIX.length)
+    } else {
+      const colon = binding.key.indexOf(":")
+      if (colon > 0) stationId = binding.key.slice(0, colon)
+    }
+    if (stationId && stationsById.has(stationId)) {
+      return stationId
+    }
+  }
+  return null
+}
 
 // Read-only by construction: the evidence reader refuses any command outside its allowlist.
 async function runForge(cmd, args) {
@@ -238,7 +270,11 @@ export async function start(ctx, deps = {}) {
       stationIdForSession: async (sessionID) => {
         const snap = await pass.read().catch(() => null)
         const binding = snap?.records?.find((r) => r.space === "binding" && r.data?.sessionID === sessionID)
-        return binding?.data?.stationId ?? null
+        const stationId = resolveStationIdFromBinding(binding, policy)
+        if (!stationId && binding?.data?.agent === STATION_AGENT_ID) {
+          void reportProblem({ pass, policy, kitchenHome, now, where: "pre-compaction", error: "unmapped_station_binding" })
+        }
+        return stationId
       },
       now,
       onError: (err) => { void reportProblem({ pass, policy, kitchenHome, now, where: "pre-compaction", error: err }) },
@@ -342,7 +378,7 @@ export async function start(ctx, deps = {}) {
             const binding = snap.records?.find((r) => r.space === "binding" && r.data?.sessionID === sid)
             if (!binding) continue
             if (ev?.type === "session.compaction.ended" || ev?.type === "session.compaction.failed") {
-              const stationId = binding.data?.stationId ?? null
+              const stationId = resolveStationIdFromBinding(binding, policy)
               if (stationId) {
                 try {
                   await handleCompactionEvent({

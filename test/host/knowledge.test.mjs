@@ -5,7 +5,9 @@ import path from "node:path"
 import test from "node:test"
 
 import { registerPreCompactionHook } from "../../src/host/compaction.js"
-import { HEAD_AGENT_ID, KNOWLEDGE_SPACE } from "../../src/host/constants.js"
+import { HEAD_AGENT_ID, KNOWLEDGE_SPACE, STATION_AGENT_ID, ABOYEUR_AGENT_ID } from "../../src/host/constants.js"
+import { resolveStationIdFromBinding, start } from "../../src/host/index.js"
+import { PROBLEM_SPACE } from "../../src/host/problems.js"
 import {
   MAX_KNOWLEDGE_BYTES,
   MAX_KNOWLEDGE_ENTRIES,
@@ -635,4 +637,281 @@ test("pass_knowledge tool supports list, correct, and forget with auth and stric
   assert.equal(forgotten.ok, true)
   const listedAfter = JSON.parse((await tool.execute({ action: "list", stationId: "alpha" }, headCtx)).content)
   assert.deepEqual(listedAfter.items.map((i) => i.id), ["k2"])
+})
+
+function writeHostFixture(base, stationId = "wayfarers-path") {
+  const kitchenHome = path.join(base, "kitchen-home")
+  const repoDir = path.join(base, "repo")
+  fs.mkdirSync(kitchenHome, { recursive: true, mode: 0o700 })
+  fs.mkdirSync(repoDir, { recursive: true })
+  const realRepo = fs.realpathSync(repoDir)
+  const manifestPath = path.join(realRepo, `.opencode/stations/${stationId}.json`)
+  fs.mkdirSync(path.dirname(manifestPath), { recursive: true })
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify(
+      {
+        stationId,
+        profile: "home",
+        repoRoot: realRepo,
+        maxConcurrentWorktrees: 1,
+        forge: { type: "github", repo: `example/${stationId}` },
+        intake: { provider: "github-issues" },
+      },
+      null,
+      2,
+    ),
+  )
+  const policyDir = path.join(kitchenHome, "escoffier", "home")
+  fs.mkdirSync(policyDir, { recursive: true, mode: 0o700 })
+  fs.writeFileSync(
+    path.join(policyDir, "policy.json"),
+    JSON.stringify(
+      {
+        version: 1,
+        profile: "home",
+        headRoot: realRepo,
+        mode: "observe",
+        memory: false,
+        locations: [
+          {
+            root: realRepo,
+            stations: [
+              {
+                id: stationId,
+                manifest: `.opencode/stations/${stationId}.json`,
+                forgeRepo: `example/${stationId}`,
+                jiraSite: null,
+                legacy: {},
+              },
+            ],
+          },
+        ],
+        jobs: [],
+        catalog: [],
+        jiraReadTools: [],
+        slack: { enabled: false, team: null, channels: [] },
+      },
+      null,
+      2,
+    ),
+    { mode: 0o600 },
+  )
+  return { kitchenHome, realRepo }
+}
+
+test("resolveStationIdFromBinding resolves per-order, parallel-node, and supervisor station bindings and rejects aboyeur/unregistered keys", () => {
+  const policy = { stationsById: new Map([["wayfarers-path", { id: "wayfarers-path" }]]) }
+
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "wayfarers-path:bl-123", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    "wayfarers-path",
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "wayfarers-path:o1:n1", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    "wayfarers-path",
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "supervisor:wayfarers-path", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    "wayfarers-path",
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "supervisor:wayfarers-path", data: { agent: STATION_AGENT_ID, stationId: "wayfarers-path" } },
+      policy,
+    ),
+    "wayfarers-path",
+  )
+  // Explicit valid stationId wins even if key differs
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "legacy:key", data: { agent: STATION_AGENT_ID, stationId: "wayfarers-path" } },
+      policy,
+    ),
+    "wayfarers-path",
+  )
+  // Aboyeur and unregistered stations must resolve to null
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "aboyeur:wayfarers-path", data: { agent: ABOYEUR_AGENT_ID } },
+      policy,
+    ),
+    null,
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "aboyeur:triage", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    null,
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "unknown-station:bl-123", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    null,
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "supervisor:unknown-station", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    null,
+  )
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "wayfarers-path", data: { agent: STATION_AGENT_ID } },
+      policy,
+    ),
+    null,
+  )
+  assert.equal(resolveStationIdFromBinding(null, policy), null)
+  assert.equal(
+    resolveStationIdFromBinding(
+      { key: "wayfarers-path:bl-123", data: { agent: STATION_AGENT_ID } },
+      null,
+    ),
+    null,
+  )
+})
+
+test("host start() pre-compaction hook resolves per-order station bindings without data.stationId and surfaces unmapped station bindings", async (t) => {
+  const sb = makeSandbox()
+  t.after(() => sb.cleanup())
+  const { kitchenHome, realRepo } = writeHostFixture(sb.dir, "wayfarers-path")
+  const pass = await openPass({ file: sb.dbPath, profile: "home" })
+  t.after(() => pass.close())
+
+  const nowMs = 1_700_000_000_000
+  const now = () => nowMs
+
+  const bindings = [
+    { key: "wayfarers-path:bl-123", sessionID: "sess-bl-123", agent: STATION_AGENT_ID },
+    { key: "wayfarers-path:o1:n1", sessionID: "sess-o1-n1", agent: STATION_AGENT_ID },
+    { key: "supervisor:wayfarers-path", sessionID: "sess-sup", agent: STATION_AGENT_ID },
+    { key: "aboyeur:triage", sessionID: "sess-aboyeur", agent: ABOYEUR_AGENT_ID },
+    { key: "ghost-station:bl-999", sessionID: "sess-ghost", agent: STATION_AGENT_ID },
+  ]
+  for (const b of bindings) {
+    const put = await pass.apply({
+      type: "put",
+      id: `seed-binding:${b.key}`,
+      now: nowMs,
+      space: "binding",
+      key: b.key,
+      version: 0,
+      data: {
+        key: b.key,
+        profile: "home",
+        root: realRepo,
+        agent: b.agent,
+        sessionID: b.sessionID,
+        status: "ready",
+        worker: "w1",
+        boundAt: nowMs,
+      },
+    })
+    assert.equal(put.ok, true)
+  }
+
+  let compactionHook = null
+  const agentStore = new Map()
+  const ctx = {
+    options: { profile: "home", mode: "observe" },
+    location: { directory: realRepo, project: { id: "p1", directory: realRepo, canonical: realRepo } },
+    agent: {
+      async list() { return { data: [...agentStore.values()] } },
+      async get({ agentID }) { return { data: agentStore.get(agentID) } },
+      async transform(cb) {
+        cb({
+          list: () => [...agentStore.values()],
+          get: (id) => agentStore.get(id),
+          default: () => {},
+          update: (id, fn) => {
+            const cur = agentStore.get(id) ?? { id, permissions: [] }
+            fn(cur)
+            agentStore.set(id, cur)
+          },
+          remove: (id) => agentStore.delete(id),
+        })
+        return { async dispose() {} }
+      },
+    },
+    tool: {
+      async transform() { return { async dispose() {} } },
+    },
+    session: {
+      async hook(name, cb) {
+        if (name === "compaction") compactionHook = cb
+        return { async dispose() {} }
+      },
+    },
+  }
+
+  const cleanup = await start(ctx, {
+    pass,
+    installedProfile: "home",
+    kitchenHome,
+    now,
+    disableEventLoop: true,
+    disableTimer: true,
+  })
+  t.after(() => cleanup())
+
+  assert.equal(typeof compactionHook, "function")
+
+  // 1. Per-order station binding (wayfarers-path:bl-123) without data.stationId
+  const input1 = { sessionID: "sess-bl-123", system: [], messages: [] }
+  await compactionHook(input1)
+  assert.equal(input1.system.length, 1)
+
+  // 2. Parallel-node station binding (wayfarers-path:o1:n1) without data.stationId
+  const input2 = { sessionID: "sess-o1-n1", system: [], messages: [] }
+  await compactionHook(input2)
+  assert.equal(input2.system.length, 1)
+
+  // 3. Supervisor binding (supervisor:wayfarers-path) without data.stationId
+  const input3 = { sessionID: "sess-sup", system: [], messages: [] }
+  await compactionHook(input3)
+  assert.equal(input3.system.length, 1)
+
+  // 4. Aboyeur binding must be ignored silently
+  const input4 = { sessionID: "sess-aboyeur", system: [], messages: [] }
+  await compactionHook(input4)
+  assert.equal(input4.system.length, 0)
+
+  // 5. Unregistered station binding must be ignored and reported as unmapped_station_binding
+  const input5 = { sessionID: "sess-ghost", system: [], messages: [] }
+  await compactionHook(input5)
+  assert.equal(input5.system.length, 0)
+
+  // Allow fire-and-forget reportProblem promise to settle
+  await new Promise((r) => setTimeout(r, 50))
+
+  const snap = await pass.read()
+  const knowledgeTasks = snap.tasks.filter((task) => task.kind === "knowledge")
+  assert.equal(knowledgeTasks.length, 3)
+  assert.deepEqual(
+    knowledgeTasks.map((task) => task.target),
+    ["wayfarers-path", "wayfarers-path", "wayfarers-path"],
+  )
+  assert.deepEqual(
+    knowledgeTasks.map((task) => task.payload.sessionID).sort(),
+    ["sess-bl-123", "sess-o1-n1", "sess-sup"],
+  )
+
+  const problemRecords = snap.records.filter(
+    (r) => r.space === PROBLEM_SPACE && r.data?.where === "pre-compaction" && r.data?.message === "unmapped_station_binding",
+  )
+  assert.equal(problemRecords.length, 1)
 })

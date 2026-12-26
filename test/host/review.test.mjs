@@ -119,6 +119,8 @@ test("a newer reviewer on another page revokes PASS; API errors fail closed", as
     ? { data: [last.child], cursor: { next: null } }
     : { data: [first.child], cursor: { next: "next" } }
   assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "internal-review-changes-requested")
+  last.final.content[0].text = "VERDICT: CHANGES_REQUESTED"
+  assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-full-head-required")
   last.child.outcome = "failed"
   assert.equal((await reviewerEvidence({ ...request, ctx })).reason, "review-not-completed")
   last.child.outcome = "succeeded"

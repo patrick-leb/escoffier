@@ -1,6 +1,6 @@
 import { linkedIssue } from "./ticket.js"
 import { REVIEW_FORMAT } from "./review.js"
-import { TERMINAL_OUTCOMES, ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isAdminSource, isBuildSource, isDirectSource, isPlainObject } from "./constants.js"
+import { TERMINAL_OUTCOMES, ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isAdminSource, isBuildSource, isDirectSource, isPlainObject, taskStateForOutcome } from "./constants.js"
 import { stationRules } from "./activation.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
@@ -429,7 +429,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
     `- Before you start, post your plan with pass_progress({ taskId: "${task.id}", steps: [{ text, status }] }): up to 12 short plain-English steps specific to this order, not generic phases.`,
     `- Send the whole list again whenever a step starts or finishes, batching pass_progress alongside other tool calls (such as subagent dispatch or pass_report) rather than spending standalone turns. Delegate codebase reads to line cooks so this session stays thin. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
-    `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.`,
+    `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.${reportOnly || admin || build ? "" : " Automated GitHub backlog handoffs may also report triaged before starting a build."}`,
     ...(issue ? [
       `- Exception to PR delivery for ${issue.url} only: if verified obsolete or already solved, post the concrete reason and close it with a reason. Report resolved-without-change. If information is missing, comment exactly what is needed, keep it open, add needs-info or blocked and report parked. Neither requires a PR.`,
       `- For either exception use ref: null and summary: the exact explanation comment (at least 10 characters). Add work: "none" only if nothing remains; otherwise save and push safely, describe the preserved branch in the comment and use work: "preserved". Never discard work. Leave a legacy checkout ESCALATED for verified retirement. Stop on pending verification.`,
@@ -620,7 +620,7 @@ export async function submitQueuedStationPrompt({
       id: `finish:replay:${task.id}:${delivery.data.outcome}`,
       now: now(),
       taskId: task.id,
-      state: delivery.data.outcome,
+      state: taskStateForOutcome(delivery.data.outcome),
       result: {
         ...terminalResult(delivery.data),
         replayed: true,
@@ -651,7 +651,7 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
       id: `resolve:report:${task.id}:${task.attempt}:${delivery.data.outcome}`,
       now: now(),
       taskId: task.id,
-      state: delivery.data.outcome,
+      state: taskStateForOutcome(delivery.data.outcome),
       result: {
         ...terminalResult(delivery.data),
         reconciledFrom: "delivery_report",

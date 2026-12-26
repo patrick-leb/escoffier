@@ -13,6 +13,13 @@ const progress = (over) => projectProgress({ ...base, ...over })
 const marks = (p) => p.steps.map((s) => ({ completed: "x", in_progress: ">", pending: ".", stopped: "!" })[s.status]).join("")
 const noted = (p) => p.steps.find((s) => s.note)?.note ?? null
 
+test("verified triage shows the closure evidence instead of a missing PR", () => {
+  const shown = progress({ state: "done", build: false, outcome: "triaged", summary: "Already resolved" })
+  assert.equal(marks(shown), "xxx")
+  assert.equal(shown.steps.at(-1).text, "Issue closed without a build")
+  assert.equal(noted(shown), "Report: Already resolved")
+})
+
 test("every board state lands on the step it proves", () => {
   const at = (state, pr = null) => marks(progress({ board: { state }, pr }))
   assert.equal(at("QUEUED"), ">....")

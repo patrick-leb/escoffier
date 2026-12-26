@@ -292,7 +292,7 @@ export function buildNotificationEvents(snapshot, policy) {
     const mode = sourceMode(node?.source ?? task.payload?.source ?? "")
 
     if (task.state === "done" || task.state === "failed") {
-      const outcome = task.state
+      const outcome = task.state === "done" && delivery?.outcome === "triaged" ? "triaged" : task.state
       const eventKey = `order:${orderId}:node:${nodeId}:task:${task.id}:outcome:${outcome}`
       eventsByKey.set(eventKey, {
         eventKey,
@@ -327,7 +327,7 @@ export function buildNotificationEvents(snapshot, policy) {
     }
   }
 
-  // 2. Durable `delivery` records: terminal (`done` / `failed`) and `claim-conflict`
+  // 2. Durable `delivery` records: terminal outcomes and `claim-conflict`
   for (const d of deliveriesByTaskId.values()) {
     if (d.ticket) continue
     if (!TERMINAL_OUTCOMES.has(d.outcome) && d.outcome !== "claim-conflict") continue
