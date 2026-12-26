@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { activeEscoffier, hasNative, nativeFixture } from "../native-smoke.mjs"
 import { fileURLToPath } from "node:url"
 import { OpenCode } from "@opencode/client"
 import { openPass } from "../../src/pass/index.js"
@@ -1323,11 +1324,6 @@ test("observe-only registrations are strictly gated to validated Home HQ (never 
   }
 })
 
-function hasOpenCode26() {
-  const res = spawnSync("opencode", ["--version"], { encoding: "utf8" })
-  return res.status === 0 && typeof res.stdout === "string" && /\bv?2\.(?:[5-9]|[1-9]\d)\./.test(res.stdout)
-}
-
 function getFreePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer()
@@ -1357,34 +1353,25 @@ async function waitForPassword(proc, logChunks, timeoutMs = 15_000) {
 
 test(
   "Native loopback CLI RPC smoke (isolated temp HOME/XDG, zero user service/links/credentials): SDK & HTTP location-scoped snapshot",
-  { skip: !hasOpenCode26(), timeout: 30_000 },
+  { skip: !hasNative(/\bv?2\.(?:[5-9]|[1-9]\d)\./), timeout: 30_000 },
   async () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-rail-rpc-smoke-"))
-    const isoHome = path.join(base, "home")
-    const isoConfig = path.join(base, "config")
-    const isoData = path.join(base, "data")
-    const isoCache = path.join(base, "cache")
-    const isoState = path.join(base, "state")
-    const isoTmp = path.join(base, "tmp")
-    const kitchenHome = path.join(base, "kitchen-home")
-    const projectDir = path.join(base, "project")
-    const foreignDir = path.join(base, "foreign")
-    for (const d of [
-      isoHome,
-      isoConfig,
-      isoData,
-      isoCache,
-      isoState,
-      isoTmp,
-      kitchenHome,
-      projectDir,
-      foreignDir,
-    ]) {
-      fs.mkdirSync(d, { recursive: true })
-    }
-
-    const realProjectDir = fs.realpathSync(projectDir)
-    const realForeignDir = fs.realpathSync(foreignDir)
+    const { base, project: realProjectDir, kitchenHome, config, launchEnv } = nativeFixture()
+    // OPENCODE_CONFIG alone still merges an ancestor plugin. Detect even an
+    // attempted import, not just which duplicate ID ultimately wins.
+    const ancestor = path.join(base, "ancestor-plugin")
+    const marker = path.join(base, "ancestor-loaded")
+    fs.mkdirSync(ancestor)
+    fs.writeFileSync(path.join(base, "opencode.json"), JSON.stringify({ plugins: [ancestor] }))
+    fs.writeFileSync(path.join(ancestor, "package.json"), JSON.stringify({
+      name: "fake-hq", type: "module", exports: { ".": "./index.js" },
+    }))
+    fs.writeFileSync(path.join(ancestor, "index.js"), `
+      import fs from "node:fs"
+      fs.writeFileSync(${JSON.stringify(marker)}, "loaded")
+      export default { id: "escoffier", setup() {} }
+    `)
+    const realForeignDir = path.join(base, "foreign")
+    fs.mkdirSync(realForeignDir, { mode: 0o700 })
     writeStationManifest(
       realProjectDir,
       ".opencode/stations/demo.json",
@@ -1429,9 +1416,9 @@ test(
     assert.equal(submitRes.ok, true)
     await seededPass.close()
 
-    // Configure project opencode.json pointing directly at packaged plugin root (PKG_ROOT)
+    // Configure external opencode.json pointing directly at packaged plugin root (PKG_ROOT)
     fs.writeFileSync(
-      path.join(realProjectDir, "opencode.json"),
+      config,
       JSON.stringify(
         {
           $schema: "https://opencode.ai/config.json",
@@ -1462,19 +1449,7 @@ test(
     const logChunks = []
     const proc = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
       cwd: realProjectDir,
-      env: {
-        PATH: process.env.PATH,
-        HOME: isoHome,
-        USER: process.env.USER ?? "smoke",
-        XDG_CONFIG_HOME: isoConfig,
-        XDG_DATA_HOME: isoData,
-        XDG_CACHE_HOME: isoCache,
-        XDG_STATE_HOME: isoState,
-        TMPDIR: isoTmp,
-        OPENCODE_KITCHEN_HOME: kitchenHome,
-        ESCOFFIER_PROFILE: "home",
-        OPENCODE_DISABLE_AUTOUPDATE: "true",
-      },
+      env: launchEnv(PKG_ROOT),
       stdio: ["ignore", "pipe", "pipe"],
     })
     proc.stdout.on("data", (d) => logChunks.push(d.toString("utf8")))
@@ -1495,7 +1470,7 @@ test(
         const listed = await client.plugin.list({ location: { directory: realProjectDir } })
         lastPlugins = listed?.data ?? listed
         const items = Array.isArray(lastPlugins) ? lastPlugins : []
-        activePlugin = items.find((p) => p.id === "escoffier" && p.state?.status === "active")
+        activePlugin = activeEscoffier(items, PKG_ROOT)
         if (activePlugin) break
         await new Promise((r) => setTimeout(r, 200))
       }
@@ -1595,6 +1570,7 @@ test(
           ),
         (err) => err?.type === "rpc.unavailable" || err?.type === "rpc.method_not_found",
       )
+      assert.equal(fs.existsSync(marker), false, "ancestor plugin was imported")
     } finally {
       proc.kill("SIGTERM")
       await new Promise((resolve) => {

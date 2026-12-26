@@ -1,23 +1,14 @@
 import assert from "node:assert/strict"
 import { spawnSync } from "node:child_process"
 import fs from "node:fs"
-import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { hasNative, nativeFixture } from "../native-smoke.mjs"
 import { fileURLToPath } from "node:url"
 import { createDemoManifest, writePrivatePolicy, writeStationManifest } from "../host/helpers.mjs"
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const SRC_TUI_DIR = path.join(PKG_ROOT, "src", "tui")
-
-function hasOpenCode267AndPython() {
-  const oc = spawnSync("opencode", ["--version"], { encoding: "utf8" })
-  if (oc.status !== 0 || typeof oc.stdout !== "string" || !/\bv?2\.6\.7\b/.test(oc.stdout)) {
-    return false
-  }
-  const py = spawnSync("python3", ["-c", "import pty"], { encoding: "utf8" })
-  return py.status === 0
-}
 
 function copyDirRecursive(src, dst) {
   fs.mkdirSync(dst, { recursive: true })
@@ -87,27 +78,10 @@ test("TUI plugin contract checks (CI-safe): exports ./tui, isolates sidebar live
 // Optional native smoke #1: HQ-shaped discovery using package root + external OPENCODE_CONFIG & OPENCODE_CONFIG_DIR
 test(
   "OpenCode 2.6.7 isolated HQ-shaped discovery smoke: loads package ./tui via external OPENCODE_CONFIG and OPENCODE_CONFIG_DIR",
-  { skip: !hasOpenCode267AndPython(), timeout: 30_000 },
+  { skip: !hasNative(/\bv?2\.6\.7\b/, true), timeout: 30_000 },
   () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-hq-tui-"))
+    const { base, project: realProj, kitchenHome: realHqHome, config, env, launchEnv } = nativeFixture()
     try {
-      const isoHome = path.join(base, "user-home")
-      const hqHome = path.join(base, "hq-home")
-      const configDir = path.join(hqHome, "config")
-      const xdgCfg = path.join(hqHome, "xdg-config")
-      const xdgData = path.join(hqHome, "data")
-      const xdgState = path.join(hqHome, "state")
-      const xdgCache = path.join(hqHome, "cache")
-      const isoTmp = path.join(base, "tmp")
-      const proj = path.join(base, "proj")
-
-      for (const d of [isoHome, hqHome, configDir, xdgCfg, xdgData, xdgState, xdgCache, isoTmp, proj]) {
-        fs.mkdirSync(d, { recursive: true, mode: 0o700 })
-      }
-      fs.chmodSync(hqHome, 0o700)
-
-      const realProj = fs.realpathSync(proj)
-      const realHqHome = fs.realpathSync(hqHome)
       const realPkgRoot = fs.realpathSync(PKG_ROOT)
 
       // Station manifest inside proj, but NO project-local opencode.json (HQ-shaped!)
@@ -142,9 +116,8 @@ test(
       })
 
       // External OPENCODE_CONFIG pointing directly at the package root
-      const externalConfigPath = path.join(realHqHome, "opencode.json")
       fs.writeFileSync(
-        externalConfigPath,
+        config,
         JSON.stringify(
           {
             $schema: "https://opencode.ai/config.json",
@@ -165,7 +138,7 @@ test(
         { encoding: "utf8", mode: 0o600 },
       )
 
-      const logFile = path.join(xdgData, "opencode", "log", "opencode.log")
+      const logFile = path.join(env.XDG_DATA_HOME, "opencode", "log", "opencode.log")
       const passDb = path.join(realHqHome, "escoffier", "home", "pass.sqlite")
 
       const pyScript = `
@@ -175,26 +148,11 @@ proj = sys.argv[1]
 log_file = sys.argv[2]
 pass_db = sys.argv[3]
 
-env = os.environ.copy()
-env.update({
-    "HOME": sys.argv[4],
-    "ESCOFFIER_PROFILE": "home",
-    "OPENCODE_KITCHEN_HOME": sys.argv[5],
-    "OPENCODE_CONFIG": sys.argv[6],
-    "OPENCODE_CONFIG_DIR": sys.argv[7],
-    "XDG_CONFIG_HOME": sys.argv[8],
-    "XDG_DATA_HOME": sys.argv[9],
-    "XDG_STATE_HOME": sys.argv[10],
-    "XDG_CACHE_HOME": sys.argv[11],
-    "TMPDIR": sys.argv[12],
-    "TERM": "xterm-256color",
-})
-
 master, slave = pty.openpty()
 proc = subprocess.Popen(
     ["opencode", "--standalone", "--log-level", "debug", proj],
     stdin=slave, stdout=slave, stderr=slave,
-    env=env, cwd=proj, close_fds=True,
+    cwd=proj, close_fds=True,
 )
 os.close(slave)
 
@@ -227,23 +185,8 @@ os.close(master)
 
       const run = spawnSync(
         "python3",
-        [
-          "-c",
-          pyScript,
-          realProj,
-          logFile,
-          passDb,
-          isoHome,
-          realHqHome,
-          externalConfigPath,
-          configDir,
-          xdgCfg,
-          xdgData,
-          xdgState,
-          xdgCache,
-          isoTmp,
-        ],
-        { encoding: "utf8", timeout: 25_000 },
+        ["-c", pyScript, realProj, logFile, passDb],
+        { encoding: "utf8", timeout: 25_000, cwd: realProj, env: launchEnv(realPkgRoot) },
       )
 
       assert.equal(run.status, 0, `HQ discovery smoke runner failed: ${run.stderr || run.stdout}`)
@@ -255,11 +198,12 @@ os.close(master)
       assert.equal(fs.existsSync(logFile), true, "Isolated opencode.log must exist")
 
       const logText = fs.readFileSync(logFile, "utf8")
-      assert.match(
-        logText,
-        /escoffier\.tui/,
-        `Expected package ./tui plugin (escoffier.tui) to load via external OPENCODE_CONFIG/OPENCODE_CONFIG_DIR.\nLog tail:\n${logText.slice(-2000)}`,
-      )
+      const setups = logText.split("\n").filter((line) => line.includes("stage=setup") && line.includes("plugin=escoffier.tui "))
+      assert.ok(setups.length, "Expected escoffier.tui setup in isolated OpenCode log")
+      for (const line of setups) {
+        assert.ok(line.includes(`target=${realPkgRoot} `) || line.includes(`target="${realPkgRoot}" `), line)
+      }
+      assert.doesNotMatch(logText, /Duplicate plugin ID|kitchen-memory/i)
       assert.doesNotMatch(
         logText,
         /escoffier\.tui[^\n]*(error|failed|exception)/i,
@@ -274,35 +218,13 @@ os.close(master)
 // Optional native smoke #2: end-to-end RailRpc.snapshot + /rail route mount/render verification
 test(
   "OpenCode 2.6.7 isolated TUI contract smoke: registers sidebar/route/slash, calls RailRpc.snapshot end-to-end, navigates to /rail, cleans up",
-  { skip: !hasOpenCode267AndPython(), timeout: 30_000 },
+  { skip: !hasNative(/\bv?2\.6\.7\b/, true), timeout: 30_000 },
   () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-tui-smoke-"))
+    const { base, project: proj, config, launchEnv } = nativeFixture()
     try {
-      const isoHome = path.join(base, "home")
-      const isoCfg = path.join(base, "config")
-      const isoData = path.join(base, "data")
-      const isoCache = path.join(base, "cache")
-      const isoState = path.join(base, "state")
-      const isoTmp = path.join(base, "tmp")
-      const proj = path.join(base, "proj")
       const stagedPkg = path.join(base, "staged-escoffier")
       const reportFile = path.join(base, "smoke-report.json")
       const serverCallsFile = path.join(base, "server-calls.json")
-
-      for (const d of [
-        isoHome,
-        isoCfg,
-        isoData,
-        isoCache,
-        isoState,
-        isoTmp,
-        proj,
-        stagedPkg,
-        path.join(isoCfg, "opencode"),
-        path.join(stagedPkg, "src", "rail"),
-      ]) {
-        fs.mkdirSync(d, { recursive: true })
-      }
 
       copyDirRecursive(SRC_TUI_DIR, path.join(stagedPkg, "src", "tui"))
       copyDirRecursive(path.join(PKG_ROOT, "src", "rail"), path.join(stagedPkg, "src", "rail"))
@@ -596,7 +518,7 @@ export default Plugin.define({
       )
 
       fs.writeFileSync(
-        path.join(proj, "opencode.json"),
+        config,
         JSON.stringify(
           {
             $schema: "https://opencode.ai/config.json",
@@ -615,22 +537,11 @@ proj = sys.argv[1]
 report_file = sys.argv[2]
 server_calls_file = sys.argv[3]
 
-env = os.environ.copy()
-env.update({
-    "HOME": sys.argv[4],
-    "XDG_CONFIG_HOME": sys.argv[5],
-    "XDG_DATA_HOME": sys.argv[6],
-    "XDG_CACHE_HOME": sys.argv[7],
-    "XDG_STATE_HOME": sys.argv[8],
-    "TMPDIR": sys.argv[9],
-    "TERM": "xterm-256color",
-})
-
 master, slave = pty.openpty()
 proc = subprocess.Popen(
     ["opencode", "--standalone", proj],
     stdin=slave, stdout=slave, stderr=slave,
-    env=env, cwd=proj, close_fds=True,
+    cwd=proj, close_fds=True,
 )
 os.close(slave)
 
@@ -663,20 +574,8 @@ os.close(master)
 
       const run = spawnSync(
         "python3",
-        [
-          "-c",
-          pyScript,
-          proj,
-          reportFile,
-          serverCallsFile,
-          isoHome,
-          isoCfg,
-          isoData,
-          isoCache,
-          isoState,
-          isoTmp,
-        ],
-        { encoding: "utf8", timeout: 25_000 },
+        ["-c", pyScript, proj, reportFile, serverCallsFile],
+        { encoding: "utf8", timeout: 25_000, cwd: proj, env: launchEnv(stagedPkg, { mock: true }) },
       )
 
       assert.equal(run.status, 0, `Smoke runner failed: ${run.stderr || run.stdout}`)
