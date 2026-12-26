@@ -1,6 +1,8 @@
 # Automatic Head Chef notifications
 
-When a station finishes an order, fails, stalls on an uncertain dispatch, hits a claim conflict, or stops on a verified blocker, Escoffier delivers a short structured event back to the exact Head Chef conversation that dispatched the order.
+When a station finishes, fails or parks an order, Escoffier sends a short structured notice to the current Head Chef. Decisions, uncertain dispatches, claim conflicts and blockers stay with their original conversation.
+
+The current Head is the last root `head-chef` session to use a Head tool such as `pass_status` at this profile's HQ. The host validates the caller, stores the binding in Pass (`head/current`) across restarts, and checks the target again before sending. Opening a tab or answering a decision in its original conversation does not change the binding. Until a Head calls a tool, terminal notices use the recorded origin. A handoff never rewrites the origin or transfers approval authority.
 
 ## How delivery works
 
@@ -64,13 +66,13 @@ On older hosts without `ctx.session.synthetic`, failures, parking notices, verif
 - The `session.prompt` fallback lacks server-side `id` idempotency and synthetic labeling, and runs `prompt` hooks.
 - OpenCode does not start an agent when the target session has a staged revert.
 - `ctx.event.subscribe` is live-only, so delivery depends on the durable `notify` outbox drained by the HQ worker.
-- If the originating session is deleted (`404` / `SessionNotFoundError`), archived (`time.archived != null`), switched to another agent, converted to a child session, or lives at another root, the notification is marked `unavailable` and is never retried in a loop or routed to another session.
+- A deleted, archived, switched, child or wrong-root target is `unavailable`. Escoffier never guesses a replacement. A different validated Head can receive undelivered terminal notices. Pre-upgrade unavailable notices qualify only if created in the last 24 hours. Accepted messages are not replayed.
 
 ## Restart recovery, retries, and loop guards
 
 - **Before sending:** The worker persists a CAS `"sending"` intent record in `space: "notify"`.
 - **Restart after `"sending"`:**
-  - On `synthetic`, the worker replays with the exact same `msg_escoffier_...` ID.
+  - On `synthetic`, the worker replays with the exact same `msg_escoffier_...` ID, even after a Head handoff. If the previous session already accepted it, OpenCode rejects the duplicate with `409`.
   - On `prompt` fallback, the worker checks `ctx.session.context` for `metadata.escoffierNotificationId === eventKey`: if present, it marks `delivered`; otherwise it marks `uncertain` and never double-prompts.
-- **Error handling:** HTTP `409` (`ConflictError`) marks `failed` with `idempotency_conflict`. HTTP `404` (`SessionNotFoundError`) marks `unavailable` with `session_not_found`. Transient errors back off using `RETRY_DELAYS_MS` (`30s`, `120s`, `480s`) and stop permanently as `failed` (`max_attempts_exceeded`) after `4` attempts (`NOTIFY_MAX_ATTEMPTS`).
+- **Error handling:** HTTP `409` (`ConflictError`) marks `failed` with `idempotency_conflict`. HTTP `404` (`SessionNotFoundError`) marks `unavailable` with `session_not_found`. Transient errors back off using `RETRY_DELAYS_MS` (`30s`, `120s`, `480s`) and stop as `failed` (`max_attempts_exceeded`) after `4` attempts (`NOTIFY_MAX_ATTEMPTS`) on that target.
 - **Loop guard:** `drainHeadNotifications` reads Pass state transitions only, never listens to `session.message`, never mutates `orders`, `tasks`, or `delivery`, and never fails a worker tick if a notification fails.

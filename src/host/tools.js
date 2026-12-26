@@ -4,6 +4,7 @@ import {
   ABOYEUR_AGENT_ID,
   COMPOSITE_ID_RE,
   HEAD_AGENT_ID,
+  HOME_HEAD_TOOLS,
   GITHUB_SOURCE_RE,
   JIRA_SOURCE_RE,
   MAX_BRIEF_LEN,
@@ -57,7 +58,7 @@ import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { refRepoMismatch } from "./providers.js"
 import { attemptKey, bindingKey, nodeBindingKey, replacementError, validReplacements } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
-import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
+import { enqueueNotifyEvent, recordCurrentHead, recordOrderOrigin, sourceMode } from "./notifications.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { wakeHead } from "./worker.js"
 import {
@@ -2559,5 +2560,12 @@ export async function registerTools({
     })
   })
 
-  return [reg]
+  if (!pass || !ctx.tool.hook || !state.policy?.isHeadLocation) return [reg]
+  const head = await ctx.tool.hook("execute.before", async event => {
+    if (!HOME_HEAD_TOOLS.includes(event.tool) || !assertHeadCaller(event, state).ok) return
+    // A decision stays with its origin. Answering it there is not a handoff.
+    if (event.tool === "pass_recover" && event.input?.action === "answer") return
+    await recordCurrentHead({ ctx, pass, policy: state.policy, now, sessionID: event.sessionID })
+  })
+  return [reg, head]
 }

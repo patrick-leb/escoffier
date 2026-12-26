@@ -183,6 +183,10 @@ function put(db, {space, key, version, data, now, rev}) {
   // A slow session lookup must not revive an old nudge or correction after
   // verification. Saving a checkout remains independent of ticket status.
   if (space === "notify" && data?.status === "sending" && data.taskId && !isSaveAssignment(data)) {
+    if (data.headVersion != null) {
+      const head = db.prepare("SELECT version FROM records WHERE space='head' AND key='current'").get()
+      if ((head?.version ?? 0) !== data.headVersion) return fail("stale")
+    }
     const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(data.taskId)
     const receipt = row && JSON.parse(row.data)
     if (ticketReported(receipt)) {

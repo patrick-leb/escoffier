@@ -87,6 +87,23 @@ export function notificationMessageID({ profile, sessionID, eventKey }) {
   return `msg_escoffier_${sha256Hex(`${profile}:${sessionID}:${eventKey}`).slice(0, 32)}`
 }
 
+// The last validated Head tool caller owns terminal follow-up, not consent.
+// Read before session.get so a slow lookup cannot overwrite a newer binding.
+export async function recordCurrentHead({ ctx, pass, policy, now, sessionID }) {
+  const { profile, headRoot: root } = policy
+  if (typeof sessionID !== "string" || !sessionID || policy.canonicalDir !== root) return
+  const prior = findRecord(await pass.read(), "head", "current")
+  if (prior?.data.sessionID === sessionID && prior.data.root === root && prior.data.profile === profile) return
+  const binding = { sessionID, root, profile, agent: HEAD_AGENT_ID }
+  const live = await revalidateBoundRoot({ ctx, binding, expectedRoot: root, expectedAgent: HEAD_AGENT_ID })
+  if (!live.ok || live.session.time?.archived != null) return
+  const version = prior?.version ?? 0
+  await pass.apply({
+    type: "put", id: `head:${version}:${sessionID}`, now: now(),
+    space: "head", key: "current", version, data: binding,
+  })
+}
+
 /**
  * Records the originating Head Chef session for an order once (write-once CAS).
  * Stores only safe identifiers; never stores brief, summary, or secrets.
@@ -550,6 +567,10 @@ async function drainNotifications({
 
   const currentDir = safeRealpath(ctx?.location?.directory) ?? ctx?.location?.directory ?? null
   const snap = await pass.read()
+  const head = findRecord(snap, "head", "current")
+  const currentHead = head?.data?.profile === policy.profile && head?.data?.root === policy.headRoot &&
+    head.data.agent === HEAD_AGENT_ID ? head.data.sessionID : null
+  const useSynthetic = typeof ctx?.session?.synthetic === "function"
   const notifyRecords = new Map()
   for (const r of snap.records) {
     if (r.space === NOTIFY_SPACE) notifyRecords.set(r.key, r)
@@ -569,6 +590,9 @@ async function drainNotifications({
   }
   if (canHead) {
     for (const ev of buildNotificationEvents(snap, policy)) {
+      if (!ev.decisionId && (ev.kind === "task_terminal" || ev.kind === "recovery_parked")) {
+        ev.headVersion = head?.version ?? 0
+      }
       candidates.set(ev.eventKey, ev)
     }
   }
@@ -632,6 +656,7 @@ async function drainNotifications({
       createdAt: ts,
     }
     const nextData = { ...base, ...patch, updatedAt: ts }
+    if (event.headVersion != null) nextData.headVersion = event.headVersion
     const res = await pass.apply({
       type: "put",
       id: commandIdFor(event.eventKey, version, nextData.status, ts),
@@ -673,14 +698,24 @@ async function drainNotifications({
 
     const existing = notifyRecords.get(event.eventKey) ?? null
     const existingStatus = existing?.data?.status ?? null
-    if (existingStatus && TERMINAL_NOTIFY_STATUSES.has(existingStatus)) continue
+    const terminal = event.headVersion != null
+    const changedHead = terminal && currentHead && existing?.data?.sessionID && currentHead !== existing.data.sessionID
+    // Reopen undelivered notices on handoff, never accepted or ambiguous
+    // prompts. Bound the pre-upgrade backlog to the last day.
+    const restoredTransport = terminal && useSynthetic && existingStatus === "failed" &&
+      existing.data.reason === "session_transport_unavailable"
+    const retryHandoff = changedHead && (existingStatus === "unavailable" ||
+      existingStatus === "failed" && existing.data.reason === "max_attempts_exceeded")
+    const reopen = (retryHandoff || restoredTransport) && existing.data.transport !== "prompt" &&
+      (existing.data.headVersion != null || existing.data.createdAt >= now() - 86_400_000)
+    if (TERMINAL_NOTIFY_STATUSES.has(existingStatus) && !reopen) continue
     if (event.orderId && !isSaveAssignment(event) && snap.orders.some(o => o.id === event.orderId && o.replacedBy)) {
       await persistNotify(existing, event, { status: "skipped", reason: "order_replaced" })
       stats.skipped++
       continue
     }
     if (
-      existingStatus === "retrying" &&
+      existingStatus === "retrying" && !changedHead &&
       Number.isFinite(existing.data.nextAttemptAt) &&
       existing.data.nextAttemptAt > now()
     ) {
@@ -754,7 +789,7 @@ async function drainNotifications({
         stats.skipped++
         continue
       }
-      targetSessionID = origin.sessionID
+      targetSessionID = terminal && currentHead ? currentHead : origin.sessionID
       targetBinding = {
         sessionID: targetSessionID,
         root: policy.headRoot,
@@ -763,11 +798,9 @@ async function drainNotifications({
       }
     }
 
-    const useSynthetic = typeof ctx?.session?.synthetic === "function"
-
     // Interrupted prompt attempt (or synthetic downgraded to prompt): never double-prompt if delivery cannot be confirmed.
     if (
-      existingStatus === "sending" &&
+      (existingStatus === "sending" || terminal && (existingStatus === "retrying" || reopen)) &&
       (existing.data.transport === "prompt" || (existing.data.transport === "synthetic" && !useSynthetic))
     ) {
       let messages = null
@@ -808,8 +841,8 @@ async function drainNotifications({
     })
     if (!live.ok) {
       if (isSupervisor && (live.reason === "bound_session_missing" || live.reason === "bound_session_not_found") ||
-          !isSupervisor && !isOrder && live.transient && ["task_terminal", "recovery_parked"].includes(event.kind)) {
-        await retryOrUnavailable(existing, event, live.reason, (existing?.data?.attempts ?? 0) + 1, targetSessionID)
+          terminal && live.transient) {
+        await retryOrUnavailable(existing, event, live.reason, changedHead ? 1 : (existing?.data?.attempts ?? 0) + 1, targetSessionID)
       } else {
         await persistNotify(existing, event, {
           status: "unavailable",
@@ -850,7 +883,9 @@ async function drainNotifications({
 
     const transport = useSynthetic ? "synthetic" : "prompt"
     const messageID = useSynthetic
-      ? (existing?.data?.sessionID === targetSessionID && existing?.data?.messageID
+      // Keep the original ID across a handoff: OpenCode rejects it with
+      // 409 if the old session already accepted an unacknowledged send.
+      ? ((terminal || existing?.data?.sessionID === targetSessionID) && existing?.data?.messageID
           ? existing.data.messageID
           : notificationMessageID({
               profile: policy.profile,
@@ -860,7 +895,7 @@ async function drainNotifications({
                 : event.eventKey,
             }))
       : null
-    const attempts = (existing?.data?.attempts ?? 0) + 1
+    const attempts = changedHead ? 1 : (existing?.data?.attempts ?? 0) + 1
 
     // Pass fences this reservation against replacement during session validation.
     const sending = await persistNotify(existing, event, {
