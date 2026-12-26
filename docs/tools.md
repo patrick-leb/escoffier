@@ -63,7 +63,7 @@ Rules live in the station's file in the project and apply to the next order, wit
 
 With `landing` set to `merge`, a build order is done when its change is on the base branch. Escoffier does not need to know how your project lands changes. Say it in the station's notes or the project's `AGENTS.md`: the merge button, a merge queue, a merge train, or a script on another machine. With no instructions, the station merges the pull request.
 
-The project's own commit and pull request title rule wins. If it has none, stations use `type(scope): summary`.
+The project's own commit and pull request title rule wins. If it has none, stations are told to use `type(scope): summary`. The host does not check titles or subjects.
 
 1. The station opens a pull request, which holds the evidence whatever way the change lands.
 2. It reports done. The host checks internal review, and CI if the station requires it, and answers `ready_to_land`.

@@ -10,12 +10,15 @@ Every commit subject is `type(scope): summary`. This includes fixups, reverts, r
 - Good: `chore(merge): merge main into the feature branch`
 - Bad: `Fixed stuff`
 
-Pull request titles use the same form. Before opening a pull request, and again before landing it, check the title and every commit, and correct what is wrong:
+Pull request titles use the same form. Before opening a pull request, and again before landing it, check the title and **all** commit subjects, including merges of `main`:
 
 ```sh
 git fetch origin main
+git log --format='%h %s' origin/main..HEAD   # read every line, merges included
 PR_TITLE='feat(host): your title' BASE_SHA=$(git rev-parse origin/main) HEAD_SHA=$(git rev-parse HEAD) node .github/scripts/check-commit-titles.mjs
 ```
+
+The script is what CI runs. It checks the title and non-merge commits only, apart from frozen commits on a few older pull requests, so it cannot replace reading the log. Amend a wrong subject before pushing. If it is already pushed, do not force-push; report it.
 
 Land by squash only, with the subject `<PR title> (#N)`. Never use a `Merge pull request` commit. Never rewrite `main`.
 
@@ -41,10 +44,12 @@ run npm pack --dry-run
 
 ## Reserved files
 
-A change to these is never merged by an agent; leave the merge to a person:
+Agents must not merge a change to these; leave the merge to a person.
 
-- `sensitivePaths` in [the station manifest](.opencode/stations/escoffier.json): `.github/workflows/**`, `src/host/consent.js`, `src/host/agents.js`, `src/host/policy.js`, `**/.env*`.
-- `src/host/sous-chef.js`, also reserved by the active guard.
+- `sensitivePaths` in the tracked [station manifest](.opencode/stations/escoffier.json): `.github/workflows/**`, `src/host/consent.js`, `src/host/agents.js`, `src/host/policy.js`, `**/.env*`.
+- An additional human-only precaution: `src/host/sous-chef.js`. The tracked manifest does not list it. The current deployment's live manifest does, but do not assume other installations enforce it.
+
+The host applies only the manifest an installation loads: for listed paths it withholds `ready_to_land`. It cannot block a merge made outside it.
 
 ## More
 

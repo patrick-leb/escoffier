@@ -241,7 +241,9 @@ test("a station that lands its own changes needs a go-ahead first and proof afte
   landed.pr({}, "PENDING")
   assert.equal((await landed.done()).reason, "delivery_not_verified")
   landed.pr()
-  assert.equal((await landed.done()).reason, "ready_to_land")
+  const ready = await landed.done()
+  assert.equal(ready.reason, "ready_to_land")
+  assert.match(ready.nextAction, /every commit subject against the project's own commit and title rule \(.*AGENTS\.md.*if none, type\(scope\): summary\)/)
   const merged = { state: "merged", mergeSha: "c".repeat(40), mergeable: false }
   landed.pr(merged)
   assert.equal((await landed.done({ ...landed.ref, head: "b".repeat(40) })).reconciliation, "landed-reconciliation", "another commit landed")

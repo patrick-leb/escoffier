@@ -470,7 +470,7 @@ export function formatNotificationText(event) {
     if (event.reason === "pr_present") {
       lines.push("Reconcile the PR (including drafts) with the forge and station manager. Verify its head and disposition. Do not merge, close, push to the PR or clear board evidence to free a slot.")
     } else {
-      lines.push("If authorized, commit only reviewed safe work on the assigned feature branch with a subject that follows this project's commit rule (if none, type(scope): summary), push to origin without force and verify origin contains HEAD. A local bundle alone does not release the slot.")
+      lines.push("If authorized, commit only reviewed safe work on the assigned feature branch with a subject that follows the project's own commit rule (its station notes, AGENTS.md, CONTRIBUTING or docs; if none, type(scope): summary), push to origin without force and verify origin contains HEAD. A local bundle alone does not release the slot.")
     }
     lines.push("Leave the checkout and branch intact for worker verification. Never delete files, publish secrets, retry the order or ask the user. Report verified evidence or the exact blocker and next safe action to Head Chef.")
     return lines.join("\n")

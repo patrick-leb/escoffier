@@ -251,7 +251,9 @@ test("ticket preflight rechecks later decisions and accepts exact proof after tr
   const done = () => k.report("dispatch:train:n1", sessionID, "done", "Ready")
   k.setPr()
   await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
-  assert.equal((await done()).reason, "preflight_verified")
+  const preflight = await done()
+  assert.equal(preflight.reason, "preflight_verified")
+  assert.match(preflight.nextAction, /does not authorize landing.*the project's own commit and title rule \(.*AGENTS\.md.*if none, type\(scope\): summary\)/)
   const malformed = await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
   malformed.final.content[0].text = "VERDICT: CHANGES_REQUESTED"
   assert.deepEqual((await done()).reconcile.reasons, ["review-full-head-required"])
