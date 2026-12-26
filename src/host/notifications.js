@@ -732,8 +732,11 @@ async function drainNotifications({
     const changedHead = terminal && currentHead && existing?.data?.sessionID && currentHead !== existing.data.sessionID
     // Reopen undelivered notices on handoff, never accepted or ambiguous
     // prompts. Bound the pre-upgrade backlog to the last day.
-    const restoredTransport = terminal && useSynthetic && existingStatus === "failed" &&
-      existing.data.reason === "session_transport_unavailable"
+    const replayable = terminal && existing?.data?.transport === "synthetic" && existing.data.messageID
+    const restoredTransport = terminal && useSynthetic && (
+      existingStatus === "failed" && existing.data.reason === "session_transport_unavailable" ||
+      existingStatus === "uncertain" && replayable && existing.data.reason === "prompt_delivery_unconfirmed"
+    )
     const retryHandoff = changedHead && (existingStatus === "unavailable" ||
       existingStatus === "failed" && existing.data.reason === "max_attempts_exceeded")
     const reopen = (retryHandoff || restoredTransport) && existing.data.transport !== "prompt" &&
@@ -854,8 +857,8 @@ async function drainNotifications({
         if (delivered.ok) stats.sent++
       } else {
         await persistNotify(existing, event, {
-          status: "uncertain",
-          reason: "prompt_delivery_unconfirmed",
+          status: replayable ? "failed" : "uncertain",
+          reason: replayable ? "session_transport_unavailable" : "prompt_delivery_unconfirmed",
           nextAttemptAt: null,
         })
         stats.failed++

@@ -463,6 +463,25 @@ test("upgrade recovers recent unavailable terminals, not historical or already q
   assert.deepEqual(k.synthetics.map(s => [s.metadata.orderId, s.sessionID, s.resume]), [["recent", b, true]])
 })
 
+test("upgrade reopens only uncertain synthetic outcomes with a saved ID", async t => {
+  const k = await setupKitchen(t)
+  const sessionID = await k.createHeadSession()
+  for (const transport of ["prompt", "synthetic"]) {
+    await finishDirectOrder(k, transport, { sessionID })
+    const key = `order:${transport}:node:n1:task:dispatch:${transport}:n1:outcome:done`
+    const data = {
+      eventKey: key, sessionID, transport, createdAt: k.now(),
+      status: "uncertain", reason: "prompt_delivery_unconfirmed",
+      messageID: transport === "synthetic" ? "msg_saved" : null,
+    }
+    assert.ok((await k.pass.apply({ type: "put", id: `legacy:${transport}`, now: k.now(),
+      space: NOTIFY_SPACE, key, version: 0, data })).ok)
+  }
+  await drainHeadNotifications(k)
+  assert.deepEqual(k.synthetics.map(s => s.id), ["msg_saved"])
+  assert.equal(k.prompts.length, 0)
+})
+
 test("invalid callers cannot take over Head; a handoff during validation fences the old target", async t => {
   const k = await setupKitchen(t)
   const a = await k.createHeadSession()
@@ -568,9 +587,20 @@ for (const state of ["done", "failed"]) test(`${state} waits for synthetic suppo
   assert.equal((await drainHeadNotifications(k)).failed, 1)
   assert.equal((await drainHeadNotifications(k)).sent, 0)
   k.clock.t += RETRY_DELAYS_MS[0]
+  const send = k.ctx.session.synthetic
+  delete k.ctx.session.synthetic
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  const pending = (await k.notifyRecords()).get(synthetics[0].metadata.escoffierNotificationId)
+  assert.equal(pending.reason, "session_transport_unavailable")
+  assert.equal(pending.messageID, synthetics[0].id)
+  assert.equal(pending.attempts, 1)
+  const nextHead = await k.createHeadSession()
+  await visitHead(k, nextHead)
+  k.ctx.session.synthetic = send
   assert.equal((await drainHeadNotifications(k)).sent, 1)
   assert.equal((await drainHeadNotifications(k)).sent, 0)
   assert.equal(synthetics.length, 2)
+  assert.equal(synthetics[1].sessionID, nextHead)
   assert.equal(synthetics[0].id, synthetics[1].id)
   assert.equal(synthetics[1].resume, true)
   assert.match(synthetics[1].text, /Follow up internally only\. Do not interrupt the user/)
@@ -1232,7 +1262,10 @@ test("interrupted synthetic downgraded to prompt-only host checks context and ne
   assert.equal(res.notifications.failed, 1)
   const recs = await k.notifyRecords()
   assert.equal(recs.get(confKey).status, "delivered")
-  assert.equal(recs.get(unconfKey).status, "uncertain")
+  assert.equal(recs.get(unconfKey).reason, "session_transport_unavailable")
+  const { synthetics } = attachSynthetic(k.ctx)
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  assert.deepEqual(synthetics.map(s => s.id), [recs.get(unconfKey).messageID])
 })
 
 test("stats.sent is not incremented when persisting delivered status fails CAS", async (t) => {
