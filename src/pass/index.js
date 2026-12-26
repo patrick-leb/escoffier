@@ -2,12 +2,13 @@ import { createHash, randomUUID } from "node:crypto"
 import { watch } from "node:fs"
 import { basename, dirname } from "node:path"
 import { connect, transaction, verify } from "./storage.js"
+import { isSaveAssignment, skipInvestigation, ticketReported } from "./failures.js"
 import { decisionNode, humanQuestionExpired, inDecisionProfile, obsoleteReason } from "./decisions.js"
-import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, runningHandoffs, valid } from "./validate.js"
+import { attemptKey, backlogJob, bindingKey, envelope, isAdmin, nodeBindingKey, replacementError, runningHandoffs, valid } from "./validate.js"
 
 const ok = value => ({ok: true, value})
 const fail = code => ({ok: false, code})
-const terminal = state => state === "done" || state === "failed"
+const terminal = state => state === "done" || state === "failed" || state === "parked"
 const decode = row => JSON.parse(row.body)
 const orders = db => db.prepare("SELECT body FROM orders ORDER BY rowid").all().map(decode)
 
@@ -101,6 +102,28 @@ function predatesTransition(db, {key, data}, node) {
   return false
 }
 
+// Only the old supervisor generated this question. A station can use the same
+// reason code, so require the frozen actor, exact attempt and matching payload.
+function retireRecoveryLimit(db, {key, data}, node, now) {
+  const {orderId, nodeId, taskId, stationId, proposal, reason} = data
+  if (reason !== "max_auto_recovers_exceeded" || data.category != null ||
+      proposal?.actor !== "supervisor" || proposal.proposalId !== key || proposal.action !== "human_decision" ||
+      stationId !== node.station || taskId !== `dispatch:${attemptKey(orderId, node)}` ||
+      !Object.entries({orderId, nodeId, taskId, stationId, reason}).every(([k,v]) => proposal.payload?.[k] === v)) return false
+  const followKey = `${orderId}:${nodeId}`
+  const old = db.prepare("SELECT version,data FROM records WHERE space='followthrough' AND key=?").get(followKey)
+  const follow = old ? JSON.parse(old.data) : {}
+  if (follow.lastTaskId && follow.lastTaskId !== taskId || follow.decisionId && follow.decisionId !== key) return false
+  const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(taskId)
+  const task = row && decode(row)
+  if (!["sent", "uncertain", "failed"].includes(task?.state) || task.target !== stationId) return false
+  // Never stop a live cook on database open. Leave that proof to the local worker.
+  const parked = task.state === "failed" ? {parkReason: reason, parkedAt: now} : {parkPending: true}
+  return put(db, {space: "followthrough", key: followKey, version: old?.version ?? 0,
+    data: {...follow, orderId, nodeId, stationId, lastTaskId: taskId, escalated: false,
+      decisionId: null, nextActionAt: null, ...parked}}).ok
+}
+
 // Records are inserted once, then updated in place. A later question (even
 // one already answered) supersedes an earlier one, independent of clock skew.
 function reconcileQuestions(db, profile) {
@@ -116,7 +139,8 @@ function reconcileQuestions(db, profile) {
     if (!node || data.stationId != null && data.stationId !== node.station) continue
     const current = data.taskId == null || data.taskId === `dispatch:${attemptKey(data.orderId, node)}`
     if (data.status === "pending") {
-      const reason = staleQuestionReason(db, data, node)
+      const reason = staleQuestionReason(db, data, node) ??
+        (current && retireRecoveryLimit(db, record, node, now) ? "recovery_parked" : null)
       if (reason || current && (seen.has(node) || predatesTransition(db, record, node))) {
         supersede(db, record, reason ?? (seen.has(node) ? "replaced" : "later_transition"), now)
         closed.push(key)
@@ -131,12 +155,43 @@ function reconcileQuestions(db, profile) {
     .run(`reconcile:${randomUUID()}`, "reconcile", now, createHash("sha256").update(receipt).digest("hex"), receipt).lastInsertRowid
 }
 
+function decisionOrders(db, data) {
+  if (data?.kind === "human_decision") return [data.orderId]
+  const {action, payload} = data?.proposal ?? {}
+  if (action === "dispatch_order" && Array.isArray(payload?.order?.replaces)) return payload.order.replaces
+  if (action === "answer_decision" && typeof payload?.decisionId === "string")
+    return [db.prepare("SELECT json_extract(data,'$.orderId') AS id FROM records WHERE space='decision' AND key=?")
+      .get(payload.decisionId)?.id]
+  if (["cancel_node", "retry_node", "dismiss_node"].includes(action)) return [payload?.orderId]
+  return []
+}
+
+function replaced(db, id) {
+  return typeof id === "string" && db.prepare("SELECT json_extract(body,'$.replacedBy') AS successor FROM orders WHERE id=?").get(id)?.successor
+}
+
 function put(db, {space, key, version, data, now, rev}) {
   if (rev != null && rev !== (db.prepare("SELECT max(rev) AS rev FROM events").get().rev ?? 0)) return fail("stale")
   const old = db.prepare("SELECT version,data FROM records WHERE space=? AND key=?").get(space, key)
   if ((old?.version ?? 0) !== version) return fail("stale")
+  if (space === "delivery" && data?.ticket?.status) {
+    const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(key)
+    const task = row && decode(row)
+    if (task?.kind !== "station" || !["sent", "leased", "uncertain"].includes(task.state) ||
+        task.target !== data.stationId || task.payload.source !== data.source || key !== data.taskId) return fail("stale")
+  }
+  // A slow session lookup must not revive an old nudge or correction after
+  // verification. Saving a checkout remains independent of ticket status.
+  if (space === "notify" && data?.status === "sending" && data.taskId && !isSaveAssignment(data)) {
+    const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(data.taskId)
+    if (row && ticketReported(JSON.parse(row.data))) return fail("stale")
+  }
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
+  if (space === "decision" && decisionOrders(db, data).some(id => replaced(db, id)) ||
+      space === "dismissed" && replaced(db, key) ||
+      space === "notify" && data?.status === "sending" && !isSaveAssignment(data) && replaced(db, data.orderId))
+    return fail("stale")
   if (space === "decision" && data?.kind === "human_decision") {
     const {profile} = db.prepare("SELECT profile FROM metadata").get()
     if (!inDecisionProfile(data, profile)) return fail("conflict")
@@ -199,7 +254,7 @@ function admission(db, {type, orderId, nodeId, occupied, limit, now}) {
     saveOrder(db, touchOrder(order, now))
     return ok(node)
   }
-  if (node.state !== "waiting") return fail("conflict")
+  if (order.replacedBy || node.state !== "waiting") return fail("conflict")
   const {station, source, brief, allow} = node
   const slots = new Set(occupied)
   for (const {nodes} of all) {
@@ -251,13 +306,19 @@ function transition(db, c) {
     if (task.kind !== "station" || task.state !== "sent") return fail("conflict")
   } else if (task.state !== "uncertain") return fail("conflict")
 
+  if (c.state === "parked" || c.result?.ticket?.status === "verified") {
+    const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(task.id)
+    const receipt = row && JSON.parse(row.data)
+    if (task.kind !== "station" || receipt?.ticket?.status !== "verified" ||
+        receipt.outcome !== c.state || receipt.ticket.outcome !== c.result?.ticket?.outcome) return fail("conflict")
+  }
   if (task.kind === "station" && terminal(c.state)) {
     const {orderId, nodeId} = task.payload
     const order = decode(db.prepare("SELECT body FROM orders WHERE id=?").get(orderId))
     const node = order.nodes.find(n => n.id === nodeId)
     if (!node?.held || node.state !== "reserved") throw new Error("Broken dispatch reservation")
     node.state = c.state
-    if (c.state === "done") closeQuestions(db, orderId, node, "completed", c.now)
+    if (c.state === "done" || c.state === "parked") closeQuestions(db, orderId, node, "completed", c.now)
     saveOrder(db, touchOrder(order, c.now))
   } else if (task.kind === "station") {
     touchOrderById(db, task.payload?.orderId, c.now)
@@ -291,12 +352,15 @@ function revise(db, {type, orderId, nodeId, rev, rebind, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  if (order.replacedBy) return fail("conflict")
   const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(`dispatch:${attemptKey(orderId, node)}`)
   const task = row && decode(row)
   const bKey = nodeBindingKey(order, node) ?? bindingKey(node.station, orderId)
   const old = db.prepare("SELECT version,data FROM records WHERE space='binding' AND key=?").get(bKey)
   if (rebind && !old) return fail("missing")
   if (type === "cancel") {
+    const delivery = task && db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(task.id)
+    if (delivery && ticketReported(JSON.parse(delivery.data))) return fail("conflict")
     if (terminal(node.state) || task?.state === "leased" && task.until > now) return fail("conflict")
     node.state = "failed" // a held slot still waits for the verified release
     if (task) saveTask(db, {...task, state: "failed", worker: null, until: null,
@@ -321,6 +385,7 @@ function resumeNode(db, {orderId, nodeId, rev, sessionID, reason, now}) {
   const order = all.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   if (!node) return fail("missing")
+  if (order.replacedBy) return fail("conflict")
   // Do not supersede the attempt whose manager mutex may still need recovery.
   const retirement = db.prepare("SELECT data FROM records WHERE space='board-retire' AND key=?").get(attemptKey(orderId, node))
   if (retirement && JSON.parse(retirement.data).state === "preparing") return fail("conflict")
@@ -349,15 +414,51 @@ function execute(db, c) {
   switch (c.type) {
     case "submit": {
       if (conflictingHandoff(db, c.order)) return fail("conflict")
+      // A Sous Chef lookup can outlive the attempt that prompted it. Check
+      // that attempt under the same write lock as the new order.
+      if (c.ifTask) {
+        const row = db.prepare("SELECT body FROM tasks WHERE id=?").get(c.ifTask.id)
+        const task = row && decode(row)
+        // An early report can arrive before the uncertain dispatch is settled.
+        const delivery = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(c.ifTask.id)
+        const follow = db.prepare("SELECT data FROM records WHERE space='followthrough' AND key=?")
+          .get(`${task?.payload?.orderId}:${task?.payload?.nodeId}`)
+        if (task?.kind !== "station" || task.state !== c.ifTask.state ||
+            skipInvestigation(task, delivery && JSON.parse(delivery.data), follow && JSON.parse(follow.data)) ||
+            replaced(db, task.payload.orderId) ||
+            db.prepare("SELECT 1 FROM records WHERE space='dismissed' AND key=?").get(task.payload.orderId))
+          return fail("stale")
+      }
+      const replaces = c.order.replaces ?? []
+      const all = replaces.length ? orders(db) : []
+      const error = replacementError(all, replaces)
+      if (error) return {ok: false, ...error}
       const order = {
         id: c.order.id,
+        ...(replaces.length ? {replaces} : {}),
         createdAt: c.now,
         updatedAt: c.now,
         nodes: c.order.nodes.map(n => ({...n, state: "waiting", held: false})),
       }
       const {changes} = db.prepare("INSERT INTO orders VALUES (?,?) ON CONFLICT(id) DO NOTHING")
         .run(order.id, JSON.stringify(order))
-      return changes ? ok(order) : fail("conflict")
+      if (!changes) return fail("conflict")
+      if (replaces.length) {
+        // Keep attempts, reports and holds intact. Only release may still
+        // change the old nodes; a successor's outcome never reopens them.
+        const ids = new Set(replaces)
+        for (const old of all) {
+          if (ids.has(old.id)) saveOrder(db, touchOrder({...old, replacedBy: order.id}, c.now))
+        }
+        const pending = db.prepare("SELECT key,data FROM records WHERE space='decision' AND json_extract(data,'$.status')='pending'").all()
+        const {profile} = db.prepare("SELECT profile FROM metadata").get()
+        for (const row of pending) {
+          const data = JSON.parse(row.data)
+          if (inDecisionProfile(data, profile) && decisionOrders(db, data).some(id => ids.has(id)))
+            supersede(db, {key: row.key, data}, "order_replaced", c.now)
+        }
+      }
+      return ok(order)
     }
     case "reserve":
     case "release": return admission(db, c)

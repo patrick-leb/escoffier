@@ -19,7 +19,7 @@ Ask Head Chef, for example: "Let the kitchen fix itself, its code is in station 
 | A failed update | The updater rolled back a commit and wrote its full SHA to `failed-update` in the private profile folder |
 | A stalled cook | No activity in the station session or its helpers for 60 minutes. The chat that gave the order is told too |
 | An uncertain dispatch | Still uncertain after 10 minutes |
-| A failed order | Failed in the last 24 hours. Orders you cancelled or dismissed do not count |
+| A failed order | Failed in the last 24 hours. Cancelled, dismissed and parked orders do not count. Neither do exhausted retries or ticket reports awaiting GitHub verification. A failed `pass_report` with `noRetryReason: "external"` or `"already-explained"` skips investigation from the first tick. Report wording alone never suppresses a fix |
 | An error in the kitchen itself | The same error came back three times in an hour: a crash in the worker loop or in the Sous Chef, a failed scheduled job, a project that does not load, a board that cannot be read, or a job that stays locked |
 
 ### Errors in the kitchen itself

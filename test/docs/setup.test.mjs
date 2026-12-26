@@ -108,9 +108,11 @@ test("the tool reference covers the registered closed input objects", async () =
       assert.ok(reference.includes(field), `Missing ${name}.${field}`);
     }
   }
-  const [, , , recover, report, intake] = blocks(reference);
+  const [, , , recover, report, parked, intake] = blocks(reference);
   assert.deepEqual([...tools.get("pass_recover").input.required], ["action"]);
   assert.deepEqual(Object.keys(recover).sort(), ["action", "nodeId", "orderId", "reason"]);
   assert.deepEqual(Object.keys(report).sort(), [...tools.get("pass_report").input.required].sort());
+  assert.deepEqual(Object.keys(parked).sort(), [...tools.get("pass_report").input.required, "work"].sort());
+  assert.equal(parked.outcome, "parked");
   assert.deepEqual(Object.keys(intake).sort(), [...tools.get("pass_intake_report").input.required].sort());
 });

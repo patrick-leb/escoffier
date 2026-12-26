@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto"
+import { reportTicket } from "./ticket.js"
+import { isSaveAssignment, terminalResult } from "../pass/failures.js"
 import {
   DEFAULT_LEASE_TTL_MS,
   JIRA_SOURCE_RE,
@@ -165,7 +167,10 @@ export function nextDeadline(snap, policy, at) {
 
   const orders = new Map(snap.orders.map((o) => [o.id, o]))
   // Saving a worktree outside Pass does not emit an onWrite wake.
-  if (snap.orders.some(o => o.nodes.some(n => n.held && n.state === "failed" && policy.activeLocalStationIds?.has(n.station)))) {
+  const retained = (order, node) => node.held && policy.activeLocalStationIds?.has(node.station) &&
+    (node.state === "failed" || node.state === "parked" ||
+      node.state === "done" && findRecord(snap, "delivery", `dispatch:${attemptKey(order.id, node)}`)?.data?.ticket)
+  if (snap.orders.some(o => o.nodes.some(n => retained(o, n)))) {
     consider(at + 60_000)
   }
   for (const task of snap.tasks) {
@@ -185,17 +190,20 @@ export function nextDeadline(snap, policy, at) {
   }
 
   for (const rec of snap.records) {
+    if (rec.space === "delivery" && rec.data?.ticket?.status === "pending" && policy.activeLocalStationIds?.has(rec.data.stationId))
+      consider(Math.max(at + MIN_LEASE_FLOOR_MS, rec.data.ticket.retryAt))
     if (unfinishedRetirement(rec) && (policy.activeLocalStationIds?.has(rec.data.stationId) ||
         (policy.isHeadLocation && policy.stationsById?.has(rec.data.stationId)))) {
       consider(at + 60_000)
     }
-    if (rec.space === "notify" && rec.data?.status === "retrying") {
+    if (rec.space === "notify" && rec.data?.status === "retrying" &&
+        (isSaveAssignment(rec.data) || !orders.get(rec.data.orderId)?.replacedBy)) {
       const nextAt = rec.data.nextAttemptAt
       if (Number.isFinite(nextAt) && nextAt > at) consider(nextAt)
     }
   }
 
-  consider(nextFollowThroughDeadline(snap, at))
+  consider(nextFollowThroughDeadline(snap, at, policy.profile))
   consider(nextExternalMergeDeadline(snap, at))
 
   return Number.isFinite(earliest) ? earliest : null
@@ -280,6 +288,7 @@ export function createWorker({
     const blocked = []
 
     for (const order of snap.orders) {
+      if (order.replacedBy) continue
       for (const node of order.nodes) {
         if (node.state !== "waiting") continue
         if (!arePredecessorsDone(order, node)) continue
@@ -362,13 +371,24 @@ export function createWorker({
         })
         continue
       }
-      if (task.kind !== "station") continue
+      if (task.kind !== "station" || !["sent", "uncertain"].includes(task.state)) continue
       if (!policy.activeLocalStationIds.has(task.target)) continue
       const stationReg = policy.stationsById.get(task.target)
       if (!stationReg) continue
 
+      const delivery = findRecord(snap, "delivery", task.id)
+      if (delivery?.data?.ticket?.status === "pending") {
+        const { ticket, summary } = delivery.data
+        if (ticket.retryAt <= now()) {
+          const { order, node } = getOrderNode(snap, task.payload.orderId, task.payload.nodeId) ?? {}
+          if (!node?.held || node.state !== "reserved") continue
+          await reportTicket({ pass, policy, settings: state?.settings, order, task, node, prior: delivery, outcome: ticket.outcome, summary, work: ticket.work,
+            run: deps.adminForge, releaseNode, retry: true, now })
+        }
+        continue
+      }
+
       if (task.state === "sent") {
-        const delivery = findRecord(snap, "delivery", task.id)
         if (
           delivery?.data &&
           delivery.data.taskId === task.id &&
@@ -382,11 +402,7 @@ export function createWorker({
             now: now(),
             taskId: task.id,
             state: taskStateForOutcome(delivery.data.outcome),
-            result: {
-              outcome: delivery.data.outcome,
-              summary: delivery.data.summary ?? "",
-              ref: delivery.data.ref ?? null,
-            },
+            result: terminalResult(delivery.data),
           })
           reconciled.push({
             taskId: task.id,
@@ -1253,17 +1269,20 @@ export function createWorker({
    * Verifies safe release for a terminal node (never invokes forced worktree cleanup!).
    * With `checkOnly`, runs the same checks on a node in any state and releases nothing.
    */
-  async function releaseNode({ orderId, nodeId, expectedBranch, expectedHead, checkOnly = false }) {
+  async function releaseNode({ orderId, nodeId, expectedBranch, expectedHead, checkOnly = false, ticketWork = null }) {
     const policy = getPolicy()
     if (!pass || !policy?.ok) return { ok: false, code: "denied", reason: "policy_disabled" }
     const snap = await pass.read()
     const found = getOrderNode(snap, orderId, nodeId)
     if (!found) return { ok: false, code: "missing", reason: "node_not_found" }
     const { node } = found
-    if (!checkOnly && node.state !== "done" && node.state !== "failed") {
+    if (!checkOnly && !TERMINAL_OUTCOMES.has(node.state)) {
       return { ok: false, code: "conflict", reason: "node_not_terminal", state: node.state }
     }
     const retirementKey = attemptKey(orderId, node)
+    const ticket = findRecord(snap, "delivery", `dispatch:${retirementKey}`)?.data.ticket
+    const work = checkOnly ? ticketWork : ticket?.status === "verified" ? ticket.work : null
+    const preserve = node.state === "failed" || Boolean(work)
     const retirement = findRecord(snap, "board-retire", retirementKey)
     const preparation = unfinishedRetirement(retirement) ? retirement.data : null
     const pending = preparation?.state === "pending"
@@ -1275,7 +1294,7 @@ export function createWorker({
     if (!stationReg) return { ok: false, code: "missing", reason: "unregistered_station" }
     if (preparation) {
       const expectedHeld = preparation.state === "preparing"
-      if (checkOnly || node.held !== expectedHeld || node.state !== "failed" || preparation.stationId !== node.station || preparation.source !== node.source) {
+      if (checkOnly || node.held !== expectedHeld || !preserve || preparation.stationId !== node.station || preparation.source !== node.source) {
         return { ok: false, code: "blocked", reason: "board_retirement_pending" }
       }
       if (!recoverRetirementLock(node.station, kitchenHome, preparation.token)) {
@@ -1313,6 +1332,7 @@ export function createWorker({
     let didCleanup = false
     if (
       !checkOnly &&
+      !preserve &&
       node.state === "done" &&
       passWorktreeRec &&
       (passWorktreeRec.data?.state === "active" || passWorktreeRec.data?.state === "held") &&
@@ -1367,15 +1387,18 @@ export function createWorker({
         return { ok: false, code: "blocked", reason: "board_changed" }
       }
     }
-    const failed = !checkOnly && node.state === "failed" ? {
+    const failed = preserve && (!checkOnly || work) ? {
       orderId, nodeId, source: node.source, ticket: owner?.ticket, fromPass: owner?.fromPass,
-      hasPr: deliveries.some(r => r.data?.ref || r.data?.outcome === "pr-open"),
-      busy: snap.tasks.some(t => t.kind === "station" && !["done", "failed", "superseded"].includes(t.state) &&
+      work, baseBranch: policy.manifestsById?.get(node.station)?.forge?.baseBranch,
+      hasPr: deliveries.some(r => r.data?.ref || r.data?.hadPr || r.data?.outcome === "pr-open"),
+      busy: snap.tasks.some(t => t.kind === "station" && !TERMINAL_OUTCOMES.has(t.state) && t.state !== "superseded" &&
+        !(checkOnly && t.id === `dispatch:${retirementKey}`) &&
         (t.payload?.source === node.source || t.id.split("#")[0] === taskId)),
     } : null
     if (failed) {
       const task = snap.tasks.find(t => t.id === `dispatch:${attemptKey(orderId, node)}`)
-      if (failed.busy || !(await failedCookIdle(ctx, snap, task))) {
+      if (work && failed.hasPr) return { ok: false, reason: "pr_present" }
+      if (failed.busy || (!checkOnly && !(await failedCookIdle(ctx, snap, task)))) {
         return { ok: false, code: "blocked", reason: "active_cooks", worktreePath: boardEntry?.worktreePath }
       }
       const collision = [...activeStationOcc.entriesBySource.values()].some(other =>
@@ -1638,11 +1661,11 @@ export function createWorker({
 
     for (const order of snap.orders) {
       for (const node of order.nodes) {
-        if (node.state !== "done" && node.state !== "failed") continue
+        if (!TERMINAL_OUTCOMES.has(node.state)) continue
         if (!node.held && !pending.has(attemptKey(order.id, node))) continue
         if (!policy.activeLocalStationIds.has(node.station)) continue
         const res = await releaseNode({ orderId: order.id, nodeId: node.id })
-        if (node.state === "failed") {
+        if (node.state === "failed" || findRecord(snap, "delivery", `dispatch:${attemptKey(order.id, node)}`)?.data.ticket) {
           const attempt = attemptKey(order.id, node)
           const eventKey = `supervisor:save:${attempt}`
           const prior = findRecord(snap, "notify", eventKey)
@@ -1774,7 +1797,7 @@ export function createWorker({
           source = typeof backlogRec.data.source === "string" ? backlogRec.data.source : null
           adoptedFromBacklog = true
         } else {
-          if (task && (task.state === "done" || task.state === "failed")) {
+          if (task && TERMINAL_OUTCOMES.has(task.state)) {
             await reportOnce(`job:${rec.key}`, "lock_orphaned", "active_lock_without_handoff")
           }
           continue
@@ -1793,11 +1816,11 @@ export function createWorker({
             continue
           }
           const found = getOrderNode(snap, entry.orderId, entry.nodeId ?? "n1")
-          if (!found) {
+          if (!found || (entry.source && entry.source !== found.node.source)) {
             missingOrder = true
             break
           }
-          if (found.node.state === "done" || found.node.state === "failed") {
+          if (TERMINAL_OUTCOMES.has(found.node.state)) {
             pruned.push({ ...entry, finalStatus: found.node.state })
           } else {
             remaining.push(entry)
@@ -1874,7 +1897,7 @@ export function createWorker({
         continue
       }
       // A retained worktree consumes station capacity, not the single running job.
-      if (found.node.state !== "done" && found.node.state !== "failed") {
+      if (!TERMINAL_OUTCOMES.has(found.node.state)) {
         if (adoptedFromBacklog) {
           await pass.apply({
             type: "put",
@@ -1942,11 +1965,11 @@ export function createWorker({
           continue
         }
         const found = getOrderNode(snap, entry.orderId, entry.nodeId ?? "n1")
-        if (!found) {
+        if (!found || (entry.source && entry.source !== found.node.source)) {
           missingOrder = true
           break
         }
-        if ((found.node.state === "done" || found.node.state === "failed") && !found.node.held) {
+        if (TERMINAL_OUTCOMES.has(found.node.state) && !found.node.held) {
           pruned.push({ ...entry, finalStatus: found.node.state })
         } else {
           remaining.push(entry)
@@ -2101,7 +2124,7 @@ export function createWorker({
       const notifications = await step("notify", () => drainHeadNotifications({ ctx, pass, state, now }))
       const schedules = await step("schedule", tickSchedules)
       const jobs = await step("jobs", pumpJobs)
-      if (Array.isArray(jobs) && jobs.some((j) => j?.outcome === "handed_off" || j?.lockHeld)) {
+      if (Array.isArray(jobs) && jobs.some((j) => j?.outcome === "handed_off" || j?.outcome?.status === "dispatched" || j?.lockHeld)) {
         const extraAdmit = await step("admit", admitWaitingNodes)
         if (extraAdmit?.admitted?.length) {
           admission?.admitted?.push?.(...extraAdmit.admitted)

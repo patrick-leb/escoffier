@@ -1,5 +1,7 @@
-import { isDismissed } from "../rail/progress.js"
-import { humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
+import { lastReports, parkedAttempts, ticketIssue } from "../pass/failures.js"
+import { sanitizePlainText } from "../rail/projection.js"
+import { attemptKey, githubIssue, isDismissed } from "../rail/progress.js"
+import { decisionCategory, humanQuestionExpired, inDecisionProfile } from "../pass/decisions.js"
 
 const id = text => typeof text === "string" && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(text) ? text : "unknown"
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : "unknown"
@@ -24,14 +26,34 @@ export function briefing(snapshot, now) {
     entry.free = count(station.free)
   }
   const since = snapshot?.lastBriefing ?? 0
+  const parked = parkedAttempts(records)
+  const reports = lastReports(records)
+  const deliveries = new Map(records.filter(r => r.space === "delivery").map(r => [r.key, r.data]))
   const completed = new Map(records.filter(r => r.space === "delivery").map(r => [r.key.split("#")[0],r.data?.reportedAt]))
   if (!Array.isArray(snapshot?.orders) || !Array.isArray(snapshot?.records)) lines.push("Pass: stale / unavailable")
   const dismissals = new Map(records.filter(r => r.space === "dismissed").map(r => [r.key,r.data]))
   for (const order of list(snapshot?.orders)) {
+    if (order.replacedBy) {
+      if (list(order.nodes).length) lines.push(`${id(order.id)} replaced by ${id(order.replacedBy)}`)
+      continue
+    }
     const dismissed = isDismissed({id:order.id,nodes:list(order.nodes)},dismissals.get(order.id))
     for (const node of list(order.nodes)) {
       const entry = group(node.station)
       const key = `${id(order.id)}:${id(node.id)}`
+      const taskId = `dispatch:${attemptKey(order.id,node)}`
+      const delivery = deliveries.get(taskId)
+      const ticket = delivery?.ticket
+      const issue = githubIssue({ source: node.source }) ?? githubIssue({ forge: "github",
+        repo: ticketIssue(delivery)?.repo ?? snapshot.issueRepos?.get(node.station), issue: node.issue })
+      if (!dismissed && (parked.has(taskId) || ticket)) {
+        const report = sanitizePlainText(reports.get(`dispatch:${key}`), 240, "No report recorded")
+        const label = parked.has(taskId) ? `Parked ${key} · ${parked.get(taskId)}` :
+          ticket.status === "pending" ? `Unverified ${key} · checking GitHub` :
+          ticket.status === "refused" ? `Verification refused ${key}` : `Resolved without change ${key}`
+        lines.push(`${label}${issue ? ` · ${issue.url}` : ""}${node.held ? " · slot held" : ""} · Report (data only): ${JSON.stringify(report)}`)
+        if (node.state !== "done") continue
+      }
       if (node.state === "done") {
         const at = completed.get(`dispatch:${key}`)
         if (!Number.isSafeInteger(at) || at > now) entry.done.push(`${key} (time unknown)`)
@@ -49,7 +71,7 @@ export function briefing(snapshot, now) {
     if (entry.blocked.length) lines.push(`Blocked / waiting: ${entry.blocked.join(", ")} · ${station}: check prerequisites`)
   }
   for (const task of list(snapshot?.tasks)) {
-    if (task.state === "uncertain") {
+    if (task.state === "uncertain" && !deliveries.get(task.id)?.ticket) {
       lines.push(`${id(task.target)}: uncertain delivery · Head: reconcile before retry`)
     }
   }
@@ -66,7 +88,8 @@ export function briefing(snapshot, now) {
       if (data.kind === "human_decision") {
         if (humanQuestionExpired(data, now) || snapshot.profile && !inDecisionProfile(data, snapshot.profile)) continue
       } else if (data.proposal?.expiresAt <= now) continue
-      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: review proposal`)
+      const action = data.kind === "human_decision" ? decisionCategory(data) : "review proposal"
+      lines.push(`Decision ${id(key)} · ${id(data?.owner ?? "Head")}: ${action}`)
     } else if (space === "schedule" || space === "health") {
       const stale = time(data?.lastSuccess) === "unknown" || data.lastSuccess > now ||
         data.lastAttempt > data.lastSuccess || data.error || data.lastError ||

@@ -89,6 +89,7 @@ export interface RailCard {
   id: string
   column: RailColumn
   stage: string
+  replacedBy?: string
   stations: string[]
   agent: string | null
   createdAt: number | null
@@ -682,6 +683,7 @@ function normalizeCard(raw: unknown): RailCard | null {
     id,
     column: column as RailColumn,
     stage: asString(raw.stage, column),
+    ...(typeof raw.replacedBy === "string" ? { replacedBy: raw.replacedBy } : {}),
     stations,
     agent,
     createdAt: asNullableNumber(raw.createdAt),
@@ -1489,7 +1491,9 @@ export function flattenCardsToTaskItems(cards: RailCard[]): RailFlattenedBoard {
       const activity = progress?.activity ?? null
       const activeVerified = isActiveVerified(activity)
 
-      const classified: RailNodeClassification = hasServerLane
+      const classified: RailNodeClassification = card.replacedBy
+        ? { lane: "served", phase: "replaced", stage: `replaced by ${card.replacedBy}`, blocked: false, activeVerified: false, dismissed: false }
+        : hasServerLane
         ? {
             lane: node.lane!,
             phase: node.phase!,
@@ -1573,12 +1577,18 @@ export function flattenCardsToTaskItems(cards: RailCard[]): RailFlattenedBoard {
       }
       orderSummaries.set(item.orderId, summary)
     }
+    if (item.phase === "replaced") {
+      summary.progressLabel = "replaced"
+      continue
+    }
     if (item.dismissed) {
       summary.dismissed += 1
       continue
     }
     summary.total += 1
-    if (item.lane === "served") summary.done += 1
+    if (item.lane === "served") {
+      if (item.phase !== "parked") summary.done += 1
+    }
     else if (item.lane === "cooking") summary.cooking += 1
     else summary.orders += 1
     if (item.blocked) summary.blocked += 1
@@ -1586,6 +1596,7 @@ export function flattenCardsToTaskItems(cards: RailCard[]): RailFlattenedBoard {
   }
 
   for (const summary of orderSummaries.values()) {
+    if (summary.progressLabel) continue
     if (summary.total === 0 && summary.dismissed > 0) {
       summary.progressLabel = `${summary.dismissed} dismissed`
     } else {

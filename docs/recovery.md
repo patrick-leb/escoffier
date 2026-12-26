@@ -39,9 +39,11 @@ In the [DAG lab](offline.md#lab-1-release-two-branches-of-an-order), `cart` is a
 | `sent` | `reserved` | Prompt receipt recorded. Check for a terminal report awaiting reconciliation. |
 | `uncertain` | `reserved` | The effect may have happened. Inspect evidence, then [cancel or retry](#cancel-or-retry-a-stuck-order). |
 | `superseded` | Any | An old attempt of a retried node. The current task is `dispatch:<order>:<node>#<attempt>`. |
-| `done` or `failed` | Same terminal state | The slot remains occupied until `held` becomes `false`. Only `done` unblocks dependents. |
+| `done`, `parked` or `failed` | Same terminal state | The slot remains occupied until `held` becomes `false`. Only `done` unblocks dependents. |
 
-**Crash after the report:** The station recorded `done` or `failed` in `delivery` but the worker stopped before finishing the `sent` task. On the next tick at the active local station, the worker automatically finishes the task from that record if the task ID, station ID and source all match. It does not prompt the station again. A missing, nonterminal or mismatched record cannot finish the task. Check a fresh snapshot after the tick; [slot release](#no-free-slots) is a separate check.
+**Crash after the report:** The station recorded `done`, `parked` or `failed` in `delivery` but the worker stopped before finishing the `sent` task. On the next tick at the active local station, the worker automatically finishes the task from that record if the task ID, station ID and source all match. It does not prompt the station again. A missing, nonterminal or mismatched record cannot finish the task. Check a fresh snapshot after the tick; [slot release](#no-free-slots) is a separate check.
+
+An issue report marked `verification-pending` waits for GitHub. The station retries the read automatically after restart. A mismatch goes back to the cook for correction. Verified `resolved-without-change` counts as `done`; `parked` does not. Start a new order with `replaces` only when explicitly asked to revisit a parked issue.
 
 **Crash before the receipt:** A worker sends `dispatch:cart:api` but stops before recording the receipt. On `recover`, an expired `leased` task becomes `uncertain`, not `pending`. The worker can resolve a matching terminal delivery directly. Otherwise it requires a valid bound root and exact `escoffierDispatchId` in session message metadata to recover `sent`. Any accompanying station, order and node IDs must also agree. A prompt containing the ID, a similar ID (`n1` versus `n10`), a missing binding or compacted history is not proof. With insufficient evidence the hold remains and the worker never automatically requeues the dispatch. Preserve the records for operator review; do not create a replacement order.
 
@@ -59,7 +61,11 @@ Replaying an identical successful operation ID returns the saved receipt, **not*
 
 Some faults repair themselves. If a worker stops while it creates a station session, another attempt takes over the half-made binding after two minutes. If a dispatch fails **before** the prompt is sent, its task returns to `pending` and tries again after 30, 120 and then every 480 seconds. An ambiguous send is never repeated automatically.
 
-When station supervisors are enabled in `auto` mode without a custom `verifyConsent` verifier, autonomous follow-through runs cheapest-first with cooldowns: up to **2** idle cook nudges, a notification to the persistent `supervisor:<stationId>` session, up to **3** guarded `pass_recover` retries, and finally a pending `human_decision` escalation (`pass_escalate`). It never sets `humanApproved`. When `verifyConsent` is installed or mode is not `auto`, follow-through fails closed to escalate-only. Resolve pending `human_decision` records via `pass_recover` with `action: "answer"`, `decisionId`, and `answer`. Host-owned worktree cleanup checks cleanliness via `evaluateCleanup`, allows deleting pure disposable ignored directories such as `node_modules`, holds on `.env*` or sensitive paths, and never invokes `git worktree remove --force`.
+With station supervisors enabled, the host nudges an idle cook up to twice, then notifies the station supervisor. In `auto` mode without a custom `verifyConsent`, it tries up to three guarded retries. **At the limit it parks the failed attempt, not a question for you.** It must prove a live cook has stopped first. Outside `auto` or with `verifyConsent`, the host does not stop or retry a cook automatically. A failed report marked `noRetryReason` skips recovery and Sous Chef investigation immediately.
+
+The Rail and briefing show the reason and a report excerpt. `pass_status` keeps the full report. Head Chef gets one quiet parking notice per attempt. Parking survives restarts, preserves work and releases the slot only after the usual checks. Unrelated orders can continue. Ask Head Chef to retry explicitly to start a new attempt. On upgrade, the host retires matching open supervisor recovery-limit questions without answering them. It leaves other current questions open.
+
+Host-owned worktree cleanup checks cleanliness via `evaluateCleanup`, allows deleting pure disposable ignored directories such as `node_modules`, holds on `.env*` or sensitive paths, and never invokes `git worktree remove --force`.
 
 Dismissal stops supervisor follow-through for the failed attempts it records. If you retry one node, the supervisor can follow up on that new attempt while the other dismissed failures stay quiet.
 
@@ -101,7 +107,7 @@ An admin order that stopped keeps its receipts. Ask Head Chef to [retry it](#can
 
 ## No free slots
 
-Each tick, including the first after restart, reconciles `sent` and `uncertain` tasks, checks terminal holds at active local stations, then considers new admissions. Both `done` and `failed` nodes can release a slot after verified absence. A direct report-only order has no bypass.
+Each tick, including the first after restart, reconciles `sent` and `uncertain` tasks, checks terminal holds at active local stations, then considers new admissions. Terminal nodes can release a slot after verified absence. A direct report-only order has no bypass. Both issue outcomes without a PR use the same non-deleting retirement checks as failed attempts.
 
 1. Check the kitchen home, station, source and [ticket mappings](recipes.md#reconcile-a-legacy-ticket). For a failed node without a PR, the worker can retire an owned Pass worktree or an `ESCALATED`/`FAILED` legacy entry once cooks stop. The checkout must be absent or clean, including ignored files, with any local branch tip reachable from a cached `origin` ref. Under the manager's `board.json.lock` directory lock, the worker archives the exact entry in `history` so it no longer counts toward `active`. It never deletes the checkout or branch.
 2. A missing board or archived ticket alone proves nothing. The worker checks source mappings, board history, candidate paths, the station worktree directory and Git worktree registrations. A matching orphan, unsafe symlink or unverifiable inspection can keep the slot occupied. A pure direct order can release without a board **after** the absence checks pass.

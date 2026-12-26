@@ -311,6 +311,7 @@ export function normalizeCard(raw) {
     id,
     column,
     stage: asString(raw.stage, "queued"),
+    ...(typeof raw.replacedBy === "string" ? { replacedBy: raw.replacedBy } : {}),
     stations,
     agent: typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null,
     createdAt: asFiniteNumberOrNull(raw.createdAt),

@@ -39,11 +39,12 @@ async function briefing({ pass, service, policy, stations, now, job }, send) {
     .map(entry => entry.job.id))
   const records = snapshot.records.filter(({ space, key, data }) =>
     (["health", "schedule"].includes(space) && jobs.has(key)) ||
-    space === "dismissed" || space === "program" || (space === "delivery" && ids.has(data.stationId)))
+    space === "dismissed" || space === "program" || (["delivery", "followthrough"].includes(space) && ids.has(data.stationId)))
   const scoped = {
     records,
+    issueRepos: new Map(stations.map(({ reg }) => [reg.id, reg.forgeRepo])),
     stations: [...ids].map(id => ({ id, product: policy.catalog.find(c => c.station === id)?.product })),
-    orders: snapshot.orders.map(({ id, nodes }) => ({ id, nodes: nodes.filter(n => ids.has(n.station)) })),
+    orders: snapshot.orders.map(({ id, nodes, replacedBy }) => ({ id, replacedBy, nodes: nodes.filter(n => ids.has(n.station)) })),
     tasks: snapshot.tasks.filter(t => t.kind === "station" ? ids.has(t.target) : jobs.has(t.target)),
     lastBriefing: records.find(r => r.space === "schedule" && r.key === job.id)?.data.lastSuccess,
   }

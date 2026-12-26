@@ -29,7 +29,7 @@ export const VALID_REPORT_OUTCOMES = new Set([
   "done",
   "failed",
 ])
-export const TERMINAL_OUTCOMES = new Set(["done", "failed", "triaged"])
+export const TERMINAL_OUTCOMES = new Set(["done", "failed", "parked", "triaged"])
 // Pass tracks successful completion separately from what the station accomplished.
 export const taskStateForOutcome = outcome => outcome === "triaged" ? "done" : outcome
 

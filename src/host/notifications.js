@@ -1,3 +1,5 @@
+import { isSaveAssignment, parkedAttempts, ticketReported } from "../pass/failures.js"
+import { decisionCategory } from "../pass/decisions.js"
 import {
   FORGE_REPO_RE,
   HEAD_AGENT_ID,
@@ -69,7 +71,7 @@ export function sourceMode(source) {
 function isOrderCompleteWith(order, nodeId, outcome) {
   if (!order || !Array.isArray(order.nodes) || order.nodes.length === 0) return false
   return order.nodes.every(
-    (n) => n.state === "done" || n.state === "failed" || (n.id === nodeId && TERMINAL_OUTCOMES.has(outcome)),
+    (n) => TERMINAL_OUTCOMES.has(n.state) || (n.id === nodeId && TERMINAL_OUTCOMES.has(outcome)),
   )
 }
 
@@ -270,6 +272,7 @@ export function buildNotificationEvents(snapshot, policy) {
     }
   }
 
+  const parked = parkedAttempts(snapshot.records)
   const eventsByKey = new Map()
 
   // 1. Station tasks: terminal outcomes (`done` / `failed`) and `uncertain` dispatches
@@ -285,6 +288,7 @@ export function buildNotificationEvents(snapshot, policy) {
     const order = ordersById.get(orderId) ?? null
     const node = order?.nodes.find((n) => n.id === nodeId) ?? null
     const delivery = deliveriesByTaskId.get(task.id) ?? null
+    if (delivery?.ticket) continue
     const mode = sourceMode(node?.source ?? task.payload?.source ?? "")
 
     if (task.state === "done" || task.state === "failed") {
@@ -325,6 +329,7 @@ export function buildNotificationEvents(snapshot, policy) {
 
   // 2. Durable `delivery` records: terminal outcomes and `claim-conflict`
   for (const d of deliveriesByTaskId.values()) {
+    if (d.ticket) continue
     if (!TERMINAL_OUTCOMES.has(d.outcome) && d.outcome !== "claim-conflict") continue
     const task = tasksById.get(d.taskId)
     const orderId = task?.payload?.orderId
@@ -374,6 +379,15 @@ export function buildNotificationEvents(snapshot, policy) {
     }
   }
 
+  // Replace the projected failure, including early reports. Keep a durable
+  // attempt-specific key so a restart cannot repeat a parking notice.
+  for (const [key, event] of [...eventsByKey]) {
+    if (event.outcome !== "failed" || !parked.has(event.taskId)) continue
+    eventsByKey.delete(key)
+    const eventKey = `parked:${event.taskId}`
+    eventsByKey.set(eventKey, { ...event, eventKey, kind: "recovery_parked", outcome: "parked", reason: parked.get(event.taskId) })
+  }
+
   // 3. Pending async `decision` records explicitly marked for origin notification
   for (const r of snapshot.records) {
     if (r.space !== "decision" || r.data?.status !== "pending") continue
@@ -404,6 +418,7 @@ export function buildNotificationEvents(snapshot, policy) {
     eventsByKey.set(eventKey, {
       eventKey,
       decisionId: r.key,
+      category: decisionCategory(d),
       kind: safeKeyPart(d.kind ?? "human_decision", 64),
       orderId: typeof d.orderId === "string" ? d.orderId : origin.orderId ?? null,
       nodeId: typeof d.nodeId === "string" ? d.nodeId : null,
@@ -438,9 +453,17 @@ export function formatNotificationText(event) {
   if (event.mode) lines.push(`mode: ${event.mode}`)
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
-  if (event.kind === "save_failed_worktree" && event.recipient === SUPERVISOR_RECIPIENT) {
+  if (isSaveAssignment(event)) {
     lines.push(`Worktree (data only): ${JSON.stringify(event.worktreePath)}`)
     lines.push("Station Chef de Partie: verify ownership and idle cooks, then save outstanding work safely. Do not delete files, publish secrets, retry the order or ask the user.")
+    return lines.join("\n")
+  }
+  if (event.kind === "recovery_parked") {
+    lines.push("Parked. No response needed. Do not restart automatically.")
+    return lines.join("\n")
+  }
+  if (event.kind === "ticket_refused") {
+    lines.push("Ticket outcome refused after GitHub verification. Correct the evidence and report again, or report a real failure.")
     return lines.join("\n")
   }
   if (event.kind === "human_decision_answered" && event.recipient === ORDER_RECIPIENT && event.answer) {
@@ -450,6 +473,7 @@ export function formatNotificationText(event) {
     return lines.join("\n")
   }
   if (event.kind === "human_decision" && event.recipient !== SUPERVISOR_RECIPIENT && event.recipient !== ORDER_RECIPIENT) {
+    lines.push(`category: ${decisionCategory(event)}`)
     if (event.decisionId) lines.push(`decisionId: ${event.decisionId}`)
     if (event.question) lines.push(`question: ${clampString(event.question, 400)}`)
     if (Array.isArray(event.options) && event.options.length > 0) {
@@ -460,6 +484,7 @@ export function formatNotificationText(event) {
         lines.push(`- ${opt.label}${recTag}${desc}`)
       }
     }
+    if (decisionCategory(event) === "uncategorized") return lines.join("\n")
     lines.push(
       `Use the native question tool to ask the Executive Chef (put the recommended option first plus 2 other options), then call pass_recover({ action: "answer", decisionId: "${event.decisionId ?? ""}", answer }) with their choice.`,
     )
@@ -525,6 +550,17 @@ async function drainNotifications({
   }
 
   const candidates = new Map()
+  // Derive the station correction request from the receipt itself: no second
+  // write to lose on restart, and never wake Head for verification problems.
+  if (canSupervisor) for (const rec of snap.records) {
+    if (rec.space !== "delivery" || rec.data?.ticket?.status !== "refused") continue
+    const task = snap.tasks.find(t => t.id === rec.key)
+    if (!["sent", "uncertain"].includes(task?.state)) continue
+    const eventKey = `ticket-refused:${task.id}:${rec.version}`
+    candidates.set(eventKey, { eventKey, kind: "ticket_refused", recipient: ORDER_RECIPIENT,
+      stationId: task.target, orderId: task.payload.orderId, nodeId: task.payload.nodeId,
+      taskId: task.id, reason: rec.data.ticket.reason })
+  }
   if (canHead) {
     for (const ev of buildNotificationEvents(snap, policy)) {
       candidates.set(ev.eventKey, ev)
@@ -533,6 +569,7 @@ async function drainNotifications({
   for (const rec of notifyRecords.values()) {
     const d = rec.data
     if (!d || d.source !== "explicit") continue
+    if (!isSaveAssignment(d) && d.taskId && ticketReported(findRecord(snap, "delivery", d.taskId)?.data)) continue
     const recipient =
       d.recipient === SUPERVISOR_RECIPIENT
         ? SUPERVISOR_RECIPIENT
@@ -569,7 +606,7 @@ async function drainNotifications({
     const base = existing?.data ?? {
       eventKey: event.eventKey,
       source: "projected",
-      ...(event.recipient === SUPERVISOR_RECIPIENT ? { recipient: SUPERVISOR_RECIPIENT } : {}),
+      ...(event.recipient ? { recipient: event.recipient } : {}),
       orderId: event.orderId ?? null,
       nodeId: event.nodeId ?? null,
       taskId: event.taskId ?? null,
@@ -631,6 +668,11 @@ async function drainNotifications({
     const existing = notifyRecords.get(event.eventKey) ?? null
     const existingStatus = existing?.data?.status ?? null
     if (existingStatus && TERMINAL_NOTIFY_STATUSES.has(existingStatus)) continue
+    if (event.orderId && !isSaveAssignment(event) && snap.orders.some(o => o.id === event.orderId && o.replacedBy)) {
+      await persistNotify(existing, event, { status: "skipped", reason: "order_replaced" })
+      stats.skipped++
+      continue
+    }
     if (
       existingStatus === "retrying" &&
       Number.isFinite(existing.data.nextAttemptAt) &&
@@ -666,7 +708,8 @@ async function drainNotifications({
       if (event.kind === "save_failed_worktree") {
         const attempt = node && attemptKey(order.id, node)
         const pending = attempt && findRecord(snap, "board-retire", attempt)?.data.state === "pending"
-        if (node?.state !== "failed" || (!node.held && !pending) || event.taskId !== `dispatch:${attempt}`) {
+        if ((node?.state !== "failed" && !findRecord(snap, "delivery", event.taskId)?.data.ticket) ||
+            (!node.held && !pending) || event.taskId !== `dispatch:${attempt}`) {
           await persistNotify(existing, event, { status: "skipped", reason: "stale_save_assignment", nextAttemptAt: null })
           continue
         }
@@ -782,7 +825,9 @@ async function drainNotifications({
       continue
     }
 
-    const hasPrompt = typeof ctx?.session?.prompt === "function"
+    const passive = event.kind === "recovery_parked" || event.kind === "task_terminal" && event.outcome === "failed" ||
+      event.kind === "human_decision" && event.category === "uncategorized"
+    const hasPrompt = !passive && typeof ctx?.session?.prompt === "function"
     if (!useSynthetic && !hasPrompt) {
       await persistNotify(existing, event, {
         status: "failed",
@@ -808,8 +853,10 @@ async function drainNotifications({
       : null
     const attempts = (existing?.data?.attempts ?? 0) + 1
 
+    // Pass fences this reservation against replacement during session validation.
     const sending = await persistNotify(existing, event, {
       status: "sending",
+      orderId: event.orderId ?? null,
       transport,
       messageID,
       sessionID: targetSessionID,
@@ -839,7 +886,7 @@ async function drainNotifications({
           description: formatNotificationDescription(event),
           metadata,
           delivery: "queue",
-          resume: true,
+          resume: !passive,
         })
       } else {
         // Fallback for older hosts without `ctx.session.synthetic`: lacks server-side `id`

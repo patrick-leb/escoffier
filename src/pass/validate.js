@@ -31,7 +31,7 @@ export function backlogJob(order) {
 export function runningHandoffs(orders, job, latest, except = null) {
   const latestIds = Array.isArray(latest) ? new Set(latest.filter(Boolean)) : new Set(latest ? [latest] : [])
   return orders.filter(o => o.id !== except && (latestIds.has(o.id) || backlogJob(o) === job) &&
-    o.nodes.some(n => n.state !== "done" && n.state !== "failed"))
+    o.nodes.some(n => !["done", "failed", "parked"].includes(n.state)))
 }
 
 export function runningHandoff(orders, job, latest, except = null) {
@@ -108,8 +108,30 @@ export function envelope(input) {
   return null
 }
 
+export function validReplacements(ids, successor) {
+  return Array.isArray(ids) && ids.every(slug) && !ids.includes(successor) && new Set(ids).size === ids.length
+}
+
+// A terminal hold protects cleanup, not a running cook. Reserved includes
+// pending, leased, sent and uncertain deliveries until Pass settles them.
+export function replacementError(orders, ids) {
+  const byId = new Map(orders.map(order => [order.id, order]))
+  for (const orderId of ids) {
+    const order = byId.get(orderId)
+    if (!order) return {code: "missing", reason: "unknown_predecessor", orderId}
+    if (order.replacedBy) return {code: "conflict", reason: "already_replaced", orderId, replacedBy: order.replacedBy}
+    const active = order.nodes.find(n => !["failed", "done", "parked", "waiting"].includes(n.state))
+    if (active) return {code: "blocked", reason: "predecessor_running", orderId, nodeId: active.id,
+      nextAction: `Order ${orderId} still has active work. Wait for ${active.id} to stop before replacing it.`}
+    if (!order.nodes.some(n => n.state === "failed" || n.state === "parked"))
+      return {code: "conflict", reason: "predecessor_not_failed", orderId}
+  }
+}
+
 function dag(order) {
-  if (!exact(order, ["id", "nodes"]) || !slug(order.id) ||
+  const replaces = object(order) && Object.hasOwn(order, "replaces")
+  if (!exact(order, replaces ? ["id", "nodes", "replaces"] : ["id", "nodes"]) || !slug(order.id) ||
+      replaces && !validReplacements(order.replaces, order.id) ||
       !Array.isArray(order.nodes) || !order.nodes.length) return false
   const sources = new Set()
   const children = new Map()
@@ -117,7 +139,9 @@ function dag(order) {
   const ready = []
   for (const n of order.nodes) {
     const granted = object(n) && Object.hasOwn(n, "allow")
-    if (!exact(n, granted ? [...nodeFields, "allow"] : nodeFields) ||
+    const issue = object(n) && Object.hasOwn(n, "issue")
+    if (!exact(n, [...nodeFields, ...(granted ? ["allow"] : []), ...(issue ? ["issue"] : [])]) ||
+        issue && (!integer(n.issue) || n.issue < 1 || n.issue > 999999999) ||
         granted && !(isAdmin(n.source) && Array.isArray(n.allow) && n.allow.every(slug)) ||
         !slug(n.id) || !slug(n.station) || !key(n.source) ||
         children.has(n.id) || sources.has(n.source) ||
@@ -156,7 +180,10 @@ function recordKey(space, name) {
 export function valid(c) {
   const guarded = c.type === "put" && Object.hasOwn(c, "rev")
   if (guarded && !integer(c.rev)) return false
-  if (!exact(c, ["type", "id", "now", ...fields.get(c.type), ...(guarded ? ["rev"] : [])])) return false
+  const conditional = c.type === "submit" && Object.hasOwn(c, "ifTask")
+  if (conditional && (!exact(c.ifTask, ["id", "state"]) || !key(c.ifTask.id) ||
+      !["failed", "sent", "uncertain"].includes(c.ifTask.state))) return false
+  if (!exact(c, ["type", "id", "now", ...fields.get(c.type), ...(guarded ? ["rev"] : []), ...(conditional ? ["ifTask"] : [])])) return false
   switch (c.type) {
     case "submit": return dag(c.order)
     case "reserve": return slug(c.orderId) && slug(c.nodeId) && integer(c.limit) && c.limit > 0 &&
@@ -178,8 +205,8 @@ export function valid(c) {
     case "resolve":
       if (!key(c.taskId) || !(c.result === null || object(c.result) &&
           Buffer.byteLength(JSON.stringify(c.result)) <= 65536)) return false
-      if (c.type === "finish") return ["done", "failed"].includes(c.state)
-      if (c.type === "resolve") return ["pending", "sent", "done", "failed"].includes(c.state)
+      if (c.type === "finish") return ["done", "failed", "parked"].includes(c.state)
+      if (c.type === "resolve") return ["pending", "sent", "done", "failed", "parked"].includes(c.state)
       return integer(c.fence) && c.fence >= 0 && (c.state === "pending"
         ? integer(c.due) && c.due >= c.now
         : ["sent", "done", "failed", "uncertain"].includes(c.state) && c.due === null)

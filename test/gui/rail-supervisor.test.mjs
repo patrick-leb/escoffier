@@ -983,11 +983,11 @@ test("projection: prose escalation reason+summary projects to question with null
   })
 
   assert.equal(projected.decisions.length, 3)
-  assert.equal(projected.decisions[0].question, "Should we widen the cove channel?")
+  assert.equal(projected.decisions[0].question, "[uncategorized] Should we widen the cove channel?")
   assert.equal(projected.decisions[0].reason, null)
-  assert.equal(projected.decisions[1].question, "Which target branch?")
+  assert.equal(projected.decisions[1].question, "[uncategorized] Which target branch?")
   assert.equal(projected.decisions[1].reason, null)
-  assert.equal(projected.decisions[2].question, "Token issue")
+  assert.equal(projected.decisions[2].question, "[uncategorized] Token issue")
   assert.equal(projected.decisions[2].reason, "redacted_reason")
 })
 
@@ -1033,7 +1033,7 @@ test("structured escalation options project through RPC and render cleanly witho
   assert.ok(d.question.length <= 400)
   assert.equal(d.question.endsWith("…"), true)
   // Word-boundary check: truncation cut cleanly at a space before "…".
-  assert.equal(longWords.startsWith(`${d.question.slice(0, -1)} `), true)
+  assert.equal((`[uncategorized] ${longWords}`).startsWith(`${d.question.slice(0, -1)} `), true)
   assert.equal(d.options.length, 3)
   assert.equal(d.options[0].recommended, true)
   assert.equal(d.options[0].description, "Preserve lift & cove_breeze")

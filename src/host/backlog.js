@@ -4,6 +4,7 @@ import {
   FORGE_REPO_RE,
   GITHUB_SOURCE_RE,
   SAFE_ID_RE,
+  TERMINAL_OUTCOMES,
   clampString,
   hasOnlyAllowedKeys,
   isAdminSource,
@@ -568,7 +569,7 @@ function compareBacklogIssues(a, b, { order = "oldest", priorityRanks }) {
   return Date.parse(a.created_at) - Date.parse(b.created_at) || a.number - b.number
 }
 
-function buildExcludedLabels(manifest, extraLabels) {
+export function buildExcludedLabels(manifest, extraLabels) {
   const excluded = new Set(DEFAULT_EXCLUDED_LABELS)
   for (const label of [manifest?.intake?.claimLabel, manifest?.intake?.blockedLabel]) {
     if (typeof label === "string" && label.trim().length > 0) {
@@ -703,7 +704,7 @@ function collectTrackedAndSuppressedSources(snapshot, occupancy) {
 
   for (const order of snapshot.orders ?? []) {
     const isBacklogOrder = backlogOrderIds.has(order.id)
-    const isDismissedOrder = dismissedOrderIds.has(order.id)
+    const isDismissedOrder = order.replacedBy || dismissedOrderIds.has(order.id)
     for (const node of order.nodes ?? []) {
       if (typeof node.source === "string") {
         tracked.add(node.source)
@@ -841,8 +842,8 @@ export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
     "",
     "Workflow:",
     `1. Verify claim ownership before starting work (open, unassigned, exact repo ${repo}, claim label applied, no blocked label). If unavailable or already claimed, report claim-conflict and stop.`,
-    "2. Report claimed with ref null and wait for acceptance. Assess relevance first. Close the issue ONLY if verified obsolete or already resolved. If discovered after worktree-ready, safely remove the clean investigation worktree first, never discard changes. Report triaged with concrete evidence in summary and ref null, never done. Never use triaged after PR activity.",
-    "3. If ambiguous or a product decision is needed, leave it for a human (apply needs-human), do NOT guess, and record suppression so repeat pickup is suppressed.",
+    "2. Report claimed with ref null and wait for acceptance. Assess relevance first: close the issue ONLY if verified obsolete or already resolved with concrete evidence. Comment why, close with a reason and report resolved-without-change (or triaged before starting a build after removing any clean investigation worktree).",
+    "3. If information is missing, comment what is needed, leave it open, apply needs-info or needs-human and report parked. Interrupt only for security or product purpose.",
     "4. Otherwise execute normal build and landing per station rules (including farm/train and review holds).",
   ].join("\n")
 }
@@ -1025,7 +1026,7 @@ export function buildBacklogStateData(baseData, activeOrders, emptyFields = {}) 
 function isOrderNodeLive(snap, entry) {
   const order = (snap.orders ?? []).find((o) => o.id === entry.orderId)
   const node = order?.nodes?.find((n) => n.id === (entry.nodeId ?? "n1"))
-  return Boolean(node && node.state !== "done" && node.state !== "failed")
+  return Boolean(node && !TERMINAL_OUTCOMES.has(node.state))
 }
 
 function collectLiveBacklogOrders(snap, jobId, stateData) {

@@ -28,12 +28,15 @@ import {
 } from "../../src/host/backlog.js"
 import { SAFE_ID_RE } from "../../src/host/constants.js"
 import { start } from "../../src/host/index.js"
+import { reportTicket } from "../../src/host/ticket.js"
 import { bindProviders } from "../../src/host/providers.js"
 import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { RailRpc } from "../../src/rail/rpc.js"
+import { projectRail } from "../../src/rail/projection.js"
 import { createWorker, nextDeadline } from "../../src/host/worker.js"
 import { formatNotificationText } from "../../src/host/notifications.js"
 import { executeRecoverAction } from "../../src/host/recover-tool.js"
+import { followThroughTick, MAX_AUTO_RECOVERS } from "../../src/host/supervisor.js"
 import {
   createDemoManifest,
   createFakeCtx,
@@ -345,6 +348,8 @@ test("runBacklogJob skips timeline-linked open PR and selects next oldest eligib
   const brief = order.nodes[0].brief
   assert.match(brief, /UNTRUSTED DATA/)
   assert.match(brief, /needs-human/)
+  assert.match(brief, /close with a reason and report resolved-without-change/)
+  assert.match(brief, /leave it open.*report parked/)
   assert.doesNotMatch(brief, /SECRET_UNTRUSTED_TITLE|SECRET_UNTRUSTED_BODY/)
 
   const stateRec = snap.records.find((r) => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID)
@@ -591,6 +596,115 @@ test("persistent jobrun lock stays active across restart until terminal, indepen
   assert.equal(blRec.data.state, "done")
 })
 
+for (const slots of [1, 2]) test(`a verified parked handoff frees one of ${slots} slots and serves the next issue`, async t => {
+  const { pass, policy, manifest, sb, realRepo } = await createPassFixture(t)
+  policy.manifestsById.set(STATION_ID, { ...manifest, maxConcurrentWorktrees: slots })
+  const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+  const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308), makeIssue(1309)] })
+  let clock = NOW
+  const now = () => ++clock
+  const worker = createWorker({ workerId: "ticket", ctx, pass, policy, state: { policy, enabledAgents: {} }, now,
+    kitchenHome: sb.kitchenHome, deps: { disableTimer: true, jobHandlers: {
+      [JOB_ID]: args => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO, maxConcurrent: slots }) }),
+    } } })
+  const runJob = async id => {
+    await pass.apply({ type: "enqueue", id, now: NOW, taskId: `job:${id}`, kind: "job", target: JOB_ID, payload: { runId: id }, due: NOW })
+    await worker.tick()
+  }
+  await runJob("first")
+  const snap = await pass.read()
+  const order = snap.orders[0]
+  const task = snap.tasks.find(t => t.kind === "station")
+  assert.ok(task, JSON.stringify(snap.orders))
+  if (slots === 2) await runJob("parallel")
+  assert.equal((await pass.read()).records.find(r => r.space === "backlog").data.activeOrders.length, slots)
+  const url = `https://github.com/${REPO}/issues/1307`
+  const summary = "Missing: which device?"
+  const run = async args => JSON.stringify(args.at(-1) === "user" ? { login: "cook" } : args.at(-1).includes("comments")
+    ? [{ id: 1, body: summary, html_url: `${url}#issuecomment-1`, user: { login: "cook" } }]
+    : { number: 1307, html_url: url, state: "open", labels: ["deferred"] })
+  const settings = { backlog: { [JOB_ID]: { skipLabels: ["deferred"] } } }
+  const result = await reportTicket({ pass, policy, settings, task, node: order.nodes[0], order, outcome: "parked",
+    summary, work: "none", run, releaseNode: worker.releaseNode, now })
+  assert.equal(result.finished, true, JSON.stringify(result))
+  await worker.tick()
+  const ended = await pass.read()
+  assert.equal(ended.records.find(r => r.space === "jobrun" && r.key === JOB_ID).data.active, false)
+  const backlog = ended.records.find(r => r.space === "backlog" && r.key === JOB_ID).data
+  assert.equal(backlog.state, slots === 1 ? "parked" : "active")
+  assert.deepEqual(backlog.activeOrders.map(e => e.orderId), slots === 1 ? [] : [makeBacklogOrderId(JOB_ID, 1308)])
+  await runJob("next")
+  const next = makeBacklogOrderId(JOB_ID, 1307 + slots)
+  assert.equal((await pass.read()).tasks.find(t => t.id === `dispatch:${next}:n1`)?.state, "sent")
+})
+
+for (const replace of [false, true]) {
+  test(`restart after recovery limit: parked → ${replace ? "replaced" : "next backlog admission"}`, async t => {
+    const { pass, policy, manifest, sb, realRepo, dir } = await createPassFixture(t)
+    manifest.maxConcurrentWorktrees = 1
+    const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const now = () => NOW
+    const state = { policy, enabledAgents: {} }
+    const gh = makeGhRouter({ issues: [makeIssue(1307), makeIssue(1308)] })
+    const deps = { disableTimer: true, enableSupervisors: true, jobHandlers: {
+      [JOB_ID]: args => runBacklogJob({ ...args, binding: createGitHubBacklogBinding({ gh, repo: REPO }) }),
+    } }
+    const worker = ledger => createWorker({ workerId: ledger === pass ? "first" : "restart", ctx, pass: ledger, policy, state, now, kitchenHome: sb.kitchenHome, deps })
+    const run = (ledger, id) => ledger.apply({ type: "enqueue", id, now: NOW, taskId: `job:${id}`,
+      kind: "job", target: JOB_ID, payload: { runId: id }, due: NOW })
+    await run(pass, "first")
+    await worker(pass).tick()
+    const orderId = makeBacklogOrderId(JOB_ID, 1307)
+    const key = `${orderId}:n1`
+    const taskId = `dispatch:${key}`
+    assert.ok((await pass.apply({ type: "finish", id: "failed", now: NOW, taskId, state: "failed", result: {} })).ok)
+    assert.ok((await pass.apply({ type: "put", id: "limit", now: NOW, space: "followthrough", key, version: 0,
+      data: { orderId, nodeId: "n1", stationId: STATION_ID, lastTaskId: taskId, recovers: MAX_AUTO_RECOVERS } })).ok)
+    // Lose the process between committing the marker and checking the checkout.
+    const stopped = await followThroughTick({ ctx, pass, state, now, deps,
+      worker: { releaseNode: () => { throw new Error("restart") } }, report: (_, err) => assert.equal(err.message, "restart") })
+    assert.equal(stopped.recovered, 0)
+    const before = await pass.read()
+    const marker = before.records.find(r => r.space === "followthrough")
+    assert.equal(marker.data.parkReason, "max_auto_recovers_exceeded")
+    assert.equal(before.orders[0].nodes[0].held, true)
+    await pass.close()
+    const ledger = await openPass({ file: path.join(dir, "pass.sqlite"), profile: "home" })
+    try {
+      const next = replace ? "follow" : makeBacklogOrderId(JOB_ID, 1308)
+      if (replace) {
+        assert.ok((await ledger.apply({ type: "submit", id: "follow", now: NOW, order: {
+          id: next, replaces: [orderId], nodes: [{ id: "n1", station: STATION_ID, source: "direct:follow:n1", after: [], brief: "Follow up" }],
+        } })).ok)
+        assert.equal((await ledger.read()).orders.find(o => o.id === orderId).nodes[0].held, true)
+      } else await run(ledger, "next")
+      await worker(ledger).tick()
+      const after = await ledger.read()
+      const old = after.orders.find(o => o.id === orderId)
+      assert.equal(old.nodes[0].held, false)
+      assert.equal(old.replacedBy, replace ? next : undefined)
+      assert.equal(after.tasks.find(task => task.id === `dispatch:${next}:n1`)?.state, "sent")
+      assert.deepEqual(after.records.find(r => r.space === "followthrough" && r.key === key), marker)
+      assert.equal(after.records.some(r => r.space === "decision"), false)
+      if (!replace) {
+        const rail = await projectRail({ pass: ledger, now: NOW, evidence: new Map(), stations: [{ id: STATION_ID, capacity: 1 }] })
+        const card = rail.cards.find(c => c.id === orderId)
+        assert.equal(card.column, "served")
+        assert.equal(card.blocked, false)
+        assert.equal(card.nodes[0].phase, "parked")
+        assert.equal(card.nodes[0].progress.links[0].url, `https://github.com/${REPO}/issues/1307`)
+        assert.doesNotMatch(JSON.stringify(card), /failed|needs you/)
+      }
+      if (replace) {
+        const rail = await projectRail({ pass: ledger, now: NOW, query: "*", evidence: new Map(), stations: [{ id: STATION_ID, capacity: 1 }] })
+        const card = rail.cards.find(c => c.id === orderId)
+        assert.equal(card.nodes[0].nodeStage, "replaced by follow")
+        assert.doesNotMatch(JSON.stringify(card), /Parked/)
+      }
+    } finally { await ledger.close() }
+  })
+}
+
 for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
     const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
@@ -784,6 +898,9 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
       assert.ok(note.data.reason)
       assert.equal(nextDeadline(snap, policy, NOW), NOW + 60_000)
       if (scenario === "dirty") {
+        assert.ok((await pass.apply({ type: "submit", id: "replace", now: NOW, order: {
+          id: "follow", replaces: [orderId], nodes: [{ id: "n1", station: STATION_ID, source: "direct:follow:n1", after: [], brief: "Follow up" }],
+        } })).ok)
         await pass.apply({
           type: "put", id: "unavailable", now: NOW, space: "notify", key: note.key, version: note.version,
           data: { ...note.data, status: "unavailable", updatedAt: NOW - 300_000, reason: "supervisor_not_ready" },
