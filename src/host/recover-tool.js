@@ -160,16 +160,17 @@ export async function parkAttempt({ ctx, pass, worker, task, marker, profile }) 
 async function bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId = null) {
   const binding = boundTo(snap, stationReg.id, orderId, nodeId)
   if (binding?.status !== "ready") return { ok: true, rebind: false }
+  if (typeof binding.sessionID !== "string" || !binding.sessionID) return { ok: true, rebind: true, reason: "order_session_not_ready" }
   const session = await getSession(ctx, binding.sessionID)
-  if (!session) return { ok: true, rebind: true }
+  if (!session) return { ok: true, rebind: true, reason: "bound_session_missing" }
   const check = await revalidateBoundRoot({ ctx, binding, expectedRoot: stationReg.root, expectedAgent: STATION_AGENT_ID })
-  if (check.ok) return { ok: true, rebind: false }
+  if (check.ok) return { ok: true, rebind: false, sessionID: binding.sessionID }
   if (!(await areIdle(ctx, await sessionTree(ctx, binding.sessionID)))) {
     return refuse("station_session_in_use", retryAfter("The station session changed. Wait for it to finish or stop it in OpenCode."), {
       sessionID: binding.sessionID,
     })
   }
-  return { ok: true, rebind: true }
+  return { ok: true, rebind: true, reason: check.reason }
 }
 
 function createRecoverRunner({ ctx, pass, state, worker, now }) {
@@ -268,13 +269,21 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     const node = decisionNode(snap.orders, seen.record.data)
     let blocked = null
     let retry = null
-    if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
+    let resumeSessionID = null
+    if (orderId && nodeId && stationId && node?.state === "failed") {
       try {
         const stationReg = state.policy.stationsById?.get(stationId)
         const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
-        const safe = binding.ok ? await checkRetry(orderId, nodeId) : binding
-        if (safe.ok) retry = binding
-        else blocked = safe
+        if (!binding.ok) blocked = binding
+        else if (node.held === true) {
+          // A held resume sends the answer to the existing session; only a retry can rebind.
+          if (binding.sessionID) resumeSessionID = binding.sessionID
+          else blocked = refuse(binding.reason ?? "order_session_not_ready", retryAfter("Check the station session and reconcile the held checkout."))
+        } else if (node.held === false) {
+          const safe = await checkRetry(orderId, nodeId)
+          if (safe.ok) retry = binding
+          else blocked = safe
+        }
       } catch {
         blocked = refuse("station_evidence_unreadable", retryAfter("Restore access to the station session and checkout."))
       }
@@ -304,34 +313,29 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     let reopened = false
     let attempt = null
 
-    if (orderId && nodeId && stationId && node?.state === "failed" && node.held === true) {
-      const bind = boundTo(snap, stationId, orderId, nodeId)
-      if (bind?.status === "ready" && typeof bind?.sessionID === "string" && bind.sessionID.length > 0) {
-        res = await applyRestart({
-          type: "batch",
-          id: `decision:answer-resume:${proposalId}`,
-          now: ts,
-          commands: [
-            consumeDecisionCmd(),
-            {
-              type: "resume",
-              id: `resume:${proposalId}`,
-              now: ts,
-              orderId,
-              nodeId,
-              rev: snap.rev,
-              sessionID: bind.sessionID,
-              reason: clampString(`Resumed after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
-            },
-          ],
-        })
-        if (res.ok && res.value?.[1]?.task) {
-          resumed = true
-          attempt = res.value[1].node?.attempt ?? null
-          activeTaskId = res.value[1].task.id
-        }
-      } else {
-        blocked = { reason: "order_session_not_ready" }
+    if (resumeSessionID) {
+      res = await applyRestart({
+        type: "batch",
+        id: `decision:answer-resume:${proposalId}`,
+        now: ts,
+        commands: [
+          consumeDecisionCmd(),
+          {
+            type: "resume",
+            id: `resume:${proposalId}`,
+            now: ts,
+            orderId,
+            nodeId,
+            rev: snap.rev,
+            sessionID: resumeSessionID,
+            reason: clampString(`Resumed after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
+          },
+        ],
+      })
+      if (res.ok && res.value?.[1]?.task) {
+        resumed = true
+        attempt = res.value[1].node?.attempt ?? null
+        activeTaskId = res.value[1].task.id
       }
     } else if (retry) {
       res = await applyRestart({

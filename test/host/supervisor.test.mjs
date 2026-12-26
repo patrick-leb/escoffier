@@ -1521,17 +1521,17 @@ async function failedDecision(t, { held = false } = {}) {
   return { k, head, esc, sessionID: t0.result.sessionID }
 }
 
-async function checkBlockedAnswer(t, reason) {
-  const { k, head, esc, sessionID } = await failedDecision(t)
+async function checkBlockedAnswer(t, reason, held = false) {
+  const { k, head, esc, sessionID } = await failedDecision(t, { held })
   const decision = snap => snap.records.find(r => r.space === "decision" && r.key === esc.decisionId).data
   const before = await k.pass.read()
   const node = before.orders[0].nodes[0]
-  assert.deepEqual([node.state, node.held], ["failed", false])
+  assert.deepEqual([node.state, node.held], ["failed", held])
   assert.deepEqual([decision(before).kind, decision(before).status], ["human_decision", "pending"])
-  const switched = reason === "station_session_in_use"
+  const switched = reason === "station_session_in_use" || reason === "bound_session_switched_agent"
   if (switched) {
     k.ctx.__test.sessions.get(sessionID).agent = "build"
-    k.ctx.__test.running.add(sessionID)
+    if (reason === "station_session_in_use") k.ctx.__test.running.add(sessionID)
   } else {
     t.mock.method(k.worker, "releaseNode", async args => {
       assert.deepEqual(args, { orderId: "o5", nodeId: "n1", checkOnly: true })
@@ -1546,7 +1546,7 @@ async function checkBlockedAnswer(t, reason) {
   const after = await k.pass.read()
   assert.deepEqual([decision(after).status, decision(after).answer], ["consumed", answer])
   assert.equal(result.answerSaved, true)
-  assert.match(result.nextAction, switched ? /station session.*stop it in OpenCode/i : /reconcile/)
+  assert.match(result.nextAction, reason === "station_session_in_use" ? /station session.*stop it in OpenCode/i : /reconcile/)
   assert.match(result.nextAction, /retry the node with pass_recover/)
   assert.doesNotMatch(result.nextAction, /ask again|answer again/i)
   assert.deepEqual([result.ok, result.status, result.resumed, result.resumeReason],
@@ -1578,6 +1578,10 @@ async function checkBlockedAnswer(t, reason) {
 
 for (const reason of ["retained_worktree", "dirty_or_ignored_worktree", "station_session_in_use"]) {
   test(`pass_recover saves the answer without restarting when ${reason} blocks retry`, t => checkBlockedAnswer(t, reason))
+}
+
+for (const reason of ["station_session_in_use", "bound_session_switched_agent"]) {
+  test(`pass_recover saves the answer without resuming a held node when ${reason}`, t => checkBlockedAnswer(t, reason, true))
 }
 
 for (const lookup of ["session", "checkout"]) {
