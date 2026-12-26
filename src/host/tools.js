@@ -29,7 +29,7 @@ import {
   isSafeProposalId,
   isValidSource,
 } from "./constants.js"
-import { collectProfileOccupancy, resolveBoardTicketSource } from "./board.js"
+import { collectProfileOccupancy, resolveBoardTicketSource, ticketSources, verifySafeForRelease } from "./board.js"
 import { pullRequest } from "../rail/progress.js"
 import { freezeProposal, requestAndVerifyConsent } from "./consent.js"
 import {
@@ -68,7 +68,7 @@ import {
   listAvailableModels,
   validateSettingsChanges,
 } from "./settings.js"
-import { MAX_BACKLOG_CONCURRENT, MAX_BACKLOG_MIN_AGE_MS, verifyBacklogClosure } from "./backlog.js"
+import { MAX_BACKLOG_CONCURRENT, MAX_BACKLOG_MIN_AGE_MS } from "./backlog.js"
 import { holdLanded, RECONCILE, REVIEW_FORMAT, reviewerEvidence } from "./review.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
@@ -90,14 +90,6 @@ function isValidForgeRef(ref) {
   if (typeof ref.base !== "string" || ref.base.length === 0 || ref.base.length > 128) return false
   if (typeof ref.head !== "string" || !/^[0-9a-f]{7,64}$/i.test(ref.head)) return false
   return true
-}
-
-function ticketSources(records) {
-  const tickets = new Map()
-  for (const rec of records ?? []) {
-    if (rec.space === "ticket" && typeof rec.data?.source === "string") tickets.set(rec.key, rec.data.source)
-  }
-  return tickets
 }
 
 function archivedMergeReview(board, stationReg, source, records, profile, ref) {
@@ -158,9 +150,15 @@ export async function verifyDelivery({
   })
   const occupancy = occ.ok ? occ.byStation.get(stationId) : null
   const active = occupancy?.entriesBySource.get(source)
-  const boardEntry = !active && occupancy && observed.state === "merged"
-    ? archivedMergeReview(occupancy.board, stationReg, source, records, profile, ref)
-    : active?.entry ?? null
+  let boardEntry = active?.entry ?? null
+  if (!active && occupancy && observed.state === "merged") {
+    const archived = archivedMergeReview(occupancy.board, stationReg, source, records, profile, ref)
+    // Board cleanup alone doesn't prove the checkout was actually removed.
+    if (archived && verifySafeForRelease({
+      source, stationReg, profile, records, kitchenHome, board: occupancy.board,
+      inspectGit: deps.inspectGit, listGitWorktrees: deps.listGitWorktrees,
+    }).mode === "verified_absent") boardEntry = archived
+  }
   const proof = await reviewerEvidence({ ctx, records, order, node, task, profile, root: stationReg.root, head: ref.head, now: now() })
   const current = boardEntry?.headSha === ref.head
   const verdict = proof.reason === "internal-review-changes-requested" ? "CHANGES_REQUESTED" : boardEntry?.internalReviewVerdict
@@ -2115,8 +2113,11 @@ export async function registerTools({
 
         const { taskId, outcome, summary, ref, noRetryReason, work } = input || {}
         const ticket = TICKET_OUTCOMES.includes(outcome)
-        if (ticket ? ref !== null : work !== undefined)
-          return jsonContent({ ok: false, code: "invalid", reason: ticket ? "ticket_requires_null_ref" : "unexpected_work" })
+        const disposition = ticket || outcome === "triaged"
+        if (disposition && ref !== null)
+          return jsonContent({ ok: false, code: "invalid", reason: "ticket_requires_null_ref" })
+        if (!ticket && work !== undefined)
+          return jsonContent({ ok: false, code: "invalid", reason: "unexpected_work" })
         if (noRetryReason !== undefined && (outcome !== "failed" || !NO_RETRY_REASONS.includes(noRetryReason))) {
           return jsonContent({ ok: false, code: "invalid", reason: "invalid_no_retry_reason" })
         }
@@ -2244,9 +2245,9 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "conflict", reason: "node_not_in_flight" })
         }
 
-        if (ticket && !TERMINAL_OUTCOMES.has(existingData?.outcome)) {
+        if (disposition && !TERMINAL_OUTCOMES.has(existingData?.outcome)) {
           const result = await reportTicket({ pass, policy: state.policy, settings: state.settings, order, task, node: orderNode, prior: existingDelivery,
-            outcome, summary: safeSummary, work, run: deps.adminForge, releaseNode: worker.releaseNode, now })
+            outcome, summary: safeSummary, work, snap, kitchenHome, deps, releaseNode: worker.releaseNode, now })
           if (result.ok) wakeHead(state.policy.headRoot)
           return jsonContent(result)
         }
@@ -2322,36 +2323,7 @@ export async function registerTools({
         const sameCheckpoint = existingData?.ref === null && existingData.source === source &&
           existingData.taskId === taskId && existingData.stationId === stationId
         const initialClaim = sameCheckpoint && existingDelivery.version === 1 && existingData.outcome === "claimed"
-        if (outcome === "triaged") {
-          const afterTree = sameCheckpoint && existingDelivery.version === 2 &&
-            existingData.outcome === "worktree-ready" && existingData.evidence?.initialClaim === true
-          if (state.policy.profile !== "home" || ref !== null || !safeSummary.trim() ||
-              taskId !== `dispatch:${order.id}:${orderNode.id}` || source !== orderNode.source ||
-              (!initialClaim && !afterTree) || snap.records.some(r => r.data?.taskId === taskId && r.data.ref != null) ||
-              !await verifyBacklogClosure({ snap, order, node: orderNode, stationReg, gh: deps.backlogGh })) {
-            return jsonContent({ ok: false, code: "denied", reason: "backlog_closure_unverified" })
-          }
-          const occupancy = collectProfileOccupancy({
-            stationsById: state.policy.stationsById, profile: state.policy.profile, kitchenHome,
-            records: snap.records, readBoard: deps.readBoard,
-          })
-          const station = occupancy.ok && occupancy.byStation.get(stationId)
-          if (!station || occupancy.sourceOwners.has(source) || station.passWorktreeRecords.has(source)) {
-            return jsonContent({ ok: false, code: "blocked", reason: "backlog_worktree_not_excluded" })
-          }
-          const tickets = ticketSources(snap.records)
-          const priorPr = station.board.history?.some(entry =>
-            (entry?.source === source || (typeof entry?.ticket === "string" &&
-              resolveBoardTicketSource(entry.ticket, stationReg, tickets, state.policy.profile).source === source)) &&
-            (entry.pr != null || entry.prUrl != null || ["PR_OPEN", "CI_RUNNING", "ADDRESSING_CI", "WAITING_REVIEW",
-              "ADDRESSING_REVIEW", "MERGE_CHECK", "MERGED"].includes(entry.state)))
-          if (priorPr) return jsonContent({ ok: false, code: "denied", reason: "backlog_prior_pr" })
-          const safety = await worker.releaseNode({ orderId: order.id, nodeId: orderNode.id, checkOnly: true })
-          if (!safety.ok || safety.mode !== "verified_absent") {
-            return jsonContent({ ok: false, code: "blocked", reason: "backlog_worktree_not_excluded" })
-          }
-          evidence = { source, observedState: "closed" }
-        } else if (admin) {
+        if (admin) {
           if (!TERMINAL_OUTCOMES.has(outcome) || ref !== null) {
             return jsonContent({ ok: false, code: "invalid", reason: "admin_reports_done_or_failed_without_ref" })
           }
@@ -2504,7 +2476,6 @@ export async function registerTools({
         const deliveryCmd = {
           type: "put",
           id: `delivery:${taskId}:${verifiedOutcome}:${existingDelivery?.version ?? 0}`,
-          ...(verifiedOutcome === "triaged" ? { rev: snap.rev } : {}),
           now: ts,
           space: "delivery",
           key: taskId,
@@ -2562,7 +2533,7 @@ export async function registerTools({
                   },
                 }
               : {}),
-            nextAction: directReportOnly || admin || verifiedOutcome === "triaged"
+            nextAction: directReportOnly || admin
               ? "Terminal report recorded; slot eligible for direct release."
               : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
           })

@@ -625,7 +625,7 @@ for (const slots of [1, 2]) test(`a verified parked handoff frees one of ${slots
     : { number: 1307, html_url: url, state: "open", labels: ["deferred"] })
   const settings = { backlog: { [JOB_ID]: { skipLabels: ["deferred"] } } }
   const result = await reportTicket({ pass, policy, settings, task, node: order.nodes[0], order, outcome: "parked",
-    summary, work: "none", run, releaseNode: worker.releaseNode, now })
+    summary, work: "none", deps: { adminForge: run }, releaseNode: worker.releaseNode, now })
   assert.equal(result.finished, true, JSON.stringify(result))
   await worker.tick()
   const ended = await pass.read()
@@ -1536,26 +1536,33 @@ test("collectRailAutomations and sanitizeSnapshotOutput drop injected or oversiz
   assert.equal(sanitized.value.automations[0].history[0].source, null)
 })
 
-for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
+for (const scenario of ["closed", "resolved", "manual", "worktree-ready", "pr-open"]) {
   test(`backlog triage verifies the claimed issue before terminal non-delivery: ${scenario}`, async (t) => {
     const { pass, policy, realRepo, stationReg, manifest, sb } = await createPassFixture(t)
     const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
-    const now = () => NOW
+    let clock = NOW
+    const now = () => clock
     const kitchenHome = sb.kitchenHome
     const orderId = makeBacklogOrderId(JOB_ID, 42)
     const source = `github:${REPO}#42`
     const taskId = `dispatch:${orderId}:n1`
-    const closed = makeIssue(42, { state: "closed" })
+    const url = `https://github.com/${REPO}/issues/42`
+    const closed = makeIssue(42, { state: "closed", state_reason: "completed", html_url: url })
     let observed = makeIssue(42)
     const openPrs = []
     const timelines = { 42: [] }
     const reads = []
+    let race = false
     const cleanup = await start(ctx, {
       pass, now, kitchenHome, disableTimer: true, disableEventLoop: true,
       verifyClaim: async () => observed.state === "open",
+      adminForge: async args => JSON.stringify(args.at(-1) === "user" ? { login: "cook" } : args.at(-1).includes("comments")
+        ? [{ id: 1, body: "The option exists.", html_url: `${url}#issuecomment-1`, user: { login: "cook" } }]
+        : observed),
       backlogGh: makeGhRouter({
         openPrs, timelines, onCall: args => reads.push(args),
-        freshIssues: { 42: () => {
+        freshIssues: { 42: async () => {
+          if (race) await pass.apply({ type: "put", id: "race", now: clock, space: "test", key: "race", version: 0, data: {} })
           if (!observed) throw new Error("unavailable")
           return observed
         } },
@@ -1584,7 +1591,7 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
       assert.equal((await report(scenario, scenario === "pr-open" ? pr : null)).ok, true)
       assert.equal((await report("claimed")).ok, true)
     }
-    if (scenario !== "closed") {
+    if (scenario !== "closed" && scenario !== "resolved") {
       assert.equal((await report("triaged")).ok, false)
       assert.equal(reads.length, 0)
       return
@@ -1593,6 +1600,10 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
     assert.equal(reads.length, 0)
     openPrs.push(makePr(2, { body: "Fixes #42" }))
     observed = closed
+    const resolved = () => ctx.__test.invokeTool("pass_report", {
+      taskId, outcome: "resolved-without-change", work: "none", summary: "The option exists.", ref: null,
+    }, { agent: "chef-de-partie", sessionID })
+    assert.equal((await resolved()).reason, "backlog_closure_unverified")
     const linked = await report("triaged")
     assert.equal(linked.ok, false, JSON.stringify(linked))
     assert.equal(linked.reason, "backlog_closure_unverified")
@@ -1600,6 +1611,28 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
     timelines[42].push({ event: "cross-referenced", source: { issue: { state: "closed", pull_request: {} } } })
     assert.equal((await report("triaged")).reason, "backlog_closure_unverified")
     timelines[42].pop()
+    race = true
+    const stale = await (scenario === "resolved" ? resolved() : report("triaged"))
+    assert.equal(stale.code, "stale", JSON.stringify(stale))
+    race = false
+    if (scenario === "resolved") {
+      timelines[42] = () => { throw new Error("timeout") }
+      const pending = await resolved()
+      assert.equal(pending.ticket.status, "pending")
+      const delivery = async () => (await pass.read()).records.find(r => r.space === "delivery" && r.key === taskId).data
+      clock = pending.ticket.retryAt
+      await worker.tick()
+      assert.equal((await delivery()).ticket.status, "pending")
+      timelines[42] = []
+      openPrs.push(makePr(3, { body: "Fixes #42" }))
+      clock = (await delivery()).ticket.retryAt
+      await worker.tick()
+      assert.equal((await delivery()).ticket.status, "refused")
+      openPrs.pop()
+      assert.equal((await resolved()).finished, true)
+      assert.equal((await delivery()).ticket.status, "verified")
+      return
+    }
     const blocked = await pass.read()
     assert.equal(blocked.orders[0].nodes[0].held, true)
     assert.equal(blocked.records.find(r => r.space === "delivery" && r.key === taskId).data.outcome, "claimed")
@@ -1627,7 +1660,7 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
   })
 }
 
-for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
+for (const scenario of ["removed", "preserved", "prior PR", "unclaimed", "lost receipt"]) {
   test(`scheduled triage after worktree-ready: ${scenario}`, async t => {
     const { pass, realRepo, sb } = await createPassFixture(t)
     const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
@@ -1638,7 +1671,9 @@ for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
     const git = (...args) => execFileSync("git", ["-C", realRepo, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
     git("init", "-b", "main")
     git("commit", "--allow-empty", "-m", "base")
-    const issue = makeIssue(42)
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    const url = `https://github.com/${REPO}/issues/42`
+    const issue = makeIssue(42, { html_url: url })
     const timelines = { 42: [] }
     const openPrs = []
     const gh = makeGhRouter({ issues: [issue], timelines, openPrs })
@@ -1646,11 +1681,13 @@ for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
       pass, kitchenHome, now: () => NOW, disableTimer: true, disableEventLoop: true,
       providers: { profile: "home", jobs: { [JOB_ID]: createGitHubBacklogBinding({ gh, repo: REPO }) } },
       backlogGh: gh, verifyClaim: async () => issue.state === "open",
+      adminForge: async args => JSON.stringify(args.at(-1) === "user" ? { login: "cook" } :
+        [{ id: 1, body: "Verified the option exists in settings.", html_url: `${url}#issuecomment-1`, user: { login: "cook" } }]),
     })
     t.after(cleanup)
     const worker = cleanup.controller.worker
-    const report = (outcome, ref = null) => ctx.__test.invokeTool("pass_report",
-      { taskId, outcome, summary: "Verified the option exists in settings.", ref },
+    const report = (outcome, ref = null, work) => ctx.__test.invokeTool("pass_report",
+      { taskId, outcome, summary: "Verified the option exists in settings.", ref, work },
       { agent: "chef-de-partie", sessionID: ctx.__test.prompts.at(-1).sessionID })
     const lock = snap => snap.records.find(r => r.space === "jobrun" && r.key === JOB_ID).data
     const investigate = async () => {
@@ -1667,7 +1704,16 @@ for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
       assert.equal(lock(await pass.read()).active, true)
       fs.unlinkSync(path.join(tree, "local"))
       assert.equal((await report("triaged")).ok, false)
+      if (scenario === "preserved") git("-C", tree, "commit", "--allow-empty", "-m", "investigation")
       git("worktree", "remove", tree)
+      if (scenario === "preserved") {
+        issue.state_reason = "completed"
+        assert.equal((await report("triaged")).ok, false)
+        assert.equal((await report("resolved-without-change", null, "preserved")).reason, "unpushed_commits")
+        git("update-ref", `refs/remotes/origin/chef/${STATION_ID}/42`, `chef/${STATION_ID}/42`)
+        assert.equal((await report("triaged")).ok, false)
+        return report("resolved-without-change", null, "preserved")
+      }
       if (scenario === "removed") {
         timelines[42] = [{ event: "cross-referenced", source: { issue: { state: "closed", pull_request: {} } } }]
         assert.equal((await report("triaged")).ok, false)
@@ -1713,7 +1759,8 @@ for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
     await worker.tick()
     const snap = await pass.read()
     const receipt = snap.tasks.find(task => task.id === taskId).result
-    assert.equal(receipt.outcome, "triaged")
+    assert.equal(receipt.outcome, scenario === "preserved" ? "done" : "triaged")
+    if (scenario === "preserved") assert.equal(receipt.ticket.work, "preserved")
     if (scenario === "lost receipt") assert.equal(receipt.reconciledFrom, "delivery_report")
     assert.equal(snap.orders[0].nodes[0].state, "done")
     assert.equal(snap.orders[0].nodes[0].held, false)
