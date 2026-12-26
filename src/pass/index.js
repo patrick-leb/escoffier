@@ -533,10 +533,16 @@ function digestBody(c) {
   return createHash("sha256").update(JSON.stringify(operation)).digest("hex")
 }
 
+function receipt(db, c, digest = digestBody(c)) {
+  const old = db.prepare("SELECT digest,receipt FROM events WHERE id=?").get(c.id)
+  if (!old) return null
+  return old.digest === digest ? ok(JSON.parse(old.receipt)) : fail("conflict")
+}
+
 function apply(db, c) {
   const digest = digestBody(c)
-  const old = db.prepare("SELECT digest,receipt FROM events WHERE id=?").get(c.id)
-  if (old) return old.digest === digest ? {result: ok(JSON.parse(old.receipt)), rev: null} : {result: fail("conflict"), rev: null}
+  const prior = receipt(db, c, digest)
+  if (prior) return {result: prior, rev: null}
   if (!valid(c)) return {result: fail("invalid"), rev: null}
   const result = execute(db, c)
   let rev = null
@@ -630,6 +636,10 @@ export async function openPass({file, profile, onWrite = null}) {
   if (reconciled !== null) emitWrite(null, {rev: Number(reconciled), external: true})
   return {
     async read() { return run(false, () => snapshot(db)) },
+    async receipt(input) {
+      const command = envelope(input)
+      return command ? run(false, () => receipt(db, command)) : fail("invalid")
+    },
     async apply(input) {
       const command = envelope(input)
       if (!command) return fail("invalid")

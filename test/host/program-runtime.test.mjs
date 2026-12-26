@@ -478,6 +478,7 @@ test("full 6-stage brownfield-migration loop across baskrel + bonbonmania with d
       { agent: "head-chef", sessionID: headSessionID },
     )
     assert.equal(ansRes.ok, true)
+    assert.equal(ansRes.answerSaved, true)
   }
 
   // Write Stage 5 output manifest ahead of Stage 6

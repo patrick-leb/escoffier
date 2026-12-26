@@ -16,6 +16,7 @@ const ALL_ACTIONS = [...Object.keys(ACTIONS), "answer"]
 const IN_FLIGHT = new Set(["leased", "sent", "uncertain"])
 
 const refuse = (reason, nextAction, extra = {}) => ({ ok: false, code: "blocked", reason, ...extra, nextAction })
+const retryAfter = instruction => `${instruction} Then retry the node with pass_recover.`
 const findRecord = (snap, space, key) => snap.records.find((r) => r.space === space && r.key === key) ?? null
 
 /** Only OpenCode's own "not found" counts as missing. Any other read error must stop the recovery. */
@@ -159,23 +160,24 @@ export async function parkAttempt({ ctx, pass, worker, task, marker, profile }) 
 async function bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId = null) {
   const binding = boundTo(snap, stationReg.id, orderId, nodeId)
   if (binding?.status !== "ready") return { ok: true, rebind: false }
+  if (typeof binding.sessionID !== "string" || !binding.sessionID) return { ok: true, rebind: true, reason: "order_session_not_ready" }
   const session = await getSession(ctx, binding.sessionID)
-  if (!session) return { ok: true, rebind: true }
+  if (!session) return { ok: true, rebind: true, reason: "bound_session_missing" }
   const check = await revalidateBoundRoot({ ctx, binding, expectedRoot: stationReg.root, expectedAgent: STATION_AGENT_ID })
-  if (check.ok) return { ok: true, rebind: false }
+  if (check.ok) return { ok: true, rebind: false, sessionID: binding.sessionID }
   if (!(await areIdle(ctx, await sessionTree(ctx, binding.sessionID)))) {
-    return refuse("station_session_in_use", "The station session was changed and is still running. Stop it in OpenCode, then ask again.", {
+    return refuse("station_session_in_use", retryAfter("The station session changed. Wait for it to finish or stop it in OpenCode."), {
       sessionID: binding.sessionID,
     })
   }
-  return { ok: true, rebind: true }
+  return { ok: true, rebind: true, reason: check.reason }
 }
 
 function createRecoverRunner({ ctx, pass, state, worker, now }) {
   async function checkRetry(orderId, nodeId) {
     const safe = await worker.releaseNode({ orderId, nodeId, checkOnly: true })
     if (safe.ok) return safe
-    return refuse(safe.reason, "Station Chef de Partie must verify and reconcile the previous checkout and branch before retrying.", {
+    return refuse(safe.reason, retryAfter("Station Chef de Partie must verify and reconcile the previous checkout and branch."), {
       worktreePath: safe.worktreePath, branch: safe.branch,
     })
   }
@@ -211,7 +213,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     return { ok: true, order, node, task, taskId }
   }
 
-  function inspectDecision(snap, decisionId) {
+  function inspectDecision(snap, decisionId, at = now()) {
     const rec = findRecord(snap, "decision", decisionId)
     if (!rec || !isPlainObject(rec.data)) return { ok: false, code: "missing", reason: "decision_not_found" }
     const data = rec.data
@@ -220,7 +222,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     const stale = { ok: false, code: "conflict", reason: "decision_superseded", nextAction: "Check pass_status for the current question." }
     if (data.status === "superseded") return stale
     if (data.status !== "pending") return { ok: false, code: "conflict", reason: "decision_already_settled", status: data.status }
-    if (humanQuestionExpired(data, now())) return { ok: false, code: "conflict", reason: "decision_expired" }
+    if (humanQuestionExpired(data, at)) return { ok: false, code: "conflict", reason: "decision_expired" }
     const node = decisionNode(snap.orders, data)
     if (node) {
       const taskId = `dispatch:${attemptKey(data.orderId, node)}`
@@ -250,13 +252,46 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     return res.ok ? { ok: true, orderId, action: "dismiss" } : { ...res, reason: "kitchen_changed", nextAction: "Check pass_status, then ask again." }
   }
 
+  async function applyRestart(batch) {
+    try {
+      return await pass.apply(batch)
+    } catch {
+      // A lost response can follow a commit. Read the exact receipt without replaying the batch.
+      return await pass.receipt(batch) ?? { ok: false, code: "unconfirmed" }
+    }
+  }
+
   async function answerDecision({ decisionId, answer }, proposalId) {
     const snap = await pass.read()
     const seen = inspectDecision(snap, decisionId)
     if (!seen.ok) return seen
-    const ts = now()
     const { orderId = null, nodeId = null, taskId = null, stationId = null } = seen.record.data
-    const consumeDecisionCmd = {
+    const node = decisionNode(snap.orders, seen.record.data)
+    let blocked = null
+    let retry = null
+    let resumeSessionID = null
+    if (orderId && nodeId && stationId && node?.state === "failed") {
+      try {
+        const stationReg = state.policy.stationsById?.get(stationId)
+        const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
+        if (!binding.ok) blocked = binding
+        else if (node.held === true) {
+          // A held resume sends the answer to the existing session; only a retry can rebind.
+          if (binding.sessionID) resumeSessionID = binding.sessionID
+          else blocked = refuse(binding.reason ?? "order_session_not_ready", retryAfter("Check the station session and reconcile the held checkout."))
+        } else if (node.held === false) {
+          const safe = await checkRetry(orderId, nodeId)
+          if (safe.ok) retry = binding
+          else blocked = safe
+        }
+      } catch {
+        blocked = refuse("station_evidence_unreadable", retryAfter("Restore access to the station session and checkout."))
+      }
+    }
+
+    let ts = now()
+    if (humanQuestionExpired(seen.record.data, ts)) return { ok: false, code: "conflict", reason: "decision_expired" }
+    const consumeDecisionCmd = () => ({
       type: "put",
       id: `decision:answer:${proposalId}`,
       now: ts,
@@ -270,88 +305,92 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         consumedAt: ts,
         settledAt: ts,
       },
-    }
+    })
 
-    const order = orderId ? snap.orders.find((o) => o.id === orderId) ?? null : null
-    const node = order && nodeId ? order.nodes.find((n) => n.id === nodeId) ?? null : null
     let res = null
     let activeTaskId = taskId
     let resumed = false
     let reopened = false
     let attempt = null
-    let resumeReason = null
 
-    if (orderId && nodeId && stationId && node?.state === "failed" && node.held === true) {
-      const bind = boundTo(snap, stationId, orderId, nodeId)
-      if (bind?.status === "ready" && typeof bind?.sessionID === "string" && bind.sessionID.length > 0) {
-        res = await pass.apply({
-          type: "batch",
-          id: `decision:answer-resume:${proposalId}`,
-          now: ts,
-          commands: [
-            consumeDecisionCmd,
-            {
-              type: "resume",
-              id: `resume:${proposalId}`,
-              now: ts,
-              orderId,
-              nodeId,
-              rev: snap.rev,
-              sessionID: bind.sessionID,
-              reason: clampString(`Resumed after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
-            },
-          ],
-        })
-        if (res.ok && res.value?.[1]?.task) {
-          resumed = true
-          attempt = res.value[1].node?.attempt ?? null
-          activeTaskId = res.value[1].task.id
-        }
-      } else {
-        res = await pass.apply(consumeDecisionCmd)
-        resumeReason = "order_session_not_ready"
+    if (resumeSessionID) {
+      res = await applyRestart({
+        type: "batch",
+        id: `decision:answer-resume:${proposalId}`,
+        now: ts,
+        commands: [
+          consumeDecisionCmd(),
+          {
+            type: "resume",
+            id: `resume:${proposalId}`,
+            now: ts,
+            orderId,
+            nodeId,
+            rev: snap.rev,
+            sessionID: resumeSessionID,
+            reason: clampString(`Resumed after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
+          },
+        ],
+      })
+      if (res.ok && res.value?.[1]?.task) {
+        resumed = true
+        attempt = res.value[1].node?.attempt ?? null
+        activeTaskId = res.value[1].task.id
       }
-    } else if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
-      const stationReg = state.policy.stationsById?.get(stationId)
-      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false }
-      if (stationReg && binding.ok) {
-        const safe = await checkRetry(orderId, nodeId)
-        if (!safe.ok) return safe
-        res = await pass.apply({
-          type: "batch",
-          id: `decision:answer-retry:${proposalId}`,
-          now: ts,
-          commands: [
-            consumeDecisionCmd,
-            {
-              type: "retry",
-              id: `retry:${proposalId}`,
-              now: ts,
-              orderId,
-              nodeId,
-              rev: snap.rev,
-              rebind: binding.rebind,
-              reason: clampString(`Reopened after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
-            },
-          ],
-        })
-        if (res.ok && res.value?.[1]) {
-          reopened = true
-          attempt = res.value[1].attempt ?? null
-          activeTaskId = `dispatch:${attemptKey(orderId, res.value[1])}`
-        }
-      } else {
-        res = await pass.apply(consumeDecisionCmd)
+    } else if (retry) {
+      res = await applyRestart({
+        type: "batch",
+        id: `decision:answer-retry:${proposalId}`,
+        now: ts,
+        commands: [
+          consumeDecisionCmd(),
+          {
+            type: "retry",
+            id: `retry:${proposalId}`,
+            now: ts,
+            orderId,
+            nodeId,
+            rev: snap.rev,
+            rebind: retry.rebind,
+            reason: clampString(`Reopened after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
+          },
+        ],
+      })
+      if (res.ok && res.value?.[1]) {
+        reopened = true
+        attempt = res.value[1].attempt ?? null
+        activeTaskId = `dispatch:${attemptKey(orderId, res.value[1])}`
       }
-    } else {
-      res = await pass.apply(consumeDecisionCmd)
     }
 
+    // Only an unchanged, still-pending question can fall back to an answer-only write.
+    if (res?.ok === false) {
+      const fresh = await pass.read()
+      ts = now()
+      const current = inspectDecision(fresh, decisionId, ts)
+      const target = decisionNode(fresh.orders, seen.record.data)
+      if (!current.ok && current.reason === "decision_expired") return current
+      if (current.ok && current.record.version === seen.record.version && target && target.attempt === node.attempt &&
+          target.station === stationId && !fresh.orders.find(o => o.id === orderId)?.replacedBy) {
+        blocked = refuse("kitchen_changed", retryAfter("Check pass_status for changes to the failed attempt."))
+        res = null
+      }
+    }
+    if (res === null) res = await pass.apply(consumeDecisionCmd())
     if (!res.ok) {
-      return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status, then ask again." }
+      return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status for the current question." }
     }
     if (reopened) {
-      await worker?.admitWaitingNodes?.()
+      try {
+        const admission = await worker.admitWaitingNodes()
+        blocked = admission.blocked.find(b => !b.orderId || (b.orderId === orderId && b.nodeId === nodeId))
+      } catch {
+        blocked = {
+          reason: "admission_unconfirmed",
+          nextAction: "The new attempt was created, but admission is unconfirmed. Check pass_status; do not retry it.",
+        }
+      }
+      if (blocked) activeTaskId = null
     }
     if (stationId) {
       await enqueueNotifyEvent({
@@ -366,7 +405,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         reason: "answered",
         recipient: SUPERVISOR_RECIPIENT,
       }).catch(() => {})
-      if (orderId && !reopened) {
+      if (orderId && !reopened && !blocked) {
         const answerText = typeof answer === "string" ? answer : JSON.stringify(answer)
         await enqueueNotifyEvent({
           pass,
@@ -390,13 +429,20 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       ok: true,
       action: "answer",
       decisionId,
+      answerSaved: true,
       status: "consumed",
       answer,
       consumedAt: ts,
       settledAt: ts,
       ...(resumed ? { resumed: true, attempt, taskId: activeTaskId } : {}),
-      ...(reopened ? { reopened: true, attempt, taskId: activeTaskId } : {}),
-      ...(resumeReason ? { resumed: false, resumeReason } : {}),
+      ...(reopened ? { reopened: true, attempt, taskId: activeTaskId ?? undefined } : {}),
+      ...(blocked ? {
+        resumed: false,
+        resumeReason: blocked.reason,
+        nextAction: blocked.nextAction ?? (reopened
+          ? "The new attempt is waiting for admission. Check pass_status; do not retry it."
+          : retryAfter("Resolve the blocker.")),
+      } : {}),
     }
   }
 

@@ -1470,6 +1470,7 @@ export async function registerTools({
           ok: true,
           action: "answer",
           decisionId: input.decisionId,
+          answerSaved: true,
           status: "consumed",
           answer,
           consumedAt: ts,
