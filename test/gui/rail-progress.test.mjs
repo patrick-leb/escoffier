@@ -1,5 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { normalizeSnapshot } from "../../src/gui/contract.ts"
 import { setupRailWindow } from "../../src/gui/rail-window.ts"
 import { collectText, createMockGuiHost, createMockView, findAll, findByKey, flushMicrotasks } from "./helpers.mjs"
 
@@ -341,6 +342,7 @@ test("selectable text keeps its identity across polling, but changed content upd
   item.nodes[0].progress.activity = { ...working, lastAt: item.updatedAt }
   page.setReply(async () => ({ ok: true, status: 200, json: {
     asOf: item.updatedAt, cards: [item], decisions: [decision], stations: [], total: 1, counts: {},
+    settings: { autoRefreshSeconds: 10 },
   } }))
   page.advance(10_000)
   await flushMicrotasks()
@@ -349,13 +351,77 @@ test("selectable text keeps its identity across polling, but changed content upd
   for (const node of nodes.filter(n => ["Fix the empty cart", "ORD-1", "Fix the cart", "Allow public access?"].includes(n.props.content))) {
     assert.ok(after.includes(node), node.props.content)
   }
+  item.nodes[0].progress.activity = { ...working, count: 4, agents: [...working.agents, { role: "cook-reviewer", title: "Review it" }] }
+  page.advance(10_000)
+  await flushMicrotasks()
+  const expanded = labels(page.render())
+  assert.ok(expanded.some(n => n.props.content === "cook-reviewer: Review it"))
+  for (const node of after.filter(n => steps.some(s => s.text === n.props.content))) {
+    assert.ok(expanded.includes(node), node.props.content)
+  }
   item.nodes[0].progress.title = "Cart fixed"
   await page.store.refreshActive()
   assert.ok(collectText(page.render()).includes("Cart fixed"))
   page.host.dispose()
 })
 
-test("drag never selects a card; native press opens details and copy only writes the reference", async () => {
+test("changing one task's activity does not replace the next task's title, steps or notes", async () => {
+  const first = progress()
+  const second = progress({ title: "Check delivery", steps: [step("Review delivery", "in_progress", "Checks running")] })
+  const page = await open([card({}, first, second)])
+  const labels = () => findAll(findByKey(page.render(), "rail-task-ORD-1::n2"), n => n.type === "text")
+  const before = labels()
+  for (const value of ["Check delivery", "Review delivery", "Checks running"]) {
+    assert.ok(before.some(n => n.props.content === value), value)
+  }
+  first.activity = { ...working, count: 1, agents: working.agents.slice(0, 1) }
+  await page.store.refreshActive()
+  const after = labels()
+  for (const node of before) assert.ok(after.includes(node), node.props.content)
+  page.host.dispose()
+})
+
+test("legacy report, escalation and replaced disposition explanations use evidence, never report prose", () => {
+  const raw = "Report: ses_secret /tmp/example.js:73 branch/feature 123abcdef"
+  function normalized(stage, node, text, status) {
+    const { snapshot } = normalizeSnapshot({ asOf, counts: {}, total: 1, stations: [], cards: [
+      card({ stage, nodes: [{ id: "n", station: "demo", ...node, progress: progress({
+        activity: null, steps: [step("Picked up", "completed"), step(text, status, raw)],
+      }) }] }),
+    ] })
+    const result = snapshot.cards[0].nodes[0]
+    assert.doesNotMatch(JSON.stringify(result), /ses_secret|example.js|branch\/feature|123abcdef|missing_information/)
+    assert.equal(result.progress.steps[0].note, null)
+    return result.progress.steps[1]
+  }
+  for (const node of [
+    { state: "done", phase: "report-delivered" },
+    { state: "done", nodeStage: "report delivered" },
+  ]) {
+    assert.match(normalized("served", node, "Finished", "completed").note, /delivered a report/)
+  }
+  assert.match(normalized("report delivered", { state: "done" }, "Finished", "completed").note, /delivered a report/)
+  assert.match(normalized("served", { state: "done", outcome: "triaged" }, "Finished", "completed").note, /closed without a build/)
+  assert.match(normalized("escalated", { state: "sent" }, "Investigate", "stopped").note, /paused for guidance/)
+  assert.match(normalized("running", { state: "sent", phase: "blocked", nodeStage: "escalated, needs you" }, "Investigate", "stopped").note, /paused for guidance/)
+  const replaced = normalized("replaced by next", { state: "Parked (missing_information)", phase: "replaced" },
+    "Parked (missing_information)", "pending")
+  assert.equal(replaced.text, "Parked")
+  assert.match(replaced.note, /needs more information/)
+})
+
+test("legacy escalated orders without lane metadata remain visible for Head Chef", async () => {
+  const page = await open([card({ stage: "escalated, needs you" }, progress({
+    steps: [step("Investigate", "stopped", "Reason: ses_secret")],
+  }))])
+  const tree = page.render()
+  assert.ok(findByKey(tree, "rail-section-handling"))
+  assert.match(collectText(tree).join(" "), /paused for guidance/)
+  assert.doesNotMatch(collectText(tree).join(" "), /ses_secret|needs you/i)
+  page.host.dispose()
+})
+
+test("the card handler ignores drag and cancelled events; press opens details and copy only writes the reference", async () => {
   const page = await open([card({}, progress()), card({ id: "other-order" }, progress({ title: "Fix delivery" }))])
   const copies = []
   page.host.ctx.GetService("System").CopyText = text => copies.push(text)

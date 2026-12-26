@@ -27,10 +27,33 @@ export const reasons = new Map([
 ])
 
 const known = new Set(reasons.values())
-export function progressNote(note, status, state, phase) {
+// A replacement changes the current phase, not the historical checklist.
+// Match the old projection's labels exactly; never parse a cook's report.
+const dispositions = new Map([
+  ["Parked", "parked"],
+  ["unverified · checking GitHub", "verifying"],
+  ["resolved without change", "resolved-without-change"],
+])
+for (const code of ["missing_information", "max_auto_recovers_exceeded", "strict_consent", "external", "already-explained"]) {
+  dispositions.set(`Parked (${code})`, code)
+}
+for (const [label, code] of [...dispositions]) dispositions.set(`${label} · slot held`, code)
+
+export function progressNote({ note, status, text }, { state, phase, stage, outcome }, final) {
   if (known.has(note)) return note
+  const disposition = dispositions.get(text)
+  if (disposition) return reasons.get(disposition)
   if (["parked", "verifying", "resolved-without-change"].includes(phase)) return reasons.get(phase)
-  if (status === "stopped") return reasons.get(state) ?? reasons.get("failed")
+  if (status === "stopped") {
+    if (outcome === "landed-reconciliation" || stage === "merged, reconcile evidence") return reasons.get("landed-reconciliation")
+    if (state === "cancelled" || state === "uncertain") return reasons.get(state)
+    if (stage === "escalated" || outcome === "escalated") return reasons.get("escalated")
+    return reasons.get(state) ?? reasons.get("failed")
+  }
+  if (final && status === "completed") {
+    if (outcome === "triaged" || text === "Issue closed without a build") return reasons.get("triaged")
+    if (phase === "report-delivered" || stage === "report delivered" || text === "Report delivered") return reasons.get("report")
+  }
   // Legacy reports and stopped-step notes contained arbitrary technical prose.
   return facts.has(note) ? note : null
 }

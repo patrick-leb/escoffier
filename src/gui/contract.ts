@@ -599,12 +599,12 @@ function normalizePrState(raw: unknown): RailPrState | undefined {
 }
 
 /** Null when the server sent none (an older one) or sent something else than a checklist. */
-function normalizeProgress(raw: unknown, state: string, phase?: string): RailProgress | null {
+function normalizeProgress(raw: unknown, evidence: { state: string; phase?: string; stage: string; outcome: string }): RailProgress | null {
   if (!isRecord(raw) || !Array.isArray(raw.steps)) return null
-  const steps = raw.steps.filter(isRecord).map((s) => ({
-    text: phase === "parked" ? "Parked" : asString(s.text),
+  const steps = raw.steps.filter(isRecord).map((s, i, list) => ({
+    text: displayStage(asString(s.text), evidence.phase),
     status: RAIL_STEP_STATUSES.find((known) => known === s.status) ?? "pending",
-    note: progressNote(s.note, s.status, state, phase),
+    note: progressNote(s, evidence, i === list.length - 1),
   }))
   if (steps.length === 0) return null
   const pr = isRecord(raw.pr) ? raw.pr : null
@@ -641,7 +641,7 @@ function displayStage(stage: string, phase?: string) {
   return stage
 }
 
-function normalizeNode(raw: unknown): RailNode | null {
+function normalizeNode(raw: unknown, fallbackStage: string): RailNode | null {
   if (!isRecord(raw)) return null
   const id = asString(raw.id).trim()
   if (!id) return null
@@ -652,15 +652,17 @@ function normalizeNode(raw: unknown): RailNode | null {
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d): d is string => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
   const holdReason = normalizeHoldReason(raw.holdReason)
+  const state = displayStage(asString(raw.state, "unknown"))
+  const stage = displayStage(nodeStage ?? fallbackStage, phase)
   return {
     id,
     station: asString(raw.station, "unknown"),
-    state: asString(raw.state, "unknown"),
-    progress: normalizeProgress(raw.progress, asString(raw.state), phase),
+    state,
+    progress: normalizeProgress(raw.progress, { state, phase, stage, outcome: asString(raw.outcome) }),
     ...(holdReason !== undefined ? { holdReason } : {}),
     ...(VALID_COLUMNS.has(lane) ? { lane: lane as RailColumn } : {}),
     ...(phase !== undefined ? { phase } : {}),
-    ...(nodeStage !== undefined ? { nodeStage: displayStage(nodeStage, phase) } : {}),
+    ...(nodeStage !== undefined ? { nodeStage: stage } : {}),
     ...(dependsOn !== undefined ? { dependsOn } : {}),
     ...(waitingOn !== undefined ? { waitingOn } : {}),
     ...(dismissed !== undefined ? { dismissed } : {}),
@@ -677,8 +679,10 @@ function normalizeCard(raw: unknown): RailCard | null {
     ? raw.stations.filter((s): s is string => typeof s === "string" && s.length > 0)
     : []
 
+  // A legacy order stage is node evidence only for a single-node order.
+  const fallbackStage = Array.isArray(raw.nodes) && raw.nodes.length === 1 ? asString(raw.stage) : ""
   const nodes = Array.isArray(raw.nodes)
-    ? raw.nodes.map(normalizeNode).filter((n): n is RailNode => n !== null)
+    ? raw.nodes.map(node => normalizeNode(node, fallbackStage)).filter((n): n is RailNode => n !== null)
     : []
 
   const agent = typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null
@@ -1444,7 +1448,8 @@ function classifyFallbackNode(card: RailCard, node: RailNode): RailNodeClassific
   ) {
     const isHeld = state === "held"
     const normalized = isHeld ? "done" : state
-    const boardState = inferBoardStateFromProgress(progress)
+    const stage = node.nodeStage ?? (card.nodes.length === 1 ? card.stage : null)
+    const boardState = stage === "escalated" ? "ESCALATED" : inferBoardStateFromProgress(progress)
     const report =
       card.stage === "report delivered" ||
       progress?.steps?.[progress.steps.length - 1]?.text === "Report delivered"

@@ -965,12 +965,12 @@ function renderPanelBody(
 
 // Memoize native text leaves, not snapshots: clocks and live activity can change
 // independently. Never register onDrag or menuTrigger over selectable text: the
-// host owns selection and emits press on click or keyboard activation.
+// host owns selection. The API does not expose a selection range on press.
 function cardInput(input: PanelViewInput, scope: string): PanelViewInput {
   const { ui, view } = input
-  let index = 0
-  const text = (value: string, props: any = {}) => {
-    const key = `rail-text:${scope}:${index++}`
+  // A changing number of activity lines must not renumber unrelated fields.
+  const text = (value: string, { field, ...props }: { field?: string; key?: string; [name: string]: unknown }) => {
+    const key = `rail-text:${scope}:${field ?? props.key}`
     return view.Memo(key, JSON.stringify([value, props]), () =>
       ui.text(value, { ...props, key: props.key ?? key, selectable: true, cursor: "text" }))
   }
@@ -984,7 +984,7 @@ function cardInput(input: PanelViewInput, scope: string): PanelViewInput {
     frame: ui.frame, col: ui.col, row: ui.row, icon: ui.icon, spacer: ui.spacer, loader: ui.loader, divider: ui.divider,
     text,
     badge: (p: any) => text(p.text, {
-      key: p.key, size: 11, weight: "medium", color: tones[p.variant as BadgeTone], mono: p.mono, wrap: true,
+      key: p.key, field: p.field, size: 11, weight: "medium", color: tones[p.variant as BadgeTone], mono: p.mono, wrap: true,
     }),
     button: ui.button,
     action: (p: any) => ui.row({
@@ -992,7 +992,7 @@ function cardInput(input: PanelViewInput, scope: string): PanelViewInput {
       focusable: true, label: p.label ?? p.text, cursor: "pointer", align: "center", gap: 4, py: 3, onPress: p.onPress,
     }, [
       p.icon ? ui.icon(p.icon, { size: 12, color: "icon-weak" }) : null,
-      text(p.text, { size: 11, color: "accent", wrap: true }),
+      text(p.text, { field: `${p.key}:label`, size: 11, color: "accent", wrap: true }),
     ]),
   } }
 }
@@ -1202,10 +1202,10 @@ function renderOpenDecisionNotice(
   const optionRows = decision.options.map((opt, idx) =>
     ui.col({ key: `${keyPrefix}-${decision.id}-opt-${opt.id || idx}`, w: "full", gap: 1, pl: 8 }, [
       ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
-        ui.text(`${idx + 1}. ${opt.label}`, { size: 11, weight: "medium", color: "text-strong", wrap: true }),
-        opt.recommended ? ui.badge({ text: "Recommended", variant: "accent" }) : null,
+        ui.text(`${idx + 1}. ${opt.label}`, { field: `decision:${decision.id}:${opt.id}:label`, size: 11, weight: "medium", color: "text-strong", wrap: true }),
+        opt.recommended ? ui.badge({ field: `decision:${decision.id}:${opt.id}:recommended`, text: "Recommended", variant: "accent" }) : null,
       ]),
-      opt.description ? ui.text(opt.description, { size: 11, color: "text-weak", wrap: true }) : null,
+      opt.description ? ui.text(opt.description, { field: `decision:${decision.id}:${opt.id}:description`, size: 11, color: "text-weak", wrap: true }) : null,
     ]),
   )
   const linkRow =
@@ -1241,14 +1241,14 @@ function renderOpenDecisionNotice(
     [
       ui.row({ w: "full", align: "center", gap: 6, wrap: true }, [
         decision.personal ? ui.icon("warning", { size: 12, color: "status-warning" }) : null,
-        ui.text(decision.personal ? "Decision needed" : "Head Chef handling", { size: 11, weight: "semibold", color: "text-strong" }),
+        ui.text(decision.personal ? "Decision needed" : "Head Chef handling", { field: `decision:${decision.id}:heading`, size: 11, weight: "semibold", color: "text-strong" }),
         ui.spacer(),
-        scopeText ? ui.text(scopeText, { size: 11, mono: true, color: "text-weak" }) : null,
+        scopeText ? ui.text(scopeText, { field: `decision:${decision.id}:scope`, size: 11, mono: true, color: "text-weak" }) : null,
       ]),
-      ui.text(decision.question, { size: 12, color: "text-strong", wrap: true }),
+      ui.text(decision.question, { field: `decision:${decision.id}:question`, size: 12, color: "text-strong", wrap: true }),
       ...optionRows,
       linkRow,
-      decision.personal ? ui.text("Answer in Head Chef", { size: 11, color: "text-weaker" }) : null,
+      decision.personal ? ui.text("Answer in Head Chef", { field: `decision:${decision.id}:answer`, size: 11, color: "text-weaker" }) : null,
     ],
   )
 }
@@ -1273,8 +1273,8 @@ function renderTriageList(
     sections.push(
       ui.col({ key: "rail-open-decisions", w: "full", gap: 4 }, [
         ui.row({ w: "full", px: 6, py: 2, align: "center", gap: 6 }, [
-          ui.text("Open Decisions", { size: 11, weight: "semibold", color: "status-warning", grow: 1 }),
-          ui.text(String(globalDecisions.length), { size: 11, color: "status-warning", mono: true, tabular: true }),
+          ui.text("Open Decisions", { field: "decisions-heading", size: 11, weight: "semibold", color: "status-warning", grow: 1 }),
+          ui.text(String(globalDecisions.length), { field: "decisions-count", size: 11, color: "status-warning", mono: true, tabular: true }),
         ]),
         ...globalDecisions.map((d) =>
           renderOpenDecisionNotice(
@@ -1295,7 +1295,7 @@ function renderTriageList(
     const meta = TRIAGE_META[bucket]
 
     const headerRow = ui.row({ w: "full", px: 6, py: 2, align: "center", gap: 6 }, [
-      ui.text(meta.title, { size: 11, weight: "semibold", color: meta.titleColor, grow: 1 }),
+      ui.text(meta.title, { field: `section:${bucket}`, size: 11, weight: "semibold", color: meta.titleColor, grow: 1 }),
       bucket === "cooking" && totalWorking > 0 && !input.stale
         ? ui.badge({
             key: "rail-agents-working",
@@ -1349,6 +1349,7 @@ function renderTriageList(
           ui.row({ w: "full", align: "center", gap: 6 }, [
             renderOrderStatusDot(ui, order, settings),
             ui.text(order.title, {
+              field: "title",
               size: 12,
               weight: isSelected ? "semibold" : "medium",
               color: "text-strong",
@@ -1357,6 +1358,7 @@ function renderTriageList(
             }),
             elapsedLabel
               ? ui.text(elapsedLabel, {
+                  field: "elapsed",
                   size: 11,
                   color: "text-weaker",
                   tabular: true,
@@ -1365,13 +1367,14 @@ function renderTriageList(
               : null,
           ]),
           order.title !== order.card.id
-            ? ui.text(order.card.id, { pl: 18, mono: true, size: 11, color: "text-weaker", wrap: true }) : null,
+            ? ui.text(order.card.id, { field: "order-id", pl: 18, mono: true, size: 11, color: "text-weaker", wrap: true }) : null,
           ui.row({ w: "full", pl: 18 }, [
             ui.text(
               order.card.holdReason
                 ? `${order.listSubtitle} · ${formatHoldReason(order.card.holdReason)}`
                 : order.listSubtitle,
               {
+                field: "subtitle",
                 size: 11,
                 color: order.quietState || order.card.holdReason ? "status-warning" : "text-weak",
                 wrap: true,
@@ -1443,7 +1446,7 @@ function renderPrControl(input: PanelViewInput, key: string, progress: RailProgr
       onPress: view.Handler(() => input.onOpenUrl(pr.url as string)),
     })
   }
-  return ui.text(label, TEXT_SUBTLE)
+  return ui.text(label, { ...TEXT_SUBTLE, field: `${key}:pr` })
 }
 
 function renderTaskMarker(ui: any, item: RailTaskItem): any {
@@ -1509,6 +1512,7 @@ function renderInspector(
             })
           : null,
         ui.text(order.title, {
+          field: "title",
           size: 14,
           weight: "semibold",
           color: "text-strong",
@@ -1517,6 +1521,7 @@ function renderInspector(
         }),
         elapsedLabel
           ? ui.text(elapsedLabel, {
+              field: "elapsed",
               size: 11,
               color: "text-weaker",
               tabular: true,
@@ -1525,12 +1530,12 @@ function renderInspector(
           : null,
       ]),
       ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
-        ui.text(subtitleParts.join(" · "), { size: 11, color: "text-weak", wrap: true }),
+        ui.text(subtitleParts.join(" · "), { field: "subtitle", size: 11, color: "text-weak", wrap: true }),
         showApproval
-          ? ui.badge({ text: "Approval", variant: "warning", icon: "warning" })
+          ? ui.badge({ field: "approval", text: "Approval", variant: "warning", icon: "warning" })
           : null,
         order.quietState && !order.stageLabel.toLowerCase().includes("no news")
-          ? ui.badge({ text: order.quietState, variant: "warning" })
+          ? ui.badge({ field: "quiet", text: order.quietState, variant: "warning" })
           : null,
       ]),
       ui.button({
@@ -1540,7 +1545,7 @@ function renderInspector(
         onPress: view.Handler(() => input.onCopyCard(`[Card: ${order.title} - ${card.id}]`)),
       }),
       order.title !== card.id
-        ? ui.text(card.id, { size: 11, color: "text-weaker", mono: true, wrap: true })
+        ? ui.text(card.id, { field: "order-id", size: 11, color: "text-weaker", mono: true, wrap: true })
         : null,
     ],
   )
@@ -1568,7 +1573,7 @@ function renderInspector(
           ui.icon("warning", { size: 12, color: "status-warning" }),
           ui.text(
             formatHoldReason(holdReason),
-            { size: 11, color: "text-strong", grow: 1, wrap: true },
+            { field: "hold-reason", size: 11, color: "text-strong", grow: 1, wrap: true },
           ),
         ],
       ),
@@ -1617,7 +1622,7 @@ function renderInspector(
               }),
             ),
             item.progress.facts.length > 0
-              ? ui.text(item.progress.facts.join(" · "), { ...TEXT_SUBTLE, wrap: true })
+              ? ui.text(item.progress.facts.join(" · "), { field: `${item.key}:facts`, ...TEXT_SUBTLE, wrap: true })
               : null,
           ],
         ),
@@ -1627,7 +1632,7 @@ function renderInspector(
     if (isAdmin && item.progress?.links && item.progress.links.length > 0) {
       bodyChildren.push(
         ui.col({ key: `rail-links-${item.key}`, w: "full", gap: 4 }, [
-          ui.text("Created on GitHub", { size: 12, weight: "semibold", color: "text-strong" }),
+          ui.text("Created on GitHub", { field: `${item.key}:github`, size: 12, weight: "semibold", color: "text-strong" }),
           ...item.progress.links.map((link, i) =>
             ui.action({
               key: `rail-link-${item.key}-${i}`,
@@ -1684,8 +1689,8 @@ function renderInspector(
             },
             [
               ui.icon(expanded ? "chevron-down" : "chevron-right", { size: 13, color: "icon-weak" }),
-              ui.text("Progress", { size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
-              ui.text(`${item.progress.steps.length} steps`, TEXT_MUTED),
+              ui.text("Progress", { field: `${item.key}:progress`, size: 12, weight: "semibold", color: "text-strong", grow: 1 }),
+              ui.text(`${item.progress.steps.length} steps`, { ...TEXT_MUTED, field: `${item.key}:count` }),
             ],
           ),
         )
@@ -1702,7 +1707,7 @@ function renderInspector(
       }
     } else if (item.lane !== "served") {
       bodyChildren.push(
-        ui.text(phaseDisplayLabel(item.phase, item.stage), TEXT_SUBTLE),
+        ui.text(phaseDisplayLabel(item.phase, item.stage), { ...TEXT_SUBTLE, field: `${item.key}:phase` }),
       )
     }
   } else {
@@ -1725,6 +1730,7 @@ function renderInspector(
       const rightDeliverable = item.progress?.pr
         ? renderPrControl(input, item.key, item.progress)
         : ui.text(phaseDisplayLabel(item.phase, item.stage), {
+            field: `${item.key}:phase`,
             size: 11,
             weight: item.lane === "cooking" || item.blocked ? "medium" : "regular",
             color: phaseTextColor(item.phase, item.lane),
@@ -1752,6 +1758,7 @@ function renderInspector(
             },
             [
               ui.text(item.taskName, {
+                field: `${item.key}:title`,
                 size: 12,
                 weight: "medium",
                 color: "text-strong",
@@ -1761,7 +1768,7 @@ function renderInspector(
               rightDeliverable,
             ],
           ),
-          ui.text(metaParts.join(" · "), { size: 11, color: "text-weaker", wrap: true }),
+          ui.text(metaParts.join(" · "), { field: `${item.key}:meta`, size: 11, color: "text-weaker", wrap: true }),
           taskLinks.length > 0
             ? ui.row(
                 { ...ROW_WRAP, w: "full", gap: 4 },
@@ -1797,7 +1804,7 @@ function renderInspector(
         allServed
           ? "Recorded cook checklist (not updated after completion)."
           : "Cook-reported steps · final delivery verified by Pass.",
-        TEXT_MUTED,
+        { ...TEXT_MUTED, field: "checklist-caption" },
       ),
     )
   }
@@ -1854,19 +1861,19 @@ function renderChecklist(
 
   const activityLines: any[] = []
   if (active && activity) {
-    activityLines.push(ui.text(`${agentCount(activity.count)} working`, { size: 11, weight: "medium", color: "accent" }))
-    for (const agent of activity.agents) {
+    activityLines.push(ui.text(`${agentCount(activity.count)} working`, { field: `${key}:working`, size: 11, weight: "medium", color: "accent" }))
+    for (const [index, agent] of activity.agents.entries()) {
       activityLines.push(
-        ui.text(agent.title ? `${agent.role}: ${agent.title}` : agent.role, { ...TEXT_SUBTLE, truncate: true }),
+        ui.text(agent.title ? `${agent.role}: ${agent.title}` : agent.role, { field: `${key}:agent:${index}`, ...TEXT_SUBTLE, truncate: true }),
       )
     }
     const unlisted = activity.count - activity.agents.length
-    if (activity.agents.length > 0 && unlisted > 0) activityLines.push(ui.text(`and ${unlisted} more`, TEXT_SUBTLE))
+    if (activity.agents.length > 0 && unlisted > 0) activityLines.push(ui.text(`and ${unlisted} more`, { ...TEXT_SUBTLE, field: `${key}:unlisted` }))
   } else if (activity && !opts.completed) {
     const last =
       showElapsed && activity.lastAt !== null ? ` (last activity ${formatElapsed(activity.lastAt, nowMs)} ago)` : ""
     activityLines.push(
-      ui.text(activity.state === "idle" ? `No agent working right now${last}` : "Activity unknown", TEXT_SUBTLE),
+      ui.text(activity.state === "idle" ? `No agent working right now${last}` : "Activity unknown", { ...TEXT_SUBTLE, field: `${key}:activity` }),
     )
   }
 
@@ -1877,13 +1884,14 @@ function renderChecklist(
       renderStepIcon(input, step.status, current && active && !view.reducedMotion),
       ui.col({ grow: 1, minW: 0, gap: 2 }, [
         ui.text(current && active && view.reducedMotion ? `${step.text} (working)` : step.text, {
+          field: `${key}:step:${i}:text`,
           size: 12,
           weight: here ? "semibold" : "regular",
           color: here ? "text-strong" : step.status === "completed" ? "text-base" : "text-weaker",
           wrap: true,
         }),
         step.note
-          ? ui.text(step.note, { size: 11, color: step.status === "stopped" ? "text-base" : "text-weak", wrap: true })
+          ? ui.text(step.note, { field: `${key}:step:${i}:note`, size: 11, color: step.status === "stopped" ? "text-base" : "text-weak", wrap: true })
           : null,
         ...(current && !opts.completed ? activityLines : []),
       ]),
@@ -1952,7 +1960,7 @@ function renderChecklist(
       : null
 
   return ui.col({ key: `rail-steps-${key}`, w: "full", gap: 6, px: 4, py: 2 }, [
-    claimedNotice ? ui.text(claimedNotice, TEXT_MUTED) : null,
+    claimedNotice ? ui.text(claimedNotice, { ...TEXT_MUTED, field: `${key}:notice` }) : null,
     ui.col({ w: "full", gap: 6, role: "list", label: "Progress" }, rows),
     ...(!opts.suppressLinks
       ? (progress.links ?? []).map((link, i) =>
@@ -1966,7 +1974,7 @@ function renderChecklist(
           }),
         )
       : []),
-    !opts.suppressFacts && facts.length > 0 ? ui.text(facts.join(" · "), { ...TEXT_SUBTLE, wrap: true }) : null,
+    !opts.suppressFacts && facts.length > 0 ? ui.text(facts.join(" · "), { field: `${key}:facts`, ...TEXT_SUBTLE, wrap: true }) : null,
   ])
 }
 
@@ -2443,6 +2451,7 @@ function renderCapacityIndicator(ui: any, station: RailStation): any {
 
   items.push(
     ui.text(`${station.activeCount}/${station.capacity} Pass`, {
+      field: "capacity",
       size: 11,
       weight: isFull ? "semibold" : "medium",
       color: isFull ? "text-strong" : "text-weak",
@@ -2452,7 +2461,7 @@ function renderCapacityIndicator(ui: any, station: RailStation): any {
   )
 
   if (isFull) {
-    items.push(ui.badge({ text: "At Pass cap", variant: station.blocked ? "danger" : "warning" }))
+    items.push(ui.badge({ field: "full", text: "At Pass cap", variant: station.blocked ? "danger" : "warning" }))
   }
 
   return ui.row(
@@ -2490,6 +2499,7 @@ function renderSupervisorLine(ui: any, stationId: string, supervisor: RailSuperv
 
   const children: any[] = [
     ui.text(parts.join(" · "), {
+      field: "supervisor",
       size: 11,
       color: needsAttention ? "status-warning" : supervisor.knowledgePending > 0 || supervisor.compactions > 0 ? "text-weak" : "text-weaker",
       wrap: true,
@@ -2498,13 +2508,14 @@ function renderSupervisorLine(ui: any, stationId: string, supervisor: RailSuperv
   if (supervisor.lastError) {
     children.push(
       ui.badge({
+        field: "supervisor-error",
         text: "The supervisor reported a problem. Head Chef will check the station.",
         variant: "danger",
       }),
     )
   }
   if (needsAttention && !supervisor.lastError) {
-    children.push(ui.text("Check with Head Chef", { size: 11, color: "text-weaker" }))
+    children.push(ui.text("Check with Head Chef", { field: "supervisor-next", size: 11, color: "text-weaker" }))
   }
   return ui.row({ ...ROW_WRAP, key: `rail-station-supervisor-${stationId}`, w: "full", gap: 6 }, children)
 }
@@ -2568,6 +2579,7 @@ function renderStationCard(
   if (showApprovalHighlight) {
     metaChips.push(
       ui.badge({
+        field: "approval",
         text: "Approval",
         variant: "warning",
         icon: "warning",
@@ -2577,6 +2589,7 @@ function renderStationCard(
   if (station.blocked) {
     metaChips.push(
       ui.badge({
+        field: "blocked",
         text: "Blocked",
         variant: "danger",
         icon: "circle-exclamation",
@@ -2610,7 +2623,7 @@ function renderStationCard(
               station.status === "queued"
                 ? `Queued in Pass · ${station.queuedCount} node${station.queuedCount === 1 ? "" : "s"} waiting`
                 : "No Pass reservations",
-              { size: 11, color: "text-weak", grow: 1, truncate: true },
+              { field: "idle", size: 11, color: "text-weak", grow: 1, truncate: true },
             ),
           ],
         )
@@ -2647,6 +2660,7 @@ function renderStationCard(
         [ui.icon(meta.icon, { size: 13, color: meta.iconColor })],
       ),
       ui.text(station.id, {
+        field: "station",
         size: 13,
         weight: "semibold",
         color: "text-strong",
@@ -2654,6 +2668,7 @@ function renderStationCard(
         truncate: true,
       }),
       ui.badge({
+        field: "status",
         text: meta.label,
         variant: stationStatusBadgeVariant(station.status),
       }),
@@ -2736,6 +2751,7 @@ function renderStationAssignment(
   if (settings.showAgent && assignment.status !== "reserved") {
     subItems.push(
       ui.text(assignment.agent ?? "Agent unknown", {
+        field: `${assignment.orderId}:${assignment.nodeId}:agent`,
         size: 11,
         color: assignment.agent ? "text-weak" : "text-weaker",
         mono: Boolean(assignment.agent),
@@ -2744,15 +2760,16 @@ function renderStationAssignment(
     )
   }
   if (showApproval) {
-    subItems.push(ui.badge({ text: "Approval", variant: "warning", icon: "warning" }))
+    subItems.push(ui.badge({ field: `${assignment.orderId}:${assignment.nodeId}:approval`, text: "Approval", variant: "warning", icon: "warning" }))
   }
   if (assignment.blocked) {
-    subItems.push(ui.badge({ text: "Blocked", variant: "danger", icon: "circle-exclamation" }))
+    subItems.push(ui.badge({ field: `${assignment.orderId}:${assignment.nodeId}:blocked`, text: "Blocked", variant: "danger", icon: "circle-exclamation" }))
   }
   if (orderUpdatedLabel) {
     subItems.push(ui.spacer())
     subItems.push(
       ui.text(orderUpdatedLabel, {
+        field: `${assignment.orderId}:${assignment.nodeId}:elapsed`,
         size: 11,
         color: "text-weaker",
         tabular: true,
@@ -2787,6 +2804,7 @@ function renderStationAssignment(
           fill: statusMeta.dotColor,
         }),
         ui.text(assignment.orderId, {
+          field: `${assignment.orderId}:${assignment.nodeId}:order`,
           size: 12,
           weight: "semibold",
           color: "text-strong",
@@ -2794,6 +2812,7 @@ function renderStationAssignment(
           truncate: true,
         }),
         ui.text(`· ${assignment.nodeId}`, {
+          field: `${assignment.orderId}:${assignment.nodeId}:node`,
           size: 11,
           color: "text-weak",
           mono: true,
@@ -2801,6 +2820,7 @@ function renderStationAssignment(
         }),
         ui.spacer(),
         ui.badge({
+          field: `${assignment.orderId}:${assignment.nodeId}:status`,
           text: statusMeta.label,
           variant: statusMeta.badge,
         }),
@@ -3154,6 +3174,7 @@ function renderAutomationCard(
   const headerRow = ui.row({ w: "full", align: "center", gap: 7, wrap: true }, [
     ui.icon(meta.icon, { size: 14, color: meta.iconColor }),
     ui.text(auto.jobId, {
+      field: "job",
       size: 13,
       weight: "semibold",
       color: "text-strong",
@@ -3166,19 +3187,20 @@ function renderAutomationCard(
       variant: meta.badge,
     }),
     ui.badge({
+      field: "kind",
       text: auto.kind === "deterministic" ? "Deterministic" : "Agent",
       variant: "subtle",
     }),
     ui.spacer(),
     auto.repo
-      ? ui.badge({ text: auto.repo, variant: "neutral", mono: true })
+      ? ui.badge({ field: "repo", text: auto.repo, variant: "neutral", mono: true })
       : null,
   ])
 
   const metaRow = ui.row({ ...ROW_WRAP, w: "full" }, [
-    ui.text(stationsText, { size: 11, color: "text-weak", mono: auto.stations !== null && auto.stations.length > 0 }),
-    ui.text("·", TEXT_MUTED),
-    ui.text(formatCadence(auto), { size: 11, color: "text-weak", mono: true }),
+    ui.text(stationsText, { field: "stations", size: 11, color: "text-weak", mono: auto.stations !== null && auto.stations.length > 0 }),
+    ui.text("·", { ...TEXT_MUTED, field: "separator" }),
+    ui.text(formatCadence(auto), { field: "cadence", size: 11, color: "text-weak", mono: true }),
   ])
 
   const timingRow = ui.row(
@@ -3246,6 +3268,7 @@ function renderAutomationCard(
         [
           ui.icon("refresh", { size: 12, color: "accent" }),
           ui.text("A run is already active. The next run will wait.", {
+            field: "active",
             size: 11,
             color: "text-strong",
             wrap: true,
@@ -3273,6 +3296,7 @@ function renderAutomationCard(
         [
           ui.icon("circle-exclamation", { size: 12, color: "status-danger" }),
           ui.text("The last run had a problem. Head Chef will check it.", {
+            field: "error",
             size: 11,
             color: "status-danger-strong",
             wrap: true,
@@ -3296,7 +3320,7 @@ function renderAutomationCard(
       }),
     )
   } else if (auto.activeSource) {
-    linkItems.push(ui.text(`Source: ${auto.activeSource}`, { ...TEXT_SUBTLE, mono: true }))
+    linkItems.push(ui.text(`Source: ${auto.activeSource}`, { field: "source", ...TEXT_SUBTLE, mono: true }))
   }
   if (auto.activeOrderId) {
     linkItems.push(
@@ -3343,6 +3367,7 @@ function renderAutomationCard(
           wrap: true,
         })
       : ui.text("Routes through Head Chef consent", {
+          field: "consent",
           size: 11,
           color: "text-weaker",
         }),
@@ -3357,7 +3382,7 @@ function renderAutomationCard(
           label: `${expanded ? "Collapse" : "Expand"} run history for ${auto.jobId}`,
           onPress: view.Handler(() => input.onToggleAutomation?.(auto.jobId)),
         })
-      : ui.text("No run history recorded", TEXT_MUTED),
+      : ui.text("No run history recorded", { ...TEXT_MUTED, field: "empty" }),
   ])
 
   const children: any[] = [
@@ -3400,18 +3425,19 @@ function renderAutomationCard(
             [
               ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
                 ui.text(formatTimestampLabel(entry.at, "Unknown"), {
+                  field: `run:${entry.runId || idx}:at`,
                   size: 11,
                   mono: true,
                   color: "text-weak",
                 }),
-                ui.badge({ text: entry.status, variant: nodeStateBadgeVariant(entry.status) }),
+                ui.badge({ field: `run:${entry.runId || idx}:status`, text: entry.status, variant: nodeStateBadgeVariant(entry.status) }),
                 entry.reason
                   ? ui.text(entry.status === "skipped"
                     ? "This run was skipped. Head Chef can check the schedule."
-                    : "The schedule recorded a problem. Head Chef can check this run.", { size: 11, color: "text-base", wrap: true })
+                    : "The schedule recorded a problem. Head Chef can check this run.", { field: `run:${entry.runId || idx}:reason`, size: 11, color: "text-base", wrap: true })
                   : null,
                 ui.spacer(),
-                ui.text(formatSkipBreakdown(entry.skips), { size: 11, color: "text-weaker" }),
+                ui.text(formatSkipBreakdown(entry.skips), { field: `run:${entry.runId || idx}:skips`, size: 11, color: "text-weaker" }),
               ]),
               entry.issueUrl && isSafeGitHubIssueUrl(entry.issueUrl) || entry.orderId
                 ? ui.row({ ...ROW_WRAP, w: "full", gap: 6 }, [
@@ -3462,7 +3488,7 @@ function renderAutomationCard(
 
 function renderAutomationField(ui: any, label: string, value: string): any {
   return ui.col({ gap: 1, minW: 0 }, [
-    ui.text(label, TEXT_MUTED),
-    ui.text(value, { size: 11, color: value === "Unknown" ? "text-weaker" : "text-base", mono: value !== "Unknown" && value !== "Never", truncate: true }),
+    ui.text(label, { ...TEXT_MUTED, field: `${label}:label` }),
+    ui.text(value, { field: `${label}:value`, size: 11, color: value === "Unknown" ? "text-weaker" : "text-base", mono: value !== "Unknown" && value !== "Never", truncate: true }),
   ])
 }
