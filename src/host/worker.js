@@ -1387,7 +1387,7 @@ export function createWorker({
         return { ok: false, code: "blocked", reason: "board_changed" }
       }
     }
-    const failed = preserve && (!checkOnly || work) ? {
+    const failed = preserve && (!checkOnly || work || !boardEntry) ? {
       orderId, nodeId, source: node.source, ticket: owner?.ticket, fromPass: owner?.fromPass,
       work, baseBranch: policy.manifestsById?.get(node.station)?.forge?.baseBranch,
       sensitivePaths: policy.manifestsById?.get(node.station)?.sensitivePaths,
@@ -1672,7 +1672,8 @@ export function createWorker({
           const prior = findRecord(snap, "notify", eventKey)
           const data = prior?.data
           const assigned = res.needsSave || res.needsReconciliation
-          const stale = data && (!assigned || data.worktreePath !== res.worktreePath || data.saveReason !== res.reason)
+          const stale = data && (!assigned || data.worktreePath !== res.worktreePath || data.saveReason !== res.reason ||
+            data.saveBranch !== res.branch)
           const due = data && now() - data.updatedAt >= 300_000
           const retry = due && ["unavailable", "failed", "skipped"].includes(data.status)
           const reminders = data?.saveReminders ?? 0
@@ -1681,6 +1682,7 @@ export function createWorker({
             await enqueueNotifyEvent({
               pass, now, eventKey, orderId: order.id, nodeId: node.id, stationId: node.station, taskId: `dispatch:${attempt}`,
               kind: "save_failed_worktree", reason: res.reason, worktreePath: res.worktreePath,
+              saveBranch: res.branch,
               saveGeneration: stale || remind ? prior.version + 1 : data?.saveGeneration ?? 1,
               saveReminders: stale ? 0 : reminders + Number(Boolean(remind)),
               recipient: SUPERVISOR_RECIPIENT, replaceVersion: prior?.version ?? 0,

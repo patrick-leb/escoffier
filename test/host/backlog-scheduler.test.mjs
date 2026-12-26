@@ -705,7 +705,7 @@ for (const replace of [false, true]) {
   })
 }
 
-for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy", "deps", "deps-secret", "dist-auth", "pr"]) {
+for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy", "deps", "deps-secret", "dist-auth", "nested-repo", "pr"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
     const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
     const safe = ["clean", "absent", "pass", "precommit", "crash", "rename", "deps"].includes(scenario)
@@ -739,6 +739,11 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
     git(realRepo, "update-ref", "refs/remotes/origin/main", "HEAD")
     if (scenario !== "absent") git(realRepo, "worktree", "add", "-b", branch, tree)
     if (scenario === "ignored") fs.writeFileSync(path.join(tree, ".env"), "secret")
+    if (scenario === "nested-repo") {
+      git(tree, "init", "-b", "main", "dist/sub")
+      fs.writeFileSync(path.join(tree, "dist/sub/.env"), "keep")
+      fs.writeFileSync(path.join(tree, "dist/index.js"), "ordinary output")
+    }
     if (scenario === "dist-auth") {
       manifest.sensitivePaths = ["**/auth/**"]
       fs.mkdirSync(path.join(tree, "dist/auth"), { recursive: true })
@@ -908,6 +913,10 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
       assert.equal(note.data.recipient, "supervisor")
       assert.ok(formatNotificationText(note.data).includes(tree))
       assert.ok(note.data.reason)
+      if (scenario === "nested-repo") {
+        assert.equal(note.data.reason, "dirty_or_ignored_worktree")
+        assert.equal(fs.readFileSync(path.join(tree, "dist/sub/.env"), "utf8"), "keep")
+      }
       if (scenario === "pr") {
         assert.equal(note.data.reason, "pr_present")
         assert.match(formatNotificationText(note.data), /including drafts/)

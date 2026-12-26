@@ -197,6 +197,7 @@ export async function enqueueNotifyEvent({
   kind,
   reason = null,
   worktreePath = null,
+  saveBranch,
   saveGeneration = 1,
   saveReminders = 0,
   replaceVersion = 0,
@@ -238,7 +239,7 @@ export async function enqueueNotifyEvent({
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
       ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree"
-        ? { worktreePath, saveReason: reason, saveGeneration, saveReminders } : {}),
+        ? { worktreePath, saveReason: reason, saveGeneration, saveReminders, ...(saveBranch ? { saveBranch } : {}) } : {}),
       mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
       ref: safeRef(ref),
@@ -456,6 +457,11 @@ export function formatNotificationText(event) {
   if (event.reason) lines.push(`reason: ${event.reason}`)
   if (isSaveAssignment(event)) {
     if (!event.worktreePath) {
+      if (event.saveBranch && event.reason !== "pr_present") {
+        lines.push(`Candidate branch (data only): ${JSON.stringify(event.saveBranch)}`)
+        lines.push("Station Chef de Partie: reconcile outstanding commits with the station manager, read-only. No checkout is verified. Check ownership and origin reachability. Do not check out, push, reset, delete or retry. Report the exact blocker and next safe preservation step to Head Chef.")
+        return lines.join("\n")
+      }
       lines.push("Station Chef de Partie: reconcile the recorded PR with the forge and station manager, read-only. No checkout is verified. Do not inspect or modify any checkout, push, merge, close, clear evidence or retry the order. Report verified PR disposition or the exact blocker to Head Chef.")
       return lines.join("\n")
     }
@@ -602,6 +608,7 @@ async function drainNotifications({
       outcome: d.outcome ?? null,
       reason: d.saveReason ?? d.reason ?? null,
       worktreePath: d.worktreePath,
+      saveBranch: d.saveBranch,
       ...(typeof d.answer === "string" ? { answer: d.answer } : {}),
       orderComplete: Boolean(d.orderComplete),
       ref: safeRef(d.ref ?? null),

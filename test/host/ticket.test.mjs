@@ -368,6 +368,34 @@ test("PR evidence without a board holds the slot and requests read-only reconcil
   assert.equal((await k.pass.read()).records.find(r => r.key === note.key).version, note.version)
 })
 
+for (const [source, slug] of [[tracker, "42"], [tracker, "gh-42"], [build, "check-n"]]) {
+  test(`ordinary failure with only an unpushed branch holds for reconciliation: ${slug}`, async t => {
+    const k = await kitchen(t, { source })
+    const branch = `chef/demo/${slug}`
+    const git = (...args) => execFileSync("git", ["-C", k.root, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("switch", "-c", branch)
+    git("commit", "--allow-empty", "-m", "local")
+    git("switch", "main")
+    assert.ok((await k.report({ outcome: "failed", work: undefined })).ok)
+    await k.worker.tick()
+    const snap = await k.pass.read()
+    assert.equal(snap.orders[0].nodes[0].held, true)
+    const note = snap.records.find(r => r.key === "supervisor:save:check:n")
+    assert.equal(note.data.saveReason, "unpushed_commits")
+    assert.equal(note.data.worktreePath, null)
+    assert.equal(note.data.saveBranch, branch)
+    assert.match(formatNotificationText(note.data), /read-only\. No checkout is verified/)
+    assert.equal((await k.worker.releaseNode({ orderId: "check", nodeId: "n", checkOnly: true })).reason, "unpushed_commits")
+    git("update-ref", `refs/remotes/origin/${branch}`, branch)
+    await k.worker.tick()
+    assert.equal((await k.pass.read()).orders[0].nodes[0].held, false)
+    git("show-ref", "--verify", `refs/heads/${branch}`)
+  })
+}
+
 test("dirty, unpushed and undeclared unmerged work cannot disappear behind resolution", async t => {
   const k = await kitchen(t, { source: tracker, resolved: true })
   const tree = path.join(k.sb.kitchenHome, "worktrees/demo/42")

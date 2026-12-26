@@ -4,11 +4,13 @@ import os from "node:os"
 import path from "node:path"
 import {
   ADMIN_SOURCE_RE,
+  BUILD_SOURCE_RE,
   DIRECT_SOURCE_RE,
   GITHUB_SOURCE_RE,
   JIRA_KEY_RE,
   JIRA_SOURCE_RE,
   WORKTREE_SPACE,
+  buildTicket,
   isAdminSource,
   isDirectSource,
   isPlainObject,
@@ -767,8 +769,9 @@ function onlyDisposableIgnored(tree, lines, sensitivePaths) {
     const paths = execFileSync("git", ["-C", tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
       { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
     const files = paths.split("\0").filter(Boolean)
+    // A nested repository can still be collapsed to "dist/sub/" here.
     return files.length > 0 && !matchPaths(files, sensitivePaths).length &&
-      files.every(file => isSafeDisposableIgnored(file, sensitivePaths))
+      files.every(file => !file.endsWith("/") && isSafeDisposableIgnored(file, sensitivePaths))
   } catch {
     return false
   }
@@ -886,6 +889,8 @@ function collectSourceEvidence({ source, stationReg, profile, records, board }) 
   }
 
   const directMatch = DIRECT_SOURCE_RE.exec(source) ?? ADMIN_SOURCE_RE.exec(source)
+  const buildMatch = BUILD_SOURCE_RE.exec(source)
+  if (buildMatch) candidateSlugs.add(buildTicket(buildMatch[1], buildMatch[2]))
   if (directMatch) {
     const [, orderId, nodeId] = directMatch
     for (const raw of [`${orderId}-${nodeId}`, orderId, source]) {
@@ -1134,9 +1139,9 @@ export function verifySafeForRelease({
   }
 
   if (retainedPath && !registered) return { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
-  // Removing a checkout does not remove its branch. A no-change report must
-  // account for matching local-only commits even with no active board entry.
-  if (failed?.work && lstatSafe(path.join(stationReg.root, ".git")).exists) {
+  // Removing a checkout does not remove its branch. Check every failed
+  // attempt, even without a ticket disposition or active board entry.
+  if (failed && lstatSafe(path.join(stationReg.root, ".git")).exists) {
     const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
     try {
       for (const slug of ev.candidateSlugs) {
@@ -1146,12 +1151,15 @@ export function verifySafeForRelease({
         if (!head) continue
         if (!/^[0-9a-f]{40,64}$/.test(head)) return { ok: false, reason: "unverified_branch_head" }
         const reason = branchSafety(git, head, failed)
-        if (reason) return { ok: false, reason, branch }
+        if (reason) return { ok: false, reason, branch, worktreePath: null, needsReconciliation: true }
         savedBranch = true
       }
     } catch {
       return { ok: false, reason: "unverifiable_worktree_git" }
     }
+  }
+  if (unsaved && !retainedPath) {
+    return { ok: false, reason: unsaved, branch: boardEntry.branch, worktreePath: null, needsReconciliation: true }
   }
   if (unsaved) return { ok: false, reason: unsaved, worktreePath: boardEntry.worktreePath, needsSave: true }
   if (failed?.work === "preserved" && !savedBranch) return { ok: false, reason: "preserved_branch_not_verified" }
