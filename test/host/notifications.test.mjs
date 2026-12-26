@@ -380,6 +380,60 @@ async function finishDirectOrder(k, orderId, { sessionID, root = k.headRepo, pro
   })
 }
 
+test("idle Head wakes once after restart between failure and delivery, even if the queue acknowledgement is lost", async t => {
+  const k = await setupKitchen(t)
+  const head = await k.createHeadSession()
+  await finishDirectOrder(k, "idle", { sessionID: head, state: "failed" })
+  await k.pass.close()
+  const file = path.join(k.sb.kitchenHome, "escoffier", "home", "pass.sqlite")
+  async function restartAndDrain() {
+    const pass = await openPass({ file, profile: "home" })
+    try {
+      return await drainHeadNotifications({ ...k, pass })
+    } finally {
+      await pass.close()
+    }
+  }
+  const admit = k.ctx.session.synthetic
+  k.ctx.session.synthetic = async input => {
+    await admit(input)
+    throw new Error("lost acknowledgement")
+  }
+  assert.equal((await restartAndDrain()).failed, 1)
+  const [notice] = k.synthetics
+  assert.equal(notice.sessionID, head)
+  assert.equal(notice.resume, true)
+  assert.equal(notice.delivery, "queue")
+  assert.match(notice.text, /Do not interrupt the user/)
+  k.ctx.session.synthetic = admit
+  k.clock.t += RETRY_DELAYS_MS[0]
+  assert.equal((await restartAndDrain()).sent, 1)
+  assert.equal((await restartAndDrain()).sent, 0)
+  assert.deepEqual(k.synthetics.map(s => s.id), [notice.id, notice.id])
+  assert.equal(k.ctx.__test.sessionHistory.get(head).length, 1)
+  assert.equal(k.prompts.length, 0)
+})
+
+test("terminal notices retry transient session lookup errors before sending", async t => {
+  const k = await setupKitchen(t)
+  await finishDirectOrder(k, "lookup", { sessionID: await k.createHeadSession() })
+  const get = k.ctx.session.get
+  k.ctx.session.get = async () => { throw new Error("service starting") }
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  k.ctx.session.get = get
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  k.clock.t += RETRY_DELAYS_MS[0]
+  assert.equal((await drainHeadNotifications(k)).sent, 1)
+  assert.equal(k.synthetics.length, 1)
+})
+
+test("quiet failures never fall back to a user prompt", async t => {
+  const k = await setupKitchen(t, { withSynthetic: false })
+  await finishDirectOrder(k, "quiet", { sessionID: await k.createHeadSession(), state: "failed" })
+  await drainHeadNotifications(k)
+  assert.equal(k.prompts.length, 0)
+})
+
 test("build order emits claim-conflict, deduplicated delivery_not_verified blocker, and accurate multi-node orderComplete", async (t) => {
   let observed = {
     forge: "github",

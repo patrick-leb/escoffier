@@ -22,7 +22,7 @@ When a station finishes an order, fails, stalls on an uncertain dispatch, hits a
 | Pending async `decision` records explicitly marked with `notifyOrigin: true`, `kind: "human_decision"`, or `kind: "slack_escalation"` with `origin.sessionID` | `ready_to_land` (the station lands the PR itself and reports `done` again) |
 | `external_merge_detected` and `human_decision_answered` events (`recipient: "supervisor"`) | Raw human decision answers or delivery summaries |
 
-Each terminal event sets `orderComplete: true` when every node in `order.nodes` is in `done` or `failed`. Single-node orders emit one event rather than a separate order-complete wake.
+Each terminal event sets `orderComplete: true` when every node in `order.nodes` is in `done`, `parked` or `failed`. Single-node orders emit one event rather than a separate order-complete wake. Newly verified tickets wake Head Chef for internal follow-up only after settlement. Pending, refused and previously settled tickets do not trigger these wakes.
 
 ## Payload format and untrusted-data boundary
 
@@ -53,9 +53,11 @@ On OpenCode V2 hosts that expose `ctx.session.synthetic`, Escoffier calls:
 - `delivery`: `"queue"` (waits until the agent finishes its current turn).
 - `description`: short transcript label.
 - `metadata`: non-model-visible `{ escoffierNotificationId, escoffierProfile, orderId, nodeId, taskId, kind }`.
-- `resume`: `false` for failed reports, parking notices and uncategorized questions. A `recovery_parked` notice uses `parked:<taskId>` to prevent repeats across ticks and restarts. Security and product-purpose questions use `true` to wake Head Chef.
+- `resume`: `true` for terminal outcomes, including failures and parking. This wakes an idle Head Chef for internal follow-up without requesting a user decision. A `recovery_parked` notice uses `parked:<taskId>` to prevent repeats across ticks and restarts. Only uncategorized human questions use `false`.
 
-On older hosts without `ctx.session.synthetic`, passive notices never prompt. For other events Escoffier falls back to `ctx.session.prompt({ sessionID, text, delivery: "queue", metadata })`.
+On older hosts without `ctx.session.synthetic`, failures, parking notices, verified tickets and uncategorized questions never prompt. For other events Escoffier falls back to `ctx.session.prompt({ sessionID, text, delivery: "queue", metadata })`.
+
+`delivered` means OpenCode accepted the message, not that the agent read it. Notices already queued with `resume: false` before an upgrade wait for the next session wake. Escoffier does not resend them.
 
 **Known limitations:**
 

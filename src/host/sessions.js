@@ -114,8 +114,9 @@ export async function revalidateBoundRoot({ ctx, binding, expectedRoot, expected
   let session
   try {
     session = await ctx.session.get({ sessionID: binding.sessionID })
-  } catch {
-    return { ok: false, reason: "bound_session_missing" }
+  } catch (err) {
+    const notFound = (err?.status ?? err?.code) === 404 || (err?._tag ?? err?.name) === "SessionNotFoundError"
+    return { ok: false, reason: "bound_session_missing", transient: !notFound }
   }
   if (!session || session.id !== binding.sessionID) {
     return { ok: false, reason: "bound_session_not_found" }

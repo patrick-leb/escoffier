@@ -184,7 +184,18 @@ function put(db, {space, key, version, data, now, rev}) {
   // verification. Saving a checkout remains independent of ticket status.
   if (space === "notify" && data?.status === "sending" && data.taskId && !isSaveAssignment(data)) {
     const row = db.prepare("SELECT data FROM records WHERE space='delivery' AND key=?").get(data.taskId)
-    if (row && ticketReported(JSON.parse(row.data))) return fail("stale")
+    const receipt = row && JSON.parse(row.data)
+    if (ticketReported(receipt)) {
+      // Only the terminal Head notice for this verified receipt may pass.
+      if (receipt.ticket.status !== "verified" || receipt.notifyHead !== true ||
+          data.source !== "projected" || data.recipient || data.kind !== "task_terminal" ||
+          data.outcome !== receipt.outcome || data.stationId !== receipt.stationId ||
+          key !== `order:${data.orderId}:node:${data.nodeId}:task:${data.taskId}:outcome:${data.outcome}`) return fail("stale")
+      const taskRow = db.prepare("SELECT body FROM tasks WHERE id=?").get(data.taskId)
+      const task = taskRow && decode(taskRow)
+      if (task?.kind !== "station" || task.state !== data.outcome ||
+          task.payload.orderId !== data.orderId || task.payload.nodeId !== data.nodeId) return fail("stale")
+    }
   }
   if (old && (space === "ticket" || space === "decision" &&
       !advancesDecision(JSON.parse(old.data), data))) return fail("conflict")
