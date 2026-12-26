@@ -27,6 +27,7 @@ const HEAD = { agent: "head-chef", sessionID: "head-1" }
 function makeRepo(base, name) {
   const dir = path.join(base, name)
   fs.mkdirSync(path.join(dir, ".git", "refs", "remotes", "origin"), { recursive: true })
+  fs.mkdirSync(path.join(dir, ".git", "objects"))
   fs.writeFileSync(path.join(dir, ".git", "HEAD"), "ref: refs/heads/feature\n")
   fs.writeFileSync(
     path.join(dir, ".git", "config"),
@@ -251,6 +252,11 @@ test("ticket preflight rechecks later decisions and accepts exact proof after tr
   k.setPr()
   await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
   assert.equal((await done()).reason, "preflight_verified")
+  const malformed = await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  malformed.final.content[0].text = "VERDICT: CHANGES_REQUESTED"
+  assert.deepEqual((await done()).reconcile.reasons, ["review-full-head-required"])
+  await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
+  assert.equal((await done()).reason, "preflight_verified")
   const newer = await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
   newer.final.content[0].text = `REVIEWED_HEAD: ${k.ref.head}\nVERDICT: CHANGES_REQUESTED`
   const rejected = await done()
@@ -466,11 +472,20 @@ test("confirmed merge without receipt holds immediately until the matching recei
   await reviewHead(k.shopCtx, sessionID, k.ref.head, k.now())
   const report = (outcome = "done", ref = k.ref) => k.report("dispatch:receipt:n1", sessionID, outcome, "Report", ref)
   const merged = { state: "merged", mergeable: false, mergeSha: null }
+  const taskId = "dispatch:receipt:n1"
+  const issue = { repo: "example/shop", number: 42, url: "https://github.com/example/shop/issues/42" }
+  assert.ok((await k.pass.apply({
+    type: "put", id: "refusal", now: k.now(), space: "delivery", key: taskId, version: 0,
+    data: { taskId, stationId: "shop", source: "build:receipt:n1", outcome: "verification-refused",
+      ticket: { status: "refused", issue } },
+  })).ok)
+  const receipt = async () => (await k.pass.read()).records.find(r => r.space === "delivery" && r.key === taskId).data
   k.setPr(merged)
   const refused = await report()
   assert.equal(refused.ok, false)
   assert.equal(refused.reconciliation, "landed-reconciliation")
   assert.deepEqual(refused.reconcile.reasons, ["missing-merge-receipt"])
+  assert.deepEqual((await receipt()).ticketIssue, issue)
   await k.restart()
   assert.equal((await report("failed", null)).reason, "landed-reconciliation")
   const retry = await k.headCall("pass_recover", { orderId, nodeId: "n1", action: "retry", reason: "missing receipt" })
@@ -486,6 +501,7 @@ test("confirmed merge without receipt holds immediately until the matching recei
   const accepted = await report()
   assert.equal(accepted.ok, true)
   assert.equal(accepted.reconciliation.mergeSha, mergeSha)
+  assert.deepEqual((await receipt()).ticketIssue, issue)
 })
 
 test("archived sensitive-path approval after cleanup requires one exact archived entry and no active entry", async (t) => {
@@ -532,6 +548,9 @@ test("archived sensitive-path approval after cleanup requires one exact archived
 
   write([entry])
   k.setPr(merged)
+  fs.mkdirSync(entry.worktreePath, { recursive: true })
+  assert.equal((await report()).ok, false, "archived approval cannot override an orphan checkout")
+  fs.rmdirSync(entry.worktreePath)
   const done = await report()
   assert.equal(done.ok, true, JSON.stringify(done))
   assert.equal(done.reconciliation.action, "external-merge")

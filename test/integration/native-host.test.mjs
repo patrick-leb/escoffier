@@ -1,19 +1,14 @@
 import assert from "node:assert/strict"
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import net from "node:net"
-import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { activeEscoffier, hasNative, nativeFixture } from "../native-smoke.mjs"
 import { fileURLToPath } from "node:url"
 import { createDemoManifest, writePrivatePolicy, writeStationManifest } from "../host/helpers.mjs"
 
 const PKG_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
-
-function hasOpenCode251() {
-  const res = spawnSync("opencode", ["--version"], { encoding: "utf8" })
-  return res.status === 0 && typeof res.stdout === "string" && res.stdout.includes("2.5.1")
-}
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -56,22 +51,9 @@ async function fetchJson(url, password, directory) {
 
 test(
   "Native OpenCode 2.5.1 host smoke: loads opencode-escoffier in isolated HOME/XDG, verifies head-chef isolation",
-  { skip: !hasOpenCode251(), timeout: 30_000 },
+  { skip: !hasNative(/\bv?2\.5\.1\b/), timeout: 30_000 },
   async () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-native-"))
-    const isoHome = path.join(base, "home")
-    const isoConfig = path.join(base, "config")
-    const isoData = path.join(base, "data")
-    const isoCache = path.join(base, "cache")
-    const isoState = path.join(base, "state")
-    const isoTmp = path.join(base, "tmp")
-    const kitchenHome = path.join(base, "kitchen-home")
-    const projectDir = path.join(base, "project")
-    for (const d of [isoHome, isoConfig, isoData, isoCache, isoState, isoTmp, kitchenHome, projectDir]) {
-      fs.mkdirSync(d, { recursive: true })
-    }
-
-    const realProjectDir = fs.realpathSync(projectDir)
+    const { base, project: realProjectDir, kitchenHome, config, launchEnv } = nativeFixture()
     writeStationManifest(realProjectDir, ".opencode/stations/demo.json", createDemoManifest("demo", realProjectDir))
     writePrivatePolicy(kitchenHome, "home", {
       version: 1,
@@ -99,9 +81,9 @@ test(
       slack: { enabled: false, team: null, channels: [] },
     })
 
-    // Configure project opencode.json pointing at the package root
+    // Configure external opencode.json pointing at the package root
     fs.writeFileSync(
-      path.join(realProjectDir, "opencode.json"),
+      config,
       JSON.stringify(
         {
           $schema: "https://opencode.ai/config.json",
@@ -126,16 +108,7 @@ test(
     const logs = []
     const proc = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], {
       cwd: realProjectDir,
-      env: {
-        ...process.env,
-        HOME: isoHome,
-        XDG_CONFIG_HOME: isoConfig,
-        XDG_DATA_HOME: isoData,
-        XDG_CACHE_HOME: isoCache,
-        XDG_STATE_HOME: isoState,
-        TMPDIR: isoTmp,
-        OPENCODE_KITCHEN_HOME: kitchenHome,
-      },
+      env: launchEnv(PKG_ROOT),
       stdio: ["ignore", "pipe", "pipe"],
     })
     proc.stdout.on("data", (chunk) => logs.push(String(chunk)))
@@ -154,7 +127,7 @@ test(
           password,
           realProjectDir,
         )
-        activePlugin = (pluginsRes.data || []).find((p) => p.id === "escoffier" && p.state?.status === "active")
+        activePlugin = activeEscoffier(pluginsRes.data || [], PKG_ROOT)
         if (activePlugin) break
         await new Promise((r) => setTimeout(r, 250))
       }

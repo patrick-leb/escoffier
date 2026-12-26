@@ -383,7 +383,7 @@ export function createWorker({
           const { order, node } = getOrderNode(snap, task.payload.orderId, task.payload.nodeId) ?? {}
           if (!node?.held || node.state !== "reserved") continue
           await reportTicket({ pass, policy, settings: state?.settings, order, task, node, prior: delivery, outcome: ticket.outcome, summary, work: ticket.work,
-            run: deps.adminForge, releaseNode, retry: true, now })
+            snap, kitchenHome, deps, releaseNode, retry: true, now })
         }
         continue
       }
