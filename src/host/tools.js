@@ -1420,7 +1420,7 @@ export async function registerTools({
     editor.add({
       name: "pass_program",
       description:
-        "Manage multi-stage declarative programs across stations: list blueprints, inspect status, plan a proposal, start a planned program, or cancel an active program.",
+        "Manage multi-stage declarative programs for large or open-ended initiatives across stations (legacy migrations, deep investigation-to-delivery epics, dynamic fan-out across discovered areas, batched human decision gates, or multi-wave backlog handoff) — use pass_plan instead for bounded fixed orders. Actions: list blueprints, inspect status, plan a proposal, start a planned program, or cancel an active program.",
       input: {
         type: "object",
         properties: {
