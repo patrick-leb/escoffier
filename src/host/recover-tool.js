@@ -279,7 +279,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     let resumed = false
     let reopened = false
     let attempt = null
-    let resumeReason = null
+    let blocked = null
 
     if (orderId && nodeId && stationId && node?.state === "failed" && node.held === true) {
       const bind = boundTo(snap, stationId, orderId, nodeId)
@@ -308,15 +308,15 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
           activeTaskId = res.value[1].task.id
         }
       } else {
-        res = await pass.apply(consumeDecisionCmd)
-        resumeReason = "order_session_not_ready"
+        blocked = { reason: "order_session_not_ready" }
       }
     } else if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
       const stationReg = state.policy.stationsById?.get(stationId)
-      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false }
-      if (stationReg && binding.ok) {
-        const safe = await checkRetry(orderId, nodeId)
-        if (!safe.ok) return safe
+      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
+      const safe = binding.ok ? await checkRetry(orderId, nodeId) : binding
+      if (!safe.ok) {
+        blocked = safe
+      } else {
         res = await pass.apply({
           type: "batch",
           id: `decision:answer-retry:${proposalId}`,
@@ -340,18 +340,18 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
           attempt = res.value[1].attempt ?? null
           activeTaskId = `dispatch:${attemptKey(orderId, res.value[1])}`
         }
-      } else {
-        res = await pass.apply(consumeDecisionCmd)
       }
-    } else {
-      res = await pass.apply(consumeDecisionCmd)
     }
 
+    // A refused preflight blocks only the restart. Never retry a failed atomic batch.
+    if (res === null) res = await pass.apply(consumeDecisionCmd)
     if (!res.ok) {
       return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status, then ask again." }
     }
     if (reopened) {
-      await worker?.admitWaitingNodes?.()
+      const admission = await worker?.admitWaitingNodes?.()
+      blocked = admission?.blocked?.find(b => !b.orderId || (b.orderId === orderId && b.nodeId === nodeId))
+      if (blocked) activeTaskId = null
     }
     if (stationId) {
       await enqueueNotifyEvent({
@@ -366,7 +366,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         reason: "answered",
         recipient: SUPERVISOR_RECIPIENT,
       }).catch(() => {})
-      if (orderId && !reopened) {
+      if (orderId && !reopened && !blocked) {
         const answerText = typeof answer === "string" ? answer : JSON.stringify(answer)
         await enqueueNotifyEvent({
           pass,
@@ -390,13 +390,20 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       ok: true,
       action: "answer",
       decisionId,
+      answerSaved: true,
       status: "consumed",
       answer,
       consumedAt: ts,
       settledAt: ts,
       ...(resumed ? { resumed: true, attempt, taskId: activeTaskId } : {}),
-      ...(reopened ? { reopened: true, attempt, taskId: activeTaskId } : {}),
-      ...(resumeReason ? { resumed: false, resumeReason } : {}),
+      ...(reopened ? { reopened: true, attempt, taskId: activeTaskId ?? undefined } : {}),
+      ...(blocked ? {
+        resumed: false,
+        resumeReason: blocked.reason,
+        nextAction: reopened
+          ? "The new attempt is waiting for admission. Check pass_status; do not retry it."
+          : blocked.nextAction ?? "Resolve the blocker, then retry the node with pass_recover.",
+      } : {}),
     }
   }
 
