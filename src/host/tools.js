@@ -54,7 +54,7 @@ import { githubIssue, isDismissed } from "../rail/progress.js"
 import { issueWarnings } from "./issue-warnings.js"
 import { isPendingDecisionExpired } from "../rail/projection.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
-import { matchesRepo } from "./providers.js"
+import { refRepoMismatch } from "./providers.js"
 import { attemptKey, bindingKey, nodeBindingKey, replacementError, validReplacements } from "../pass/validate.js"
 import { revalidateBoundRoot } from "./sessions.js"
 import { enqueueNotifyEvent, recordOrderOrigin, sourceMode } from "./notifications.js"
@@ -2092,8 +2092,8 @@ export async function registerTools({
                   forge: { type: "string", enum: ["github", "gitlab"] },
                   repo: { type: "string" },
                   number: { type: "integer", minimum: 1 },
-                  base: { type: "string" },
-                  head: { type: "string" },
+                  base: { type: "string", description: "Target base branch name (for example \"main\"), not a commit SHA." },
+                  head: { type: "string", description: "PR head commit SHA (7-64 hexadecimal characters)." },
                 },
                 required: ["forge", "repo", "number", "base", "head"],
                 additionalProperties: false,
@@ -2291,8 +2291,16 @@ export async function registerTools({
         let verifiedOutcome = outcome
         let evidence = null
 
-        if (!directReportOnly && ref !== null && !matchesRepo({ reg: stationReg, manifest }, ref)) {
-          return jsonContent({ ok: false, code: "denied", reason: "ref_outside_station_repo" })
+        if (!directReportOnly && ref !== null) {
+          const mismatch = refRepoMismatch({ reg: stationReg, manifest }, ref)
+          if (mismatch) {
+            return jsonContent({
+              ok: false,
+              code: "denied",
+              reason: mismatch,
+              ...(mismatch === "ref_base_branch_mismatch" ? { expectedBase: manifest.forge?.baseBranch ?? null } : {}),
+            })
+          }
         }
 
         // Short-circuit exact non-terminal checkpoint replays (e.g. `claimed`, `pr-open`) before

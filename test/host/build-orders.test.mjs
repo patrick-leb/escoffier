@@ -67,9 +67,12 @@ test("a chat build is dispatched as build, finishes only on a verified PR, and h
 
     assert.equal((await report("claimed")).ok, true)
 
-    // An audit summary, someone else's PR, and an unreadable forge are all refused.
+    // An audit summary, someone else's PR, a SHA passed as base branch, and an unreadable forge are all refused.
     assert.equal((await report("done")).reason, "ref_required_for_delivery_done")
     assert.equal((await report("done", { ...REF, repo: "other/repo" })).reason, "ref_outside_station_repo")
+    assert.equal((await report("done", { ...REF, forge: "gitlab" })).reason, "ref_outside_station_repo")
+    const badBase = await report("pr-open", { ...REF, base: "b".repeat(40) })
+    assert.deepEqual([badBase.ok, badBase.code, badBase.reason, badBase.expectedBase], [false, "denied", "ref_base_branch_mismatch", "main"])
     assert.equal((await report("done", REF)).reason, "forge_observation_unavailable")
 
     // The board accepts the mapped ticket, and the review must be of the PR's head.
