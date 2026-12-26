@@ -351,8 +351,15 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       return { ...res, reason: "decision_answer_conflict", nextAction: "The decision changed concurrently. Check pass_status, then ask again." }
     }
     if (reopened) {
-      const admission = await worker?.admitWaitingNodes?.()
-      blocked = admission?.blocked?.find(b => !b.orderId || (b.orderId === orderId && b.nodeId === nodeId))
+      try {
+        const admission = await worker.admitWaitingNodes()
+        blocked = admission.blocked.find(b => !b.orderId || (b.orderId === orderId && b.nodeId === nodeId))
+      } catch {
+        blocked = {
+          reason: "admission_unconfirmed",
+          nextAction: "The new attempt was created, but admission is unconfirmed. Check pass_status; do not retry it.",
+        }
+      }
       if (blocked) activeTaskId = null
     }
     if (stationId) {
@@ -402,9 +409,9 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       ...(blocked ? {
         resumed: false,
         resumeReason: blocked.reason,
-        nextAction: reopened
+        nextAction: blocked.nextAction ?? (reopened
           ? "The new attempt is waiting for admission. Check pass_status; do not retry it."
-          : blocked.nextAction ?? "Resolve the blocker, then retry the node with pass_recover.",
+          : "Resolve the blocker, then retry the node with pass_recover."),
       } : {}),
     }
   }

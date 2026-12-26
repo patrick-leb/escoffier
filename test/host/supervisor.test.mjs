@@ -1522,7 +1522,7 @@ async function unheldFailedDecision(t) {
   return { k, head, esc }
 }
 
-test("pass_recover saves the answer without restarting when a retained worktree blocks retry", async (t) => {
+async function checkBlockedAnswer(t, reason) {
   const { k, head, esc } = await unheldFailedDecision(t)
   const decision = snap => snap.records.find(r => r.space === "decision" && r.key === esc.decisionId).data
   const before = await k.pass.read()
@@ -1531,7 +1531,7 @@ test("pass_recover saves the answer without restarting when a retained worktree 
   assert.deepEqual([decision(before).kind, decision(before).status], ["human_decision", "pending"])
   t.mock.method(k.worker, "releaseNode", async args => {
     assert.deepEqual(args, { orderId: "o5", nodeId: "n1", checkOnly: true })
-    return { ok: false, reason: "retained_worktree" }
+    return { ok: false, reason }
   })
 
   const answer = "Yes, use option B"
@@ -1543,7 +1543,7 @@ test("pass_recover saves the answer without restarting when a retained worktree 
   assert.equal(result.answerSaved, true)
   assert.match(result.nextAction, /reconcile/)
   assert.deepEqual([result.ok, result.status, result.resumed, result.resumeReason],
-    [true, "consumed", false, "retained_worktree"])
+    [true, "consumed", false, reason])
   assert.notEqual(result.reopened, true)
   assert.deepEqual(after.orders[0].nodes[0], node)
   assert.deepEqual(after.tasks, before.tasks)
@@ -1563,6 +1563,33 @@ test("pass_recover saves the answer without restarting when a retained worktree 
   assert.equal(task.state, "sent")
   const messages = await k.ctx.session.context({ sessionID: task.result.sessionID })
   assert.match(JSON.stringify(messages), /Yes, use option B/)
+}
+
+for (const reason of ["retained_worktree", "dirty_or_ignored_worktree"]) {
+  test(`pass_recover saves the answer without restarting when ${reason} blocks retry`, t => checkBlockedAnswer(t, reason))
+}
+
+test("answer survives an admission exception without duplicating the committed retry", async t => {
+  const { k, head, esc } = await unheldFailedDecision(t)
+  const admit = k.worker.admitWaitingNodes
+  t.mock.method(k.worker, "admitWaitingNodes", async () => {
+    await admit()
+    throw new Error("admission response lost")
+  })
+  const respond = () => k.invoke("pass_recover", { action: "answer", decisionId: esc.decisionId, answer: "B" },
+    { agent: HEAD_AGENT_ID, sessionID: head })
+  const result = await respond()
+  assert.deepEqual([result.ok, result.answerSaved, result.reopened, result.attempt], [true, true, true, 2])
+  assert.equal(result.resumeReason, "admission_unconfirmed")
+  assert.equal(result.taskId, undefined)
+  assert.match(result.nextAction, /pass_status.*do not retry/i)
+  assert.equal((await respond()).reason, "decision_already_settled")
+  assert.equal(k.worker.admitWaitingNodes.mock.callCount(), 1)
+  const snap = await k.pass.read()
+  assert.equal(snap.records.find(r => r.key === esc.decisionId).data.answer, "B")
+  assert.ok(snap.records.some(r => r.key === `supervisor:decision:${esc.decisionId}:answered`))
+  assert.equal(snap.orders[0].nodes[0].attempt, 2)
+  assert.deepEqual(snap.tasks.filter(t => t.id.startsWith("dispatch:o5:n1#")).map(t => t.id), ["dispatch:o5:n1#2"])
 })
 
 test("answer reports a queued retry separately when station capacity is full", async t => {
