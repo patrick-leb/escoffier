@@ -5,6 +5,7 @@ import {
   PROGRAM_SPACE,
   RETRY_DELAYS_MS,
   TERMINAL_OUTCOMES,
+  taskStateForOutcome,
   clampString,
   isAdminSource,
   isDirectSource,
@@ -380,7 +381,7 @@ export function createWorker({
             id: `finish:${task.id}:${delivery.data.outcome}`,
             now: now(),
             taskId: task.id,
-            state: delivery.data.outcome,
+            state: taskStateForOutcome(delivery.data.outcome),
             result: {
               outcome: delivery.data.outcome,
               summary: delivery.data.summary ?? "",

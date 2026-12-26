@@ -12,6 +12,7 @@ import {
   STATION_AGENT_ID,
   SUMMARY_PREVIEW_LEN,
   TERMINAL_OUTCOMES,
+  taskStateForOutcome,
   VALID_REPORT_OUTCOMES,
   buildTicket,
   canonicalJson,
@@ -64,7 +65,7 @@ import {
   listAvailableModels,
   validateSettingsChanges,
 } from "./settings.js"
-import { MAX_BACKLOG_CONCURRENT, MAX_BACKLOG_MIN_AGE_MS } from "./backlog.js"
+import { MAX_BACKLOG_CONCURRENT, MAX_BACKLOG_MIN_AGE_MS, verifyBacklogClosure } from "./backlog.js"
 
 const FORGE_REF_KEYS = ["forge", "repo", "number", "base", "head"]
 const INTAKE_ITEM_KEYS = ["source", "provider", "revision", "eligible"]
@@ -2005,7 +2006,8 @@ export async function registerTools({
           taskId: { type: "string" },
           outcome: {
             type: "string",
-            enum: ["claimed", "claim-conflict", "worktree-ready", "pr-open", "done", "failed"],
+            enum: [...VALID_REPORT_OUTCOMES],
+            description: "Only automated GitHub backlog orders may report triaged: after claimed, before any build, close a verified obsolete or resolved issue and supply evidence in summary with ref null.",
           },
           summary: {
             type: "string",
@@ -2132,7 +2134,7 @@ export async function registerTools({
           if (
             existingData &&
             TERMINAL_OUTCOMES.has(existingData.outcome) &&
-            task.state === existingData.outcome &&
+            task.state === taskStateForOutcome(existingData.outcome) &&
             exactSameDelivery(outcome) &&
             orderNode &&
             orderNode.station === stationId
@@ -2169,7 +2171,7 @@ export async function registerTools({
               id: `finish:${taskId}:${d.outcome}`,
               now: now(),
               taskId,
-              state: d.outcome,
+              state: taskStateForOutcome(d.outcome),
               result: { outcome: d.outcome, summary: d.summary ?? "", ref: d.ref ?? null },
             })
             if (!finRes.ok) {
@@ -2215,7 +2217,25 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
         }
 
-        if (admin) {
+        if (outcome === "triaged") {
+          // Only the initial verified claim can lead to triage, never a retry or a reset checkpoint.
+          if (state.policy.profile !== "home" || ref !== null || !safeSummary.trim() ||
+              taskId !== `dispatch:${order.id}:${orderNode.id}` || source !== orderNode.source ||
+              existingDelivery?.version !== 1 || existingData?.outcome !== "claimed" ||
+              existingData.ref !== null || existingData.source !== source ||
+              existingData.taskId !== taskId || existingData.stationId !== stationId ||
+              !await verifyBacklogClosure({ snap, order, node: orderNode, stationReg, gh: deps.backlogGh })) {
+            return jsonContent({ ok: false, code: "denied", reason: "backlog_closure_unverified" })
+          }
+          const occupancy = collectProfileOccupancy({
+            stationsById: state.policy.stationsById, profile: state.policy.profile, kitchenHome,
+            records: snap.records, readBoard: deps.readBoard,
+          })
+          if (!occupancy.ok || occupancy.sourceOwners.has(source) || occupancy.byStation.get(stationId).passWorktreeRecords.has(source)) {
+            return jsonContent({ ok: false, code: "blocked", reason: "backlog_worktree_not_excluded" })
+          }
+          evidence = { source, observedState: "closed" }
+        } else if (admin) {
           if (!TERMINAL_OUTCOMES.has(outcome) || ref !== null) {
             return jsonContent({ ok: false, code: "invalid", reason: "admin_reports_done_or_failed_without_ref" })
           }
@@ -2343,6 +2363,7 @@ export async function registerTools({
         const deliveryCmd = {
           type: "put",
           id: `delivery:${taskId}:${verifiedOutcome}:${existingDelivery?.version ?? 0}`,
+          ...(verifiedOutcome === "triaged" ? { rev: snap.rev } : {}),
           now: ts,
           space: "delivery",
           key: taskId,
@@ -2366,7 +2387,7 @@ export async function registerTools({
             id: `finish:${taskId}:${verifiedOutcome}`,
             now: ts,
             taskId,
-            state: verifiedOutcome,
+            state: taskStateForOutcome(verifiedOutcome),
             result: { outcome: verifiedOutcome, summary: safeSummary, ref },
           }
           const batchRes = await pass.apply({
@@ -2397,7 +2418,7 @@ export async function registerTools({
                   },
                 }
               : {}),
-            nextAction: directReportOnly || admin
+            nextAction: directReportOnly || admin || verifiedOutcome === "triaged"
               ? "Terminal report recorded; slot eligible for direct release."
               : "Terminal delivery verified; verify clean supervised cleanup before slot release.",
           })

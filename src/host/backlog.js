@@ -841,10 +841,33 @@ export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
     "",
     "Workflow:",
     `1. Verify claim ownership before starting work (open, unassigned, exact repo ${repo}, claim label applied, no blocked label). If unavailable or already claimed, report claim-conflict and stop.`,
-    "2. Assess relevance first: close the issue ONLY if verified obsolete or already resolved with concrete evidence.",
+    "2. Report claimed with ref null and wait for acceptance. Before any build or worktree, close the issue ONLY if verified obsolete or already resolved. Then report triaged with concrete evidence in summary and ref null, never done.",
     "3. If ambiguous or a product decision is needed, leave it for a human (apply needs-human), do NOT guess, and record suppression so repeat pickup is suppressed.",
     "4. Otherwise execute normal build and landing per station rules (including farm/train and review holds).",
   ].join("\n")
+}
+
+export async function verifyBacklogClosure({ snap, order, node, stationReg, gh }) {
+  const repo = normalizeRepo(stationReg.forgeRepo)
+  const [, name, number] = GITHUB_SOURCE_RE.exec(node.source) ?? []
+  if (!repo || name !== repo || order.nodes.length !== 1 || node.id !== "n1") return false
+
+  // A manual order can copy both the generated ID and the entire brief.
+  const authorized = snap.records.some(({ space, key, data }) =>
+    space === BACKLOG_STATE_SPACE && data?.jobId === key && data.stationId === stationReg.id &&
+    data.repo === repo && order.id === makeBacklogOrderId(key, number) &&
+    Array.isArray(data.activeOrders) && data.activeOrders.some(entry =>
+      entry?.state === "active" && entry.orderId === order.id && entry.nodeId === node.id &&
+      entry.submitId === `submit:${order.id}` && entry.source === node.source &&
+      entry.issueNumber === Number(number) && entry.handedOffAt === order.createdAt))
+  if (!authorized || typeof gh !== "function") return false
+  try {
+    const { data } = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${number}`), repo)
+    validateIssueObject(data, repo, Number(number))
+    return data.state === "closed" && !Object.hasOwn(data, "pull_request")
+  } catch {
+    return false
+  }
 }
 
 export async function suppressBacklogSource({ pass, now, source, reason, jobId = "backlog" }) {
