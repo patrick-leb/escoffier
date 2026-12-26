@@ -1,4 +1,4 @@
-import { decisionNotice, displayStage, holdPrompt, progressNote, safeFact, supervisorStatus } from "./reasons.js"
+import { decisionNotice, displayStage, holdPrompt, progressNote, readNodeStage, safeFact, supervisorStatus } from "./reasons.js"
 
 export const RAIL_RPC_ID = "escoffier.rail"
 export const RAIL_RPC_METHOD = "snapshot"
@@ -629,7 +629,7 @@ function normalizeNode(raw: unknown, fallbackStage: string): RailNode | null {
   if (!id) return null
   const lane = asString(raw.lane)
   const phase = typeof raw.phase === "string" && raw.phase.length > 0 ? raw.phase : undefined
-  const nodeStage = typeof raw.nodeStage === "string" && raw.nodeStage.length > 0 ? raw.nodeStage : undefined
+  const nodeStage = readNodeStage(raw)
   const dependsOn = Array.isArray(raw.dependsOn) ? raw.dependsOn.filter((d): d is string => typeof d === "string") : undefined
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d): d is string => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined

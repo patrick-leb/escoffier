@@ -452,14 +452,15 @@ test("legacy report, escalation and replaced disposition explanations use eviden
   assert.match(replaced.note, /needs more information/)
 })
 
-test("legacy escalated orders without lane metadata remain visible for Head Chef", async () => {
-  const page = await open([card({ stage: "escalated, needs you" }, progress({
-    steps: [step("Investigate", "stopped", "Reason: ses_secret")],
-  }))])
+for (const [stage, note] of [
+  ["escalated, needs you", "Reason: ses_secret"],
+  ["running", "Escalated: needs a person"],
+]) test(`legacy escalation without lane metadata stays with Head Chef when stage is ${stage}`, async () => {
+  const page = await open([card({ stage }, progress({ steps: [step("Investigate", "stopped", note)] }))])
   const tree = page.render()
   assert.ok(findByKey(tree, "rail-section-handling"))
   assert.match(collectText(tree).join(" "), /paused for guidance/)
-  assert.doesNotMatch(collectText(tree).join(" "), /ses_secret|needs you/i)
+  assert.doesNotMatch(collectText(tree).join(" "), /ses_secret|needs you|needs a person/i)
   page.host.dispose()
 })
 

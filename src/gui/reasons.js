@@ -51,13 +51,21 @@ export function supervisorStatus(status) {
 // Older Rail snapshots flattened supervisor summaries into the question and
 // omitted provenance. Punctuation cannot establish who wrote the prompt.
 export function decisionPrompt(question, reason, source, category) {
+  if (source === "program" || source === "question") return question
   if (reason === "external_merge_unverified") {
     return "The change was merged outside the kitchen. Can you confirm that the right change was merged?"
   }
-  if (source === "program" || source === "question") return question
   if (category === "security") return "The cook paused for a security decision. Please review it with Head Chef."
   if (category === "product-purpose") return "The cook needs your guidance on the product goal. Please review it with Head Chef."
   return reasons.get("escalated")
+}
+
+export function readNodeStage(node) {
+  if (typeof node.nodeStage === "string" && node.nodeStage) return node.nodeStage
+  // Capture the old board marker before replacing notes. Never infer from report prose.
+  const steps = node.progress?.steps
+  if (!node.lane && !node.phase && Array.isArray(steps) &&
+      steps.some(step => step?.status === "stopped" && step.note === "Escalated: needs a person")) return "escalated"
 }
 
 export function displayStage(stage, phase) {

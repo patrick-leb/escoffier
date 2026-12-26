@@ -326,6 +326,24 @@ test("Desktop and Terminal classify sanitized legacy escalations without borrowi
   }
 })
 
+test("only the fixed stopped marker identifies an escalation on a running legacy card", () => {
+  const marker = "Escalated: needs a person"
+  const node = (id, note, status = "stopped") => ({
+    id, station: "core", state: "sent", progress: { steps: [{ text: "Review", status, note }] },
+  })
+  const raw = { asOf: AS_OF, cards: [{ id: "running", column: "cooking", stage: "running", nodes: [
+    node("paused", marker), node("other", `${marker}. Reason: ses_private`), node("active", marker, "in_progress"),
+    { ...node("explicit", marker), nodeStage: "awaiting pickup" },
+  ] }] }
+  for (const board of [guiFlattenCardsToTaskItems(desktop(raw).snapshot.cards), flattenCardsToTaskItems(terminal(raw).cards)]) {
+    const paused = board.items.find(item => item.nodeId === "paused")
+    assert.deepEqual([paused.lane, paused.phase, paused.stage, paused.blocked], ["orders", "blocked", "escalated", true])
+    assert.match(paused.progress.steps[0].note, /paused for guidance/)
+    assert.equal(board.counts.blocked, 1)
+    assert.doesNotMatch(JSON.stringify(board.items), /needs a person|ses_private/)
+  }
+})
+
 test("both clients distinguish a failed terminal hold from release while a sibling runs", async () => {
   const failed = { id: "failed", station: "core", state: "failed", held: true }
   const order = { id: "mixed", nodes: [failed, { id: "active", station: "core", state: "reserved", held: true }] }

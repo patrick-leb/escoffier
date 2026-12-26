@@ -1,5 +1,5 @@
 import { assignOrderBadges, classifyNodeLane, flattenCardsToTaskItems } from "../rail/grouping.js"
-import { decisionNotice, displayStage, holdPrompt, progressNote, safeFact, supervisorStatus } from "../gui/reasons.js"
+import { decisionNotice, displayStage, holdPrompt, progressNote, readNodeStage, safeFact, supervisorStatus } from "../gui/reasons.js"
 
 export { assignOrderBadges, classifyNodeLane, flattenCardsToTaskItems }
 
@@ -276,7 +276,7 @@ export function normalizeNode(raw, fallbackStage = "") {
   if (!isPlainObject(raw)) return null
   const lane = RAIL_COLUMNS.includes(raw.lane) ? raw.lane : undefined
   const phase = typeof raw.phase === "string" && raw.phase.length > 0 ? raw.phase : undefined
-  const nodeStage = typeof raw.nodeStage === "string" && raw.nodeStage.length > 0 ? raw.nodeStage : undefined
+  const nodeStage = readNodeStage(raw)
   const dependsOn = Array.isArray(raw.dependsOn) ? raw.dependsOn.filter((d) => typeof d === "string") : undefined
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d) => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined

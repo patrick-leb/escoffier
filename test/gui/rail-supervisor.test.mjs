@@ -954,6 +954,9 @@ test("generated escalation reports stay out of Rail, including legacy decision n
     { reason: "failed", summary: `${report}?`, question: `${report}?` },
     { reason: "failed", summary: report, question: `${report}?` },
     { reason: "failed", questionSource: "question", summary: report },
+    { reason: "external_merge_unverified", category: "security", questionSource: "question", summary,
+      question: "Should we keep the new sign-in policy?", options: [{ id: "keep", label: "Keep it" }] },
+    { reason: "external_merge_unverified", category: "security", questionSource: "generated", summary, question: `${report}?` },
   ].map((data, i) => ({
     space: "decision", key: `esc-${i}`,
     data: { kind: "human_decision", status: "pending", notifyOrigin: true, ...data },
@@ -970,6 +973,12 @@ test("generated escalation reports stay out of Rail, including legacy decision n
   for (const i of [1, 2, 5, 6, 7]) assert.match(gui[i].question, /paused for guidance/)
   assert.equal(gui[3].question, "Keep the free plan?")
   assert.equal(gui[4].question, "Choose a sign-in policy")
+  for (const decisions of [gui, normalizeTuiSnapshot(rpc.value).decisions]) {
+    assert.equal(decisions[8].question, "Should we keep the new sign-in policy?")
+    assert.equal(decisions[8].personal, true)
+    assert.equal(decisions[8].options[0].label, "Keep it")
+    assert.equal(decisions[9].question, gui[0].question)
+  }
   const raw = makeBaseGuiSnapshot({ decisions: [
     { id: "esc-1", reason: "external_merge_unverified", question: `[security] ${summary}` },
     { id: "esc-2", question: `[uncategorized] ${report}` },
