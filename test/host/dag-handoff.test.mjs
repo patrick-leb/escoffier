@@ -162,6 +162,9 @@ test("buildStationDispatchPrompt omits predecessor block when empty and renders 
 
   const withoutPred = buildStationDispatchPrompt(baseArgs)
   assert.doesNotMatch(withoutPred, /Predecessor receipts/)
+  assert.match(withoutPred, /this project's own rule wins .*type\(scope\): summary.*before opening the PR and again before landing/)
+  const reportOnly = buildStationDispatchPrompt({ ...baseArgs, task: { ...baseArgs.task, payload: { ...baseArgs.task.payload, source: "direct:o1:m1" } } })
+  assert.doesNotMatch(reportOnly, /type\(scope\): summary/)
 
   const withPred = buildStationDispatchPrompt({
     ...baseArgs,

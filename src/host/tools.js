@@ -2419,7 +2419,7 @@ export async function registerTools({
                   ok: false,
                   code: "blocked",
                   reason: "ready_to_land",
-                  nextAction: "Every check passed. Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
+                  nextAction: "Every check passed. First check the PR title and commit subjects against this project's rule (if none, type(scope): summary). Land exactly this commit the way this project does it, and report done again once the pull request shows as merged.",
                 })
               }
               if (verification.reason !== "delivery_not_verified") {
