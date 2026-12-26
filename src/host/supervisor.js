@@ -22,6 +22,7 @@ import { executeRecoverAction, parkAttempt } from "./recover-tool.js"
 import { ensureBoundRoot, revalidateBoundRoot } from "./sessions.js"
 import { STALL_MS, UNCERTAIN_MS } from "./sous-chef.js"
 import { verifyDelivery } from "./tools.js"
+import { holdLanded, RECONCILE } from "./review.js"
 
 export const SUPERVISOR_TOKEN_CAP = DEFAULT_HQ_AUTOCOMPACT_TOKENS
 export const MAX_IDLE_NUDGES = 2
@@ -691,7 +692,8 @@ export function nextFollowThroughDeadline(snap, at, profile = null) {
     if (!Number.isFinite(nextAt)) continue
     const node = decisionNode(snap.orders ?? [], rec.data)
     const taskId = node ? `dispatch:${attemptKey(rec.data.orderId, node)}` : rec.data.lastTaskId
-    if (ticketReported(findRecord(snap, "delivery", taskId)?.data)) continue
+    const delivery = findRecord(snap, "delivery", taskId)?.data
+    if (ticketReported(delivery) || delivery?.outcome === RECONCILE) continue
     const question = pendingQuestion(snap, rec.data, taskId, profile, at)
     // An answer wakes the worker via Pass. Otherwise wait for expiry, not a spent cooldown.
     if (question && !Number.isSafeInteger(question.expiresAt)) continue
@@ -722,12 +724,13 @@ function canNudge(snap, task, profile, at) {
   const order = snap.orders.find(o => o.id === orderId)
   const node = order?.nodes.find(n => n.id === nodeId)
   const current = snap.tasks.find(t => t.id === task.id)
+  const delivery = findRecord(snap, "delivery", task.id)?.data
   return node?.state === "reserved" && !order.replacedBy && task.id === `dispatch:${attemptKey(orderId, node)}` &&
     current?.state === "sent" && current.result?.sessionID === task.result.sessionID &&
     !dismissalCovers(findRecord(snap, "dismissed", orderId), node) &&
     !pendingQuestion(snap, task.payload, task.id, profile, at) &&
-    !noRetryReason(current, findRecord(snap, "delivery", task.id)?.data) &&
-    !TERMINAL_OUTCOMES.has(findRecord(snap, "delivery", task.id)?.data?.outcome)
+    !noRetryReason(current, delivery) && delivery?.outcome !== RECONCILE &&
+    !TERMINAL_OUTCOMES.has(delivery?.outcome)
 }
 
 async function sendCookNudge({ ctx, task, sessionID, nudgeNumber }) {
@@ -819,6 +822,7 @@ export async function followThroughTick({
     if (!order || order.replacedBy || !node) continue
     if (task.state === "superseded" || node.state === "done") continue
     if (ticketReported(findRecord(snap, "delivery", task.id)?.data)) continue
+    if (findRecord(snap, "delivery", task.id)?.data?.outcome === RECONCILE) continue
     if (task.state === "failed" && task.result?.reason === "cancelled") continue
     if (!["sent", "uncertain", "failed"].includes(task.state)) continue
 
@@ -1066,6 +1070,7 @@ export function nextExternalMergeDeadline(snap, at) {
  * Never releases a node unless `verification.ok` is strictly true.
  */
 export async function checkExternalMerges({
+  ctx,
   pass,
   product,
   state,
@@ -1086,7 +1091,9 @@ export async function checkExternalMerges({
       if (!localStations?.has(node.station)) continue
       if (!node.held || (node.state !== "done" && node.state !== "reserved")) continue
       const taskId = `dispatch:${attemptKey(order.id, node)}`
-      const delivery = findRecord(snap, "delivery", taskId)?.data
+      const receipt = findRecord(snap, "delivery", taskId)
+      const delivery = receipt?.data
+      if (node.state === "reserved" && TERMINAL_OUTCOMES.has(delivery?.outcome)) continue
       const task = snap.tasks.find((t) => t.id === taskId)
       const ref = isPrRef(delivery?.ref) ? delivery.ref : isPrRef(task?.result?.ref) ? task.result.ref : null
       if (!ref) continue
@@ -1107,7 +1114,7 @@ export async function checkExternalMerges({
         stationReg,
         stationId: node.station,
         source: node.source,
-        brief: node.brief,
+        ctx, order, node, task, now,
         landingRecord,
         records: snap.records,
         profile: state.policy.profile,
@@ -1121,6 +1128,12 @@ export async function checkExternalMerges({
       const version = existing?.version ?? 0
       const observedState = verification.evidence?.observedState ?? null
       const attempts = (existing?.data?.attempts ?? 0) + 1
+
+      // Even a verified external merge must not be retried while waiting for the final report.
+      if (task && node.state === "reserved" && verification.evidence?.landed && delivery?.outcome !== RECONCILE) {
+        const held = await holdLanded({ pass, now, task, delivery: receipt, ref, evidence: verification.evidence })
+        if (!held.ok) continue
+      }
 
       if (observedState === "merged" && verification.ok) {
         // Notify and release BEFORE marking merged so crashes retry instead of losing side effects.
@@ -1213,7 +1226,7 @@ export async function checkExternalMerges({
           stationId: node.station,
           category: "security",
           reason: "external_merge_unverified",
-          summary: `PR #${ref.number} on ${ref.repo} merged without passing verification (${verification.reason ?? "unknown"}).`,
+          summary: `PR #${ref.number} on ${ref.repo} merged. Reconcile ${verification.evidence.observedHead} (${verification.reconciled.reasons.join(", ")}). Do not redo or land again.`,
         })
         if (!escalation.ok && escalation.reason !== "escalation_origin_missing") continue
         const nextCheckAt = escalation.ok ? null : ts + externalMergeDelayMs(attempts)

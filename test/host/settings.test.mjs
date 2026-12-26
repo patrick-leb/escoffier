@@ -1567,7 +1567,7 @@ test("Head adds cook instructions that reach the cooks in another loaded project
     assert.equal(res.reloadErrors, undefined)
     assert.deepEqual(res.settings.instructions, { "cook-coder": "Coder only.", cooks: text })
     assert.equal(station.prompt("cook-coder"), `built-in cook-coder\n\n${text}\n\nCoder only.`)
-    assert.equal(station.prompt("cook-reviewer"), `built-in cook-reviewer\n\n${text}`)
+    assert.ok(station.prompt("cook-reviewer").startsWith(`built-in cook-reviewer\n\n${text}\n\nCheck git rev-parse HEAD`))
     assert.equal(station.prompt("chef-de-partie"), "built-in chef-de-partie")
 
     // Model choices reach that project's cooks too.
@@ -1586,7 +1586,7 @@ test("Head adds cook instructions that reach the cooks in another loaded project
     await head.ctx.__test.invokeTool(
       "pass_settings", { action: "apply", changes: { rail: { autoRefreshSeconds: 20 } } }, { agent: "head-chef", sessionID: "h1" })
     assert.equal((await apply({ cooks: null })).ok, true)
-    assert.equal(station.prompt("cook-reviewer"), "built-in cook-reviewer")
+    assert.match(station.prompt("cook-reviewer"), /^built-in cook-reviewer\n\nCheck git rev-parse HEAD/)
     assert.equal(station.prompt("cook-coder"), "built-in cook-coder\n\nCoder only.")
   } finally {
     for (const cleanup of cleanups) await cleanup()

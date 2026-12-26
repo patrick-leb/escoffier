@@ -16,7 +16,7 @@ import { createWorker } from "../../src/host/worker.js"
 import { openPass } from "../../src/pass/index.js"
 import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
-import { makeTempSandbox } from "./helpers.mjs"
+import { createFakeCtx, makeTempSandbox, reviewHead } from "./helpers.mjs"
 
 function setupFixture(t) {
   const sb = makeTempSandbox("escoffier-wt-pass-")
@@ -297,7 +297,12 @@ test("PR #7 externally-merged scenario: open PR held -> merge detected -> clean 
   })
   await pass.apply({ type: "reserve", id: "res:pr7", now: ts, orderId: "pr7", nodeId: "n1", limit: 1, occupied: [] })
   const leased = (await pass.apply({ type: "lease", id: "lease:pr7", now: ts, kind: "station", target: "demo", worker: "w1", ttl: 60_000 })).value
-  await pass.apply({ type: "settle", id: "sent:pr7", now: ts, taskId: leased.id, fence: leased.fence, state: "sent", due: null, result: { sessionID: "s1" } })
+  const ctx = createFakeCtx({ directory: stationReg.root })
+  const { id: sessionID } = await ctx.session.create({ agent: "chef-de-partie" })
+  await pass.apply({ type: "put", id: "binding:pr7", now: ts, space: "binding", key: "demo:pr7", version: 0,
+    data: { status: "ready", profile: "home", root: stationReg.root, agent: "chef-de-partie", sessionID } })
+  await pass.apply({ type: "settle", id: "sent:pr7", now: ts, taskId: leased.id, fence: leased.fence, state: "sent", due: null, result: { sessionID } })
+  await reviewHead(ctx, sessionID, sha, ts)
   await pass.apply({
     type: "batch", id: "done:pr7", now: ts,
     commands: [
@@ -371,14 +376,14 @@ test("PR #7 externally-merged scenario: open PR held -> merge detected -> clean 
   })
 
   // 1. While PR #7 is open, checkExternalMerges keeps it held with backoff
-  const firstCheck = await checkExternalMerges({ pass, product, state: { policy }, now, kitchenHome: sb.kitchenHome, deps, worker })
+  const firstCheck = await checkExternalMerges({ ctx, pass, product, state: { policy }, now, kitchenHome: sb.kitchenHome, deps, worker })
   assert.equal(firstCheck.merged, 0)
   assert.equal((await pass.read()).orders[0].nodes[0].held, true)
 
   // 2. External merge happens on GitHub; after 5 min backoff, checkExternalMerges detects merge, cleans worktree, releases slot!
   prState = "merged"
   ts += 5 * 60_000
-  const secondCheck = await checkExternalMerges({ pass, product, state: { policy }, now, kitchenHome: sb.kitchenHome, deps, worker })
+  const secondCheck = await checkExternalMerges({ ctx, pass, product, state: { policy }, now, kitchenHome: sb.kitchenHome, deps, worker })
   assert.equal(secondCheck.merged, 1)
 
   const finalSnap = await pass.read()

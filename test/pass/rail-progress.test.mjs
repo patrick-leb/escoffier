@@ -76,7 +76,7 @@ test("a cook's list replaces the fixed steps but never proves delivery", () => {
   const cook = [{ text: "Read the cart", status: "completed" }, { text: "Fix it", status: "in_progress" }]
   const working = progress({ cook, board: { state: "CI_RUNNING", internalReviewVerdict: "PASS" }, pr: PR })
   assert.equal(marks(working), "x>.")
-  assert.deepEqual(working.facts, ["Checks running", "Internal review passed"])
+  assert.deepEqual(working.facts, ["Checks running", "Station reports internal review passed"])
   assert.deepEqual(working.pr, PR)
 
   const allTicked = progress({ cook: cook.map((s) => ({ ...s, status: "completed" })) })
@@ -86,6 +86,12 @@ test("a cook's list replaces the fixed steps but never proves delivery", () => {
   assert.equal(allTicked.steps.at(-1).note, "Not confirmed yet")
   assert.equal(marks(progress({ cook, state: "done", pr: PR })), "x.x")
   assert.equal(marks(progress({ cook, state: "failed" })), "x!.")
+})
+
+test("merged work awaiting reconciliation stops without showing success or failure", () => {
+  const p = progress({ outcome: "landed-reconciliation", summary: "Do not redo", pr: PR })
+  assert.equal(marks(p), "xxx!.")
+  assert.match(noted(p), /Merged — reconciliation required.*Do not redo/)
 })
 
 test("cook steps are bounded plain text", () => {

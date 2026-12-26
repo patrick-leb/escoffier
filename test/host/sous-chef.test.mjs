@@ -231,11 +231,14 @@ test("a silent cook is reported to its chat and gets a fix; a busy helper counts
   assert.equal(told[0].sessionID, k.head.id)
 })
 
-test("an early non-retryable report during the forge check fences an uncertain dispatch's fix", async t => {
+for (const report of [
+  { outcome: "failed", noRetryReason: "external" },
+  { outcome: "landed-reconciliation" },
+]) test(`a ${report.outcome} report during the forge check fences an uncertain dispatch's fix`, async t => {
   let reported = false
   const k = await kitchen(t, { github: async () => {
     const result = await k.pass.apply({ type: "put", id: "early", now: k.clock.t, space: "delivery", key: taskId, version: 0,
-      data: { taskId, stationId: "shop", source: "direct:shop-work:n1", outcome: "failed", noRetryReason: "external", reportedAt: k.clock.t } })
+      data: { taskId, stationId: "shop", source: "direct:shop-work:n1", ...report, reportedAt: k.clock.t } })
     reported = result.ok
     return JSON.stringify({ permissions: { push: true } })
   } })
@@ -245,6 +248,8 @@ test("an early non-retryable report during the forge check fences an uncertain d
   assert.ok(reported)
   assert.equal((await k.pass.read()).tasks.find(task => task.id === taskId).state, "uncertain")
   assert.deepEqual(tick.fixes, { ordered: null, reason: "stale" })
+  k.clock.t += UNCERTAIN_MS
+  assert.deepEqual((await k.tick()).fixes, { ordered: null })
   assert.deepEqual(await k.fixes(), [])
 })
 
