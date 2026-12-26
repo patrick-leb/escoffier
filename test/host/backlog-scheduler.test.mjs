@@ -1494,6 +1494,101 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
   })
 }
 
+for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
+  test(`scheduled triage after worktree-ready: ${scenario}`, async t => {
+    const { pass, realRepo, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const orderId = makeBacklogOrderId(JOB_ID, 42)
+    const taskId = `dispatch:${orderId}:n1`
+    const kitchenHome = sb.kitchenHome
+    const tree = path.join(kitchenHome, "worktrees", STATION_ID, "42")
+    const git = (...args) => execFileSync("git", ["-C", realRepo, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "base")
+    const issue = makeIssue(42)
+    const timelines = { 42: [] }
+    const openPrs = []
+    const gh = makeGhRouter({ issues: [issue], timelines, openPrs })
+    const cleanup = await start(ctx, {
+      pass, kitchenHome, now: () => NOW, disableTimer: true, disableEventLoop: true,
+      providers: { profile: "home", jobs: { [JOB_ID]: createGitHubBacklogBinding({ gh, repo: REPO }) } },
+      backlogGh: gh, verifyClaim: async () => issue.state === "open",
+    })
+    t.after(cleanup)
+    const worker = cleanup.controller.worker
+    const report = (outcome, ref = null) => ctx.__test.invokeTool("pass_report",
+      { taskId, outcome, summary: "Verified the option exists in settings.", ref },
+      { agent: "chef-de-partie", sessionID: ctx.__test.prompts.at(-1).sessionID })
+    const lock = snap => snap.records.find(r => r.space === "jobrun" && r.key === JOB_ID).data
+    const investigate = async () => {
+      assert.equal((await report(scenario === "unclaimed" ? "claim-conflict" : "claimed")).ok, true)
+      git("worktree", "add", "-b", `chef/${STATION_ID}/42`, tree)
+      assert.equal((await report("worktree-ready")).ok, true)
+      if (scenario === "prior PR") {
+        assert.equal((await report("pr-open", { forge: "github", repo: REPO, number: 2, head: "a".repeat(40), base: "main" })).ok, true)
+        assert.equal((await report("worktree-ready")).ok, true)
+      }
+      issue.state = "closed"
+      fs.writeFileSync(path.join(tree, "local"), "unsaved")
+      assert.equal((await report("triaged")).ok, false)
+      assert.equal(lock(await pass.read()).active, true)
+      fs.unlinkSync(path.join(tree, "local"))
+      assert.equal((await report("triaged")).ok, false)
+      git("worktree", "remove", tree)
+      if (scenario === "removed") {
+        timelines[42] = [{ event: "cross-referenced", source: { issue: { state: "closed", pull_request: {} } } }]
+        assert.equal((await report("triaged")).ok, false)
+        timelines[42] = []
+        openPrs.push(makePr(2, { body: "Fixes #42" }))
+        assert.equal((await report("triaged")).ok, false)
+        openPrs.pop()
+        const board = path.join(kitchenHome, "state", STATION_ID, "board.json")
+        fs.mkdirSync(path.dirname(board), { recursive: true })
+        const archived = { ticket: "42", worktreePath: tree, state: "CANCELLED" }
+        const archive = entry => fs.writeFileSync(board, JSON.stringify({ stationId: STATION_ID, active: {}, history: [entry] }))
+        archive({ ...archived, pr: 2 })
+        assert.equal((await report("triaged")).ok, false)
+        archive(archived)
+      }
+      return report("triaged")
+    }
+    let early
+    if (scenario === "lost receipt") {
+      const prompt = ctx.session.prompt
+      ctx.session.prompt = async input => {
+        await prompt(input)
+        early = await investigate()
+        throw new Error("lost receipt")
+      }
+    }
+    await pass.apply({ type: "enqueue", id: "enqueue", now: NOW, taskId: "job:run", kind: "job", target: JOB_ID, payload: { runId: "run" }, due: NOW })
+    await worker.tick()
+    assert.equal(lock(await pass.read()).active, true)
+    await worker.tick()
+    const result = scenario === "lost receipt" ? early : await investigate()
+    if (scenario === "prior PR" || scenario === "unclaimed") {
+      assert.equal(result.ok, false)
+      await worker.tick()
+      const snap = await pass.read()
+      assert.equal(snap.orders[0].nodes[0].held, true)
+      assert.equal(lock(snap).active, true)
+      return
+    }
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.earlyTerminal ?? false, scenario === "lost receipt")
+    await worker.tick()
+    await worker.tick()
+    const snap = await pass.read()
+    const receipt = snap.tasks.find(task => task.id === taskId).result
+    assert.equal(receipt.outcome, "triaged")
+    if (scenario === "lost receipt") assert.equal(receipt.reconciledFrom, "delivery_report")
+    assert.equal(snap.orders[0].nodes[0].state, "done")
+    assert.equal(snap.orders[0].nodes[0].held, false)
+    assert.equal(lock(snap).active, false)
+    assert.equal(lock(snap).status, "done")
+  })
+}
+
 test("end-to-end bindProviders + createWorker runs github-backlog through handoff, hold, release, and unlock", async (t) => {
   const { pass, policy, sb } = await createPassFixture(t)
   const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })

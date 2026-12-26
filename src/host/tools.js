@@ -88,12 +88,17 @@ function isValidForgeRef(ref) {
   return true
 }
 
-function archivedMergeReview(board, stationReg, source, records, profile, ref) {
-  if (board?.stationId !== stationReg.id || !Array.isArray(board.history) || stationReg.forgeRepo !== ref.repo) return null
+function ticketSources(records) {
   const tickets = new Map()
   for (const rec of records ?? []) {
     if (rec.space === "ticket" && typeof rec.data?.source === "string") tickets.set(rec.key, rec.data.source)
   }
+  return tickets
+}
+
+function archivedMergeReview(board, stationReg, source, records, profile, ref) {
+  if (board?.stationId !== stationReg.id || !Array.isArray(board.history) || stationReg.forgeRepo !== ref.repo) return null
+  const tickets = ticketSources(records)
   const { forge, repo, number } = ref
   let match = null
   for (const entry of board.history) {
@@ -2007,7 +2012,7 @@ export async function registerTools({
           outcome: {
             type: "string",
             enum: [...VALID_REPORT_OUTCOMES],
-            description: "Only automated GitHub backlog orders may report triaged: after claimed, before any build, close a verified obsolete or resolved issue and supply evidence in summary with ref null.",
+            description: "Only automated GitHub backlog orders may report triaged: after claimed, close a verified obsolete or resolved issue and supply evidence in summary with ref null. Remove any clean investigation worktree first. Never use after PR activity.",
           },
           summary: {
             type: "string",
@@ -2217,21 +2222,35 @@ export async function registerTools({
           return jsonContent({ ok: false, code: "conflict", reason: "delivery_checkpoint_already_recorded" })
         }
 
+        const sameCheckpoint = existingData?.ref === null && existingData.source === source &&
+          existingData.taskId === taskId && existingData.stationId === stationId
+        const initialClaim = sameCheckpoint && existingDelivery.version === 1 && existingData.outcome === "claimed"
         if (outcome === "triaged") {
-          // Only the initial verified claim can lead to triage, never a retry or a reset checkpoint.
+          const afterTree = sameCheckpoint && existingDelivery.version === 2 &&
+            existingData.outcome === "worktree-ready" && existingData.evidence?.initialClaim === true
           if (state.policy.profile !== "home" || ref !== null || !safeSummary.trim() ||
               taskId !== `dispatch:${order.id}:${orderNode.id}` || source !== orderNode.source ||
-              existingDelivery?.version !== 1 || existingData?.outcome !== "claimed" ||
-              existingData.ref !== null || existingData.source !== source ||
-              existingData.taskId !== taskId || existingData.stationId !== stationId ||
-              !await verifyBacklogClosure({ snap, order, node: orderNode, stationReg, gh: deps.backlogGh })) {
+              (!initialClaim && !afterTree) || snap.records.some(r => r.data?.taskId === taskId && r.data.ref != null) ||
+              !await verifyBacklogClosure({ snap, order, node: orderNode, stationReg, gh: deps.backlogGh, afterTree })) {
             return jsonContent({ ok: false, code: "denied", reason: "backlog_closure_unverified" })
           }
           const occupancy = collectProfileOccupancy({
             stationsById: state.policy.stationsById, profile: state.policy.profile, kitchenHome,
             records: snap.records, readBoard: deps.readBoard,
           })
-          if (!occupancy.ok || occupancy.sourceOwners.has(source) || occupancy.byStation.get(stationId).passWorktreeRecords.has(source)) {
+          const station = occupancy.ok && occupancy.byStation.get(stationId)
+          if (!station || occupancy.sourceOwners.has(source) || station.passWorktreeRecords.has(source)) {
+            return jsonContent({ ok: false, code: "blocked", reason: "backlog_worktree_not_excluded" })
+          }
+          const tickets = ticketSources(snap.records)
+          const priorPr = station.board.history?.some(entry =>
+            (entry?.source === source || (typeof entry?.ticket === "string" &&
+              resolveBoardTicketSource(entry.ticket, stationReg, tickets, state.policy.profile).source === source)) &&
+            (entry.pr != null || entry.prUrl != null || ["PR_OPEN", "CI_RUNNING", "ADDRESSING_CI", "WAITING_REVIEW",
+              "ADDRESSING_REVIEW", "MERGE_CHECK", "MERGED"].includes(entry.state)))
+          if (priorPr) return jsonContent({ ok: false, code: "denied", reason: "backlog_prior_pr" })
+          const safety = await worker.releaseNode({ orderId: order.id, nodeId: orderNode.id, checkOnly: true })
+          if (!safety.ok || safety.mode !== "verified_absent") {
             return jsonContent({ ok: false, code: "blocked", reason: "backlog_worktree_not_excluded" })
           }
           evidence = { source, observedState: "closed" }
@@ -2256,6 +2275,10 @@ export async function registerTools({
           }
           evidence = checked.evidence
         } else if (!directReportOnly) {
+          // Checkpoints replace each other. Never infer a verified claim from version 2 alone.
+          if (outcome === "worktree-ready" && initialClaim && ref === null && GITHUB_SOURCE_RE.test(source)) {
+            evidence = { initialClaim: true }
+          }
           // A chat build has no external ticket: the admitted order is the claim.
           if (outcome === "claimed" && !build) {
             const verifyClaim = claimVerifier(deps, state.policy, source)

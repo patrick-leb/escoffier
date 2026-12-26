@@ -841,13 +841,13 @@ export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
     "",
     "Workflow:",
     `1. Verify claim ownership before starting work (open, unassigned, exact repo ${repo}, claim label applied, no blocked label). If unavailable or already claimed, report claim-conflict and stop.`,
-    "2. Report claimed with ref null and wait for acceptance. Before any build or worktree, close the issue ONLY if verified obsolete or already resolved. Then report triaged with concrete evidence in summary and ref null, never done.",
+    "2. Report claimed with ref null and wait for acceptance. Assess relevance first. Close the issue ONLY if verified obsolete or already resolved. If discovered after worktree-ready, safely remove the clean investigation worktree first, never discard changes. Report triaged with concrete evidence in summary and ref null, never done. Never use triaged after PR activity.",
     "3. If ambiguous or a product decision is needed, leave it for a human (apply needs-human), do NOT guess, and record suppression so repeat pickup is suppressed.",
     "4. Otherwise execute normal build and landing per station rules (including farm/train and review holds).",
   ].join("\n")
 }
 
-export async function verifyBacklogClosure({ snap, order, node, stationReg, gh }) {
+export async function verifyBacklogClosure({ snap, order, node, stationReg, gh, afterTree }) {
   const repo = normalizeRepo(stationReg.forgeRepo)
   const [, name, number] = GITHUB_SOURCE_RE.exec(node.source) ?? []
   if (!repo || name !== repo || order.nodes.length !== 1 || node.id !== "n1") return false
@@ -862,6 +862,15 @@ export async function verifyBacklogClosure({ snap, order, node, stationReg, gh }
       entry.issueNumber === Number(number) && entry.handedOffAt === order.createdAt))
   if (!authorized || typeof gh !== "function") return false
   try {
+    if (afterTree) {
+      const timeline = await fetchBacklogPages(gh, repo,
+        page => `repos/${repo}/issues/${number}/timeline?per_page=${BACKLOG_PER_PAGE}&page=${page}`)
+      if (timeline.some(event => !isPlainObject(event) || event.source?.issue?.pull_request != null ||
+          event.subject?.pull_request != null || event.pull_request != null)) return false
+      const prs = await fetchBacklogPages(gh, repo,
+        page => `repos/${repo}/pulls?state=open&per_page=${BACKLOG_PER_PAGE}&page=${page}`)
+      if (prs.some(pr => extractLinkedIssueNumbersFromPr(pr, repo).has(Number(number)))) return false
+    }
     const { data } = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${number}`), repo)
     validateIssueObject(data, repo, Number(number))
     return data.state === "closed" && !Object.hasOwn(data, "pull_request")
