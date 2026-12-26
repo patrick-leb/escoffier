@@ -269,10 +269,10 @@ export function AutomationsView(props: AutomationsViewProps) {
                     </box>
 
                     <Show when={auto.lockActive}>
-                      <text fg={colors().info}>{`Lock: ${auto.lockState ?? "active"}`}</text>
+                      <text fg={colors().info}>A run is already active. The next run will wait.</text>
                     </Show>
                     <Show when={auto.lastError}>
-                      <text fg={colors().error}>{`Error: ${auto.lastError}`}</text>
+                      <text fg={colors().error}>The last run had a problem. Head Chef will check it.</text>
                     </Show>
 
                     <Show when={auto.activeOrderId || auto.activeIssueUrl}>

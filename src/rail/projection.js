@@ -1,5 +1,5 @@
 import { decisionPrompt, reasons } from "../gui/reasons.js"
-import { parkedAttempts, ticketIssue } from "../pass/failures.js"
+import { isSaveAssignment, parkedAttempts, ticketIssue } from "../pass/failures.js"
 import { classifyNodeLane } from "./grouping.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
 import { attemptKey, githubIssue, isDismissed, parseCookSteps, projectProgress } from "./progress.js"
@@ -240,11 +240,12 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
   return out.slice(0, MAX_RAIL_DECISIONS)
 }
 
-function resolveNodeHoldReason(node, state, task, board) {
+function resolveNodeHoldReason(node, state, task, board, save) {
   if (node.held !== true && state !== "held" && state !== "failed" && state !== "uncertain") {
     return null
   }
   const raw =
+    (node.held && isSaveAssignment(save) && save.status !== "skipped" ? save.saveReason : null) ??
     node.holdReason ??
     task?.result?.holdReason ??
     board?.holdReason ??
@@ -499,7 +500,9 @@ function nodeProgress(order, node, state, task, news, disposition) {
   const pinned = original && githubIssue({ forge: "github", repo: original.repo, issue: original.number ?? node.issue })
   if (disposition) {
     const link = githubIssue({ source: node.source }) ?? pinned ?? issue
-    const reason = reasons.get(disposition.phase === "parked" ? news.parked.get(id) : disposition.phase)
+    const reason = reasons.get(disposition.phase === "parked"
+      ? news.parked.get(id) ?? (node.after?.length ? "prerequisite" : "parked")
+      : disposition.phase)
     return {
       claimed: false, title: sanitizePlainText(board?.title, 120, null), activity: null, pr,
       steps: [{ text: disposition.stage, status: disposition.phase === "resolved-without-change" ? "completed" : "pending", note: reason }],
@@ -567,7 +570,8 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
         (parked ? "Parked" : "resolved without change") + (node.held ? " · slot held" : ""),
       dismissed: false,
     } : null
-    const holdReason = resolveNodeHoldReason(node, state, task, evidence?.get(id)?.board ?? null)
+    const save = news.notifications.get(`supervisor:save:${attemptKey(order.id, node)}`)
+    const holdReason = resolveNodeHoldReason(node, state, task, evidence?.get(id)?.board ?? null, save)
     const progress = evidence || disposition ? nodeProgress(order, node, state, task, news, disposition) : undefined
     let laneMeta = {}
     if (evidence || disposition) {
@@ -1053,6 +1057,7 @@ export async function projectRail({
   // `evidence` holds what the host read outside The Pass, by task id. Without it there are no checklists.
   const news = {
     parked: parkedAttempts(records),
+    notifications: indexRecords(records, "notify"),
     deliveries: indexRecords(records, "delivery"),
     reported: indexRecords(records, "progress"),
     dismissals: indexRecords(records, "dismissed"),

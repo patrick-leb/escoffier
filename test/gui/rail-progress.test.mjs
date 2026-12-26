@@ -352,7 +352,7 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
 
 test("selectable text keeps its identity across polling, but changed content updates", async () => {
   const item = card({}, progress({ pr: { number: 7, url: URL } }))
-  const decision = { id: "d", orderId: "ORD-1", category: "security", question: "Allow public access?", options: [] }
+  const decision = { id: "d", orderId: "ORD-1", source: "question", category: "security", question: "Allow public access?", options: [] }
   const page = await open([item], {}, [decision])
   findByKey(page.render(), "rail-task-header-ORD-1::n1").props.onPress({ kind: "press" })
   const before = page.render()
@@ -387,6 +387,23 @@ test("selectable text keeps its identity across polling, but changed content upd
   item.nodes[0].progress.title = "Cart fixed"
   await page.store.refreshActive()
   assert.ok(collectText(page.render()).includes("Cart fixed"))
+  page.host.dispose()
+})
+
+test("each held task explains its own slot and parked successors explain the wait", async () => {
+  const nodes = ["pr_present", "unpushed_commits", null].map((holdReason, i) => {
+    const text = holdReason ? "Parked" : "Parked (prerequisite ses_private parked)"
+    return { id: `n${i}`, station: "demo", lane: holdReason ? "cooking" : "served", phase: "parked",
+      state: "parked", nodeStage: text, holdReason, progress: progress({ claimed: false, activity: null,
+        steps: [step(text, "pending", "ses_private?")] }) }
+  })
+  const page = await open([card({ nodes, holdReason: "pr_present" })])
+  const tree = page.render()
+  for (const [i, match] of [/pull request to check/, /still local/, /earlier task paused/].entries()) {
+    const task = findByKey(tree, `rail-task-ORD-1::n${i}`)
+    assert.ok(findAll(task, n => n.props.selectable && match.test(n.props.content)).length)
+  }
+  assert.doesNotMatch(collectText(tree).join(" "), /ses_private|pr_present|unpushed_commits/)
   page.host.dispose()
 })
 
@@ -520,9 +537,10 @@ test("program human_gate and pauseAfter approvals reach Desktop as personal deci
 })
 
 test("a legacy decision stays selectable without a matching card", async () => {
-  const page = await open([], {}, [{ id: "global", question: "[security] Allow access?", options: [] }])
+  const page = await open([], {}, [{ id: "global", question: "[security] ses_private /tmp/source.js?", options: [] }])
   const decision = findByKey(page.render(), "rail-global-decision-global")
   assert.ok(collectText(decision).includes("Answer in Head Chef"))
-  assert.ok(findAll(decision, n => n.props.content === "Allow access?" && n.props.selectable).length)
+  assert.ok(findAll(decision, n => /security decision/.test(n.props.content) && n.props.selectable).length)
+  assert.doesNotMatch(collectText(decision).join(" "), /ses_private|source.js/)
   page.host.dispose()
 })

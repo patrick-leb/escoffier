@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="360" viewBox="0 0 1000 360" role="img" aria-labelledby="title desc">
+  <title id="title">Rail before and after · fictional example</title>
+  <desc id="desc">Before, a failed task showed technical details under Needs You. After, Head Chef handles the failure, the explanation is selectable and a separate product decision keeps its choices.</desc>
+  <rect width="1000" height="360" rx="16" fill="#12161c"/>
+  <g font-family="system-ui, sans-serif" font-size="16" fill="#edf1f5">
+    <text x="32" y="39" font-size="21" font-weight="bold">Rail  /  Before</text>
+    <text x="524" y="39" font-size="21" font-weight="bold">After</text>
+    <text x="968" y="39" text-anchor="end" fill="#a9b6c6">Illustration · fictional data</text>
+    <rect x="32" y="62" width="444" height="266" rx="10" fill="#202732"/>
+    <rect x="524" y="62" width="444" height="266" rx="10" fill="#202732"/>
+    <path d="M52 205h404 M544 205h404" stroke="#465264"/>
+    <g font-weight="bold">
+      <text x="52" y="94" fill="#ff9996">Needs You · 2</text>
+      <text x="544" y="94" fill="#c4ceda">Head Chef handling · 1</text>
+      <text x="544" y="234" fill="#ff9996">Needs You · 1</text>
+      <text x="52" y="126">Fix the cart</text>
+      <text x="544" y="126">Fix the cart</text>
+    </g>
+    <g fill="#c4ceda" font-family="monospace" font-size="15">
+      <text x="52" y="155">Failed. Reason: /demo/cart.js:42</text>
+      <text x="52" y="180">ses_example · demo/cart · a1b2c3d</text>
+    </g>
+    <rect x="541" y="137" width="311" height="24" rx="3" fill="#285998"/>
+    <text x="544" y="155">The work stopped before it finished.</text>
+    <text x="544" y="180">Head Chef will review what went wrong.</text>
+    <g fill="#94caff" font-size="14">
+      <text x="948" y="126" text-anchor="end">Copy for Head Chef</text>
+    </g>
+    <text x="52" y="262">Should gift wrapping be free?</text>
+    <text x="544" y="262">Should gift wrapping be free?</text>
+    <text x="52" y="289" fill="#c4ceda">1. Yes     2. No</text>
+    <text x="544" y="289" fill="#c4ceda">1. Yes     2. No</text>
+    <text x="544" y="313" fill="#94caff" font-size="14">Answer in Head Chef</text>
+  </g>
+</svg>

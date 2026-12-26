@@ -726,6 +726,7 @@ test("Desktop GUI: renders calm supervisor status, knowledgePending, open decisi
             id: "dec-ord",
             stationId: "core",
             orderId: "ORD-HELD",
+            source: "question",
             question: "Keep uncommitted edits?",
             options: [
               { id: "keep", label: "Keep" },
@@ -738,6 +739,7 @@ test("Desktop GUI: renders calm supervisor status, knowledgePending, open decisi
             id: "dec-global",
             stationId: null,
             orderId: null,
+            source: "question",
             question: "Pause overnight intake?",
             options: [{ id: "pause", label: "Pause" }],
             createdAt: nowMs - 2_000,
@@ -862,7 +864,14 @@ test("GUI and TUI contract normalizers handle optional supervisor, decisions, an
   assert.equal(guiMinimal.snapshot.decisions, null)
   assert.equal(isSupervisorAttentionNeeded(null), false)
   assert.match(formatHoldReason("worktree_dirty"), /workspace has unsaved changes/)
-  assert.equal(formatTuiHoldReason("external_pr_open"), "External PR open")
+  assert.match(formatTuiHoldReason("external_pr_open"), /pull request is still open/)
+  for (const format of [formatTuiHoldReason, formatHoldReason]) {
+    assert.match(format("pr_present"), /pull request to check/)
+    assert.match(format("unpushed_commits"), /still local/)
+    assert.match(format("declare_unmerged_work_preserved"), /not been merged/)
+    assert.match(format("dirty_or_ignored_worktree"), /unsaved changes/)
+    assert.match(format("ses_private"), /workspace is still reserved/)
+  }
 
   const raw = makeBaseGuiSnapshot({
     cards: [
@@ -958,17 +967,25 @@ test("generated escalation reports stay out of Rail, including legacy decision n
   for (const i of [1, 2, 5]) assert.match(gui[i].question, /paused for guidance/)
   assert.equal(gui[3].question, "Keep the free plan?")
   assert.equal(gui[4].question, "Choose a sign-in policy")
-  const legacy = normalizeGuiSnapshot(makeBaseGuiSnapshot({ decisions: [
+  const raw = makeBaseGuiSnapshot({ decisions: [
     { id: "esc-1", reason: "external_merge_unverified", question: `[security] ${summary}` },
     { id: "esc-2", question: `[uncategorized] ${report}` },
-    { id: "esc-3", question: "[product-purpose] Keep the free plan?" },
-  ] })).snapshot.decisions
-  assert.equal(legacy[0].question, gui[0].question)
-  assert.equal(legacy[1].question, gui[1].question)
-  assert.equal(legacy[2].question, gui[3].question)
+    { id: "esc-3", question: `[product-purpose] ${report} chef/demo/topic?`, options: [{ id: "keep", label: "Keep it" }] },
+    { id: "esc-4", category: "security", question: `${report}?` },
+    { id: "esc-5", question: `${report}?` },
+  ] })
+  for (const legacy of [normalizeGuiSnapshot(raw).snapshot.decisions, normalizeTuiSnapshot(raw).decisions]) {
+    assert.equal(legacy[0].question, gui[0].question)
+    assert.equal(legacy[1].question, gui[1].question)
+    assert.match(legacy[2].question, /product goal/)
+    assert.equal(legacy[2].options[0].label, "Keep it")
+    assert.match(legacy[3].question, /security decision/)
+    assert.equal(legacy[4].question, gui[1].question)
+    assert.doesNotMatch(JSON.stringify(legacy), /ses_private|source.js|abc123def|chef\/demo/)
+  }
 })
 
-test("legacy questions survive projection while non-question summaries and secret reasons stay hidden", async () => {
+test("legacy summaries stay hidden even when copied to question or ending in a question mark", async () => {
   const projected = await projectRail({
     pass: {
       read: async () => ({
@@ -1031,9 +1048,9 @@ test("legacy questions survive projection while non-question summaries and secre
   })
 
   assert.equal(projected.decisions.length, 3)
-  assert.equal(projected.decisions[0].question, "[uncategorized] Should we widen the cove channel?")
+  assert.match(projected.decisions[0].question, /paused for guidance/)
   assert.equal(projected.decisions[0].reason, null)
-  assert.equal(projected.decisions[1].question, "[uncategorized] Which target branch?")
+  assert.match(projected.decisions[1].question, /paused for guidance/)
   assert.equal(projected.decisions[1].reason, null)
   assert.match(projected.decisions[2].question, /paused for guidance/)
   assert.equal(projected.decisions[2].reason, "redacted_reason")

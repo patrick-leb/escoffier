@@ -228,6 +228,8 @@ test(
 
       copyDirRecursive(SRC_TUI_DIR, path.join(stagedPkg, "src", "tui"))
       copyDirRecursive(path.join(PKG_ROOT, "src", "rail"), path.join(stagedPkg, "src", "rail"))
+      fs.mkdirSync(path.join(stagedPkg, "src", "gui"))
+      fs.copyFileSync(path.join(PKG_ROOT, "src/gui/reasons.js"), path.join(stagedPkg, "src/gui/reasons.js"))
       fs.symlinkSync(
         path.join(PKG_ROOT, "node_modules"),
         path.join(stagedPkg, "node_modules"),

@@ -226,7 +226,13 @@ test("parked prerequisites park waiting descendants without dispatch or success"
   const { briefing } = await k.ctx.__test.invokeTool("pass_briefing", {}, head)
   assert.match(briefing, /Parked check:middle · prerequisite n parked/)
   const rail = await projectRail({ pass: k.pass, now: k.now, evidence: new Map() })
-  assert.match(rail.cards[0].nodes[1].nodeStage, /prerequisite middle parked/)
+  assert.equal(sanitizeSnapshotOutput(rail).ok, true)
+  for (const cards of [gui(rail).snapshot.cards, normalizeSnapshot(rail).cards]) {
+    for (const node of cards[0].nodes.slice(1)) {
+      assert.equal(node.nodeStage, "Parked")
+      assert.match(node.progress.steps[0].note, /earlier task paused/)
+    }
+  }
   assert.equal((await k.pass.apply({ type: "reserve", id: "force", orderId: "check", nodeId: "middle", now: k.now, limit: 2, occupied: [] })).code, "blocked")
   assert.ok((await k.pass.apply({ type: "submit", id: "replace", now: k.now, order: {
     id: "next", replaces: ["check"], nodes: [{ id: "n", station: "demo", source: "direct:next:n", after: [], brief: "Follow up" }],
@@ -364,6 +370,7 @@ test("PR evidence without a board holds the slot and requests read-only reconcil
   assert.equal(snap.orders[0].nodes[0].held, true)
   const note = snap.records.find(r => r.key === "supervisor:save:check:n")
   assert.equal(note.data.saveReason, "pr_present")
+  assert.equal((await projectRail({ pass: k.pass, now: k.now })).cards[0].holdReason, "pr_present")
   assert.equal(note.data.worktreePath, null)
   assert.match(formatNotificationText(note.data), /read-only\. No checkout is verified/)
   await k.worker.tick()
@@ -387,6 +394,9 @@ for (const [source, slug] of [[tracker, "42"], [tracker, "gh-42"], [build, "chec
     assert.equal(snap.orders[0].nodes[0].held, true)
     const note = snap.records.find(r => r.key === "supervisor:save:check:n")
     assert.equal(note.data.saveReason, "unpushed_commits")
+    const rail = await projectRail({ pass: k.pass, now: k.now })
+    assert.equal(rail.cards[0].nodes[0].holdReason, "unpushed_commits")
+    assert.equal(JSON.stringify(rail).includes(branch), false)
     assert.equal(note.data.worktreePath, null)
     assert.equal(note.data.saveBranch, branch)
     assert.match(formatNotificationText(note.data), /read-only\. No checkout is verified/)
@@ -394,6 +404,7 @@ for (const [source, slug] of [[tracker, "42"], [tracker, "gh-42"], [build, "chec
     git("update-ref", `refs/remotes/origin/${branch}`, branch)
     await k.worker.tick()
     assert.equal((await k.pass.read()).orders[0].nodes[0].held, false)
+    assert.equal((await projectRail({ pass: k.pass, now: k.now })).cards[0].holdReason, undefined)
     git("show-ref", "--verify", `refs/heads/${branch}`)
   })
 }

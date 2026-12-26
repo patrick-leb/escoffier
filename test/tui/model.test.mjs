@@ -339,7 +339,7 @@ test("formatting and theme helpers handle edge cases and redact verbose errors",
   assert.match(formatRpcError({ type: "rpc.unavailable" }), /unavailable/i)
   assert.match(formatRpcError({ type: "invalid_input" }), /invalid/i)
   assert.match(formatRpcError({ type: "rpc.invalid_output" }), /incompatible/i)
-  assert.equal(formatRpcError(new Error("boom\nstack trace line")), "boom")
+  assert.equal(formatRpcError(new Error("boom\nstack trace line")), "Unable to load Rail snapshot")
   assert.equal(parseRailCommandInput("x".repeat(400)).query.length, 256)
 
   const theme = resolveRailTheme({
@@ -678,7 +678,7 @@ test("progressLines and currentStepLine tell working, idle, stale and stopped ap
   const idle = list("in_progress", { state: "idle", count: 0, lastAt: 0, agents: [] })
   assert.equal(text(idle)[2], "No agent working right now (last activity 1h ago)")
   const failed = list("stopped", null, "Failed. Reason: no access")
-  assert.deepEqual(text(failed).slice(1, 3), ["✗ Fix", "Failed. Reason: no access"])
+  assert.deepEqual(text(failed).slice(1, 3), ["✗ Fix", "The work stopped before it finished. Head Chef will review what went wrong."])
 
   assert.equal(currentStepLine({ nodes: [{ id: "n1", progress: null }] }), null)
   assert.equal(showsBlockedFlag({ blocked: true, stage: "failed, needs you" }), false)

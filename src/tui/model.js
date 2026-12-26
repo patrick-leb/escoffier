@@ -1,4 +1,5 @@
 import { assignOrderBadges, classifyNodeLane, flattenCardsToTaskItems } from "../rail/grouping.js"
+import { decisionNotice, displayStage, holdPrompt, progressNote, safeFact, supervisorStatus } from "../gui/reasons.js"
 
 export { assignOrderBadges, classifyNodeLane, flattenCardsToTaskItems }
 
@@ -161,12 +162,12 @@ const normalizeLinks = (raw) =>
     .map((l) => ({ label: asString(l.label), url: l.url }))
 
 // Null when the server sent no checklist (an older one).
-function normalizeProgress(raw) {
+function normalizeProgress(raw, evidence) {
   if (!isPlainObject(raw) || !Array.isArray(raw.steps)) return null
-  const steps = raw.steps.filter(isPlainObject).map((s) => ({
-    text: asString(s.text),
+  const steps = raw.steps.filter(isPlainObject).map((s, i, list) => ({
+    text: displayStage(asString(s.text), evidence.phase),
     status: Object.hasOwn(STEP_MARKERS, asString(s.status)) ? s.status : "pending",
-    note: asString(s.note) || null,
+    note: progressNote(s, evidence, i === list.length - 1),
   }))
   if (steps.length === 0) return null
   const activity = isPlainObject(raw.activity) ? raw.activity : null
@@ -175,7 +176,7 @@ function normalizeProgress(raw) {
   return {
     claimed: raw.claimed === true,
     steps,
-    facts: Array.isArray(raw.facts) ? raw.facts.filter((f) => typeof f === "string") : [],
+    facts: Array.isArray(raw.facts) ? raw.facts.filter(safeFact) : [],
     title: asString(raw.title) || null,
     pr: typeof raw.pr?.number === "number" ? { number: raw.pr.number, url: asString(raw.pr.url) || null } : null,
     ...(prState ? { prState } : {}),
@@ -271,7 +272,7 @@ export function showsBlockedFlag(card) {
   return Boolean(card.blocked) && !/fail|uncertain|block|escalat/i.test(card.stage)
 }
 
-export function normalizeNode(raw) {
+export function normalizeNode(raw, fallbackStage = "") {
   if (!isPlainObject(raw)) return null
   const lane = RAIL_COLUMNS.includes(raw.lane) ? raw.lane : undefined
   const phase = typeof raw.phase === "string" && raw.phase.length > 0 ? raw.phase : undefined
@@ -280,15 +281,17 @@ export function normalizeNode(raw) {
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d) => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
   const holdReason = normalizeHoldReason(raw.holdReason)
+  const state = displayStage(asString(raw.state, "unknown"))
+  const stage = displayStage(nodeStage ?? fallbackStage, phase)
   return {
     id: asString(raw.id, "unknown"),
     station: asString(raw.station, "unknown"),
-    state: asString(raw.state, "unknown"),
-    progress: normalizeProgress(raw.progress),
+    state,
+    progress: normalizeProgress(raw.progress, { state, phase, stage, outcome: raw.outcome }),
     ...(holdReason !== undefined ? { holdReason } : {}),
     ...(lane !== undefined ? { lane } : {}),
     ...(phase !== undefined ? { phase } : {}),
-    ...(nodeStage !== undefined ? { nodeStage } : {}),
+    ...(nodeStage !== undefined ? { nodeStage: stage } : {}),
     ...(dependsOn !== undefined ? { dependsOn } : {}),
     ...(waitingOn !== undefined ? { waitingOn } : {}),
     ...(dismissed !== undefined ? { dismissed } : {}),
@@ -304,13 +307,13 @@ export function normalizeCard(raw) {
     ? raw.stations.filter((s) => typeof s === "string" && s.length > 0)
     : []
   const nodes = Array.isArray(raw.nodes)
-    ? raw.nodes.map(normalizeNode).filter((n) => n !== null)
+    ? raw.nodes.map(node => normalizeNode(node, raw.nodes.length === 1 ? asString(raw.stage) : "")).filter((n) => n !== null)
     : []
   const holdReason = normalizeHoldReason(raw.holdReason)
   return {
     id,
     column,
-    stage: asString(raw.stage, "queued"),
+    stage: displayStage(asString(raw.stage, "queued")),
     ...(typeof raw.replacedBy === "string" ? { replacedBy: raw.replacedBy } : {}),
     stations,
     agent: typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null,
@@ -381,20 +384,6 @@ const SAFE_DECISION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 const SECRET_TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|glpat-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|Bearer\s+\S+)\b/gi
 const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorization|credential|private[_-]?key)\s*[:=]\s*\S+/gi
 const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
-const HOLD_REASON_LABELS = Object.freeze({
-  worktree_dirty: "Worktree dirty",
-  dirty: "Worktree dirty",
-  sensitive_path: "Sensitive path",
-  external_pr_open: "External PR open",
-  pr_open: "External PR open",
-  waiting_recovery: "Waiting recovery",
-  unverified_release: "Release unverified",
-  slot_held: "Slot held",
-  escalated: "Escalated",
-  uncertain: "Waiting recovery",
-  head_not_pushed: "Commits not pushed",
-  redacted_reason: "Hold reason redacted",
-})
 
 function isSecretLike(value) {
   SECRET_TOKEN_RE.lastIndex = 0
@@ -423,19 +412,12 @@ export function normalizeHoldReason(raw) {
   return SAFE_CODE_RE.test(raw) && !isSecretLike(raw) ? raw : "redacted_reason"
 }
 
-export function formatHoldReason(reason) {
-  if (!reason) return ""
-  return HOLD_REASON_LABELS[reason] ?? String(reason).replaceAll("_", " ")
-}
+export { holdPrompt as formatHoldReason }
 
 export function normalizeSupervisor(raw) {
   if (!isPlainObject(raw)) return undefined
-  const rawStatus = asString(raw.status)
-  const status = rawStatus && rawStatus.length <= 32 && SAFE_CODE_RE.test(rawStatus) && !isSecretLike(rawStatus)
-    ? rawStatus
-    : "unknown"
   return {
-    status,
+    status: supervisorStatus(raw.status),
     lastSeenAt: asFiniteNumberOrNull(raw.lastSeenAt),
     lastEventAt: asFiniteNumberOrNull(raw.lastEventAt),
     estimatedTokens: asNullableNonNegativeInt(raw.estimatedTokens),
@@ -477,7 +459,7 @@ export function normalizeDecision(raw) {
     id,
     stationId,
     orderId,
-    question: sanitizeDecisionText(raw.question, 400, "Decision needed"),
+    ...decisionNotice(raw, sanitizeDecisionText(raw.question, 400, "Decision needed"), asSafeCode(raw.reason)),
     options,
     createdAt: asFiniteNumberOrNull(raw.createdAt),
     reason: asSafeCode(raw.reason),
@@ -1312,7 +1294,6 @@ export function truncateText(text, maxLen) {
 
 export function formatRpcError(error) {
   if (!error) return "Unable to load Rail snapshot"
-  if (typeof error === "string") return truncateText(error.split("\n")[0], 120)
   const type = typeof error.type === "string" ? error.type : ""
   if (type === "policy_denied") {
     return "Escoffier Rail is disabled by policy for this location"
@@ -1325,10 +1306,6 @@ export function formatRpcError(error) {
   }
   if (type === "rpc.invalid_output") {
     return "Escoffier Rail returned an incompatible response"
-  }
-  const msg = typeof error.message === "string" ? error.message.trim() : ""
-  if (msg) {
-    return truncateText(msg.split("\n")[0], 120)
   }
   return "Unable to load Rail snapshot"
 }

@@ -333,7 +333,7 @@ export function StationsView(props: StationsViewProps) {
                                 : `${(sup.estimatedTokens / 1000).toFixed(sup.estimatedTokens < 10_000 ? 1 : 0)}k tok`,
                             )
                           }
-                          if (sup.lastError) parts.push(sup.lastError)
+                          if (sup.lastError) parts.push("The supervisor reported a problem. Head Chef will check it.")
                           return (
                             <text fg={needsAttention ? colors().warning : colors().textFaint}>
                               {parts.join(" · ")}

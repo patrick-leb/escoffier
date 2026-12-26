@@ -1432,9 +1432,8 @@ function renderTriageList(
 }
 
 const taskOpensByDefault = (item: RailTaskItem) =>
-  item.lane !== "served" &&
-  (item.lane === "cooking" || item.blocked || item.phase === "awaiting-pickup") &&
-  item.progress !== null
+  item.progress !== null && (item.phase === "parked" ||
+    (item.lane !== "served" && (item.lane === "cooking" || item.blocked || item.phase === "awaiting-pickup")))
 
 function renderPrControl(input: PanelViewInput, key: string, progress: RailProgress): any {
   const { ui, view } = input
@@ -1558,7 +1557,7 @@ function renderInspector(
   const bodyChildren: any[] = []
   const orderDecisions = decisions.filter((d) => d.orderId === card.id)
   const holdReason = card.holdReason ?? tasks.find(t => t.node.holdReason)?.node.holdReason
-  if (holdReason) {
+  if (holdReason && (tasks.length === 1 || !tasks.some(t => t.node.holdReason))) {
     bodyChildren.push(
       ui.frame(
         {
@@ -1774,6 +1773,9 @@ function renderInspector(
             ],
           ),
           ui.text(metaParts.join(" · "), { field: `${item.key}:meta`, size: 11, color: "text-weaker", wrap: true }),
+          item.node.holdReason
+            ? ui.text(formatHoldReason(item.node.holdReason), { field: `${item.key}:hold`, size: 11, color: "status-warning", wrap: true })
+            : null,
           taskLinks.length > 0
             ? ui.row(
                 { ...ROW_WRAP, w: "full", gap: 4 },
@@ -2894,6 +2896,13 @@ function renderPaginationFooter(input: PanelViewInput): any {
   )
 }
 
+const RUN_LABELS = new Map([
+  ["already_tracked", "Already tracked"], ["board_blocked", "Station blocked"],
+  ["capacity_full", "No space available"], ["would_dispatch", "Preview only"],
+  ["busy", "Busy"], ["changed", "Changed"], ["dispatched", "Dispatched"], ["empty", "No work"],
+  ["error", "Error"], ["failed", "Failed"], ["paused", "Paused"], ["skipped", "Skipped"], ["suppressed", "Skipped"],
+])
+
 const AUTOMATION_STATUS_META: Record<
   RailAutomationStatus,
   { label: string; icon: string; badge: BadgeTone; borderColor: string; iconColor: string }
@@ -3435,7 +3444,7 @@ function renderAutomationCard(
                   mono: true,
                   color: "text-weak",
                 }),
-                ui.badge({ field: `run:${entry.runId || idx}:status`, text: entry.status, variant: nodeStateBadgeVariant(entry.status) }),
+                ui.badge({ field: `run:${entry.runId || idx}:status`, text: RUN_LABELS.get(entry.status) ?? "Unknown", variant: nodeStateBadgeVariant(entry.status) }),
                 entry.reason
                   ? ui.text(entry.status === "skipped"
                     ? "This run was skipped. Head Chef can check the schedule."

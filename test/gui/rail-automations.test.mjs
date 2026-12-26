@@ -233,8 +233,8 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
           {
             runId: "run-1",
             at: BASE_NOW - 120_000,
-            status: "dispatched",
-            reason: null,
+            status: "capacity_full",
+            reason: "ses_private",
             orderId: "ord-backlog-9",
             source: "github:example/demo#9",
             issueNumber: 9,
@@ -285,6 +285,8 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
   const expandedTree = panel.render(view, { server: "local", directory: "/work/demo", width: 900 })
   assert.ok(findByKey(expandedTree, "rail-automation-history-intake-main"))
   assert.ok(findByKey(expandedTree, "rail-automation-hist-issue-intake-main-0"))
+  assert.match(collectText(expandedTree).join(" "), /No space available/)
+  assert.doesNotMatch(collectText(expandedTree).join(" "), /capacity_full|ses_private/)
 
   // Controls enabled on head_session -> consent-gated notice ONLY (zero extra RPC calls!)
   const runBtn = findByKey(expandedTree, "rail-automation-run-intake-main")

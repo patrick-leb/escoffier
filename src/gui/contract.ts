@@ -1,4 +1,4 @@
-import { decisionPrompt, progressNote, reasons, safeFact } from "./reasons.js"
+import { decisionNotice, displayStage, holdPrompt, progressNote, safeFact, supervisorStatus } from "./reasons.js"
 
 export const RAIL_RPC_ID = "escoffier.rail"
 export const RAIL_RPC_METHOD = "snapshot"
@@ -326,10 +326,6 @@ const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorizat
 const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
 const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
 const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
-const HOLD_REASON_LABELS = new Map([
-  ["dirty", "worktree_dirty"], ["pr_open", "external_pr_open"],
-  ["dirty_sensitive_file", "sensitive_path"], ["sensitive_ignored_file", "sensitive_path"],
-])
 
 function isSecretLike(value: string): boolean {
   SECRET_TOKEN_RE.lastIndex = 0
@@ -359,18 +355,13 @@ function normalizeHoldReason(raw: unknown): string | undefined {
 }
 
 export function formatHoldReason(reason: string | null | undefined): string {
-  if (!reason) return ""
-  return reasons.get(HOLD_REASON_LABELS.get(reason) ?? reason) ?? reasons.get("held")
+  return holdPrompt(reason)
 }
 
 function normalizeSupervisor(raw: unknown): RailSupervisor | undefined {
   if (!isRecord(raw)) return undefined
-  const rawStatus = asString(raw.status)
-  const status = rawStatus && rawStatus.length <= 32 && SAFE_CODE_RE.test(rawStatus) && !isSecretLike(rawStatus)
-    ? rawStatus
-    : "unknown"
   return {
-    status,
+    status: supervisorStatus(raw.status),
     lastSeenAt: asNullableNumber(raw.lastSeenAt),
     lastEventAt: asNullableNumber(raw.lastEventAt),
     estimatedTokens: asNullableNonNegativeInt(raw.estimatedTokens),
@@ -410,16 +401,12 @@ function normalizeDecision(raw: unknown): RailDecision | null {
   }
   // Older servers encode decisionCategory as a fixed prefix. Never infer it from prose.
   const question = sanitizeDecisionText(raw.question, 400, "Decision needed")
-  const prefix = ["security", "product-purpose", "uncategorized"].find(category => question.startsWith(`[${category}] `))
-  const category = raw.category ?? prefix
-  const prompt = prefix ? question.slice(prefix.length + 3) : question
   const reason = asSafeCode(raw.reason)
   return {
     id,
     stationId,
     orderId,
-    question: decisionPrompt(prompt, reason, raw.source, category),
-    personal: raw.source === "program" || category === "security" || category === "product-purpose",
+    ...decisionNotice(raw, question, reason),
     options,
     createdAt: asNullableNumber(raw.createdAt),
     reason,
@@ -634,13 +621,6 @@ function normalizeProgress(raw: unknown, evidence: { state: string; phase?: stri
         : [],
     },
   }
-}
-
-function displayStage(stage: string, phase?: string) {
-  if (phase === "parked" || stage.startsWith("Parked (")) return "Parked"
-  if (stage === "failed, needs you") return "failed"
-  if (stage === "escalated, needs you") return "escalated"
-  return stage
 }
 
 function normalizeNode(raw: unknown, fallbackStage: string): RailNode | null {

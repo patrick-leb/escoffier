@@ -61,7 +61,7 @@ export function OrderDetail(props: OrderDetailProps) {
   )
   const contentWidth = createMemo(() => Math.max(30, props.width - 6))
   const holdReason = createMemo(
-    () => focusedNode()?.holdReason ?? baseCard()?.holdReason ?? null,
+    () => focusedNode()?.holdReason ?? (focusedNode() && baseCard()?.nodes?.some(n => n.holdReason) ? null : baseCard()?.holdReason),
   )
   const orderDecisions = createMemo(() =>
     Array.isArray(props.decisions)
@@ -167,7 +167,7 @@ export function OrderDetail(props: OrderDetailProps) {
           backgroundColor={colors().warningBg}
         >
           <text fg={colors().warning}>
-            {`Hold reason: ${formatHoldReason(holdReason())} · Read-only — ask Head Chef to inspect or recover.`}
+            {formatHoldReason(holdReason())}
           </text>
         </box>
       </Show>
@@ -185,7 +185,7 @@ export function OrderDetail(props: OrderDetailProps) {
                 backgroundColor={colors().warningBg}
               >
                 <text fg={colors().warning}>
-                  {`Decision needed${decision.reason ? ` (${formatHoldReason(decision.reason)})` : ""}: ${decision.question}`}
+                  {`${decision.personal ? "Answer in Head Chef" : "Head Chef handling"}: ${decision.question}`}
                 </text>
                 <Show when={Array.isArray(decision.options) && decision.options.length > 0}>
                   <For each={decision.options}>
@@ -196,7 +196,6 @@ export function OrderDetail(props: OrderDetailProps) {
                     )}
                   </For>
                 </Show>
-                <text fg={colors().textFaint}>Answer in Head Chef.</text>
               </box>
             )}
           </For>
