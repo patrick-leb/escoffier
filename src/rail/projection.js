@@ -1,4 +1,4 @@
-import { reasons } from "../gui/reasons.js"
+import { decisionPrompt, reasons } from "../gui/reasons.js"
 import { parkedAttempts, ticketIssue } from "../pass/failures.js"
 import { classifyNodeLane } from "./grouping.js"
 import { decisionCategory, inDecisionProfile } from "../pass/decisions.js"
@@ -152,6 +152,19 @@ function projectSupervisor(data, knowledgePending) {
   }
 }
 
+function decisionSource(id, data) {
+  // Both human_gate and pauseAfter use this record. An ID prefix alone
+  // is not evidence that an approval belongs to the user.
+  if ([data.programId, data.stageId, data.decisionId].every(isSafeSlug) &&
+      id === `prg:${data.programId}:${data.stageId}:${data.decisionId}`) return "program"
+  if (data.reason === "external_merge_unverified") return "generated"
+  if (data.question && data.question !== data.summary && data.question !== data.reason) return "question"
+  // The supervisor defaults question to summary, then reason. Neither
+  // fallback is authored question text, even if a report ends in '?'.
+  if (data.notifyOrigin === true || data.proposal?.action === "human_decision") return "generated"
+  return undefined // Older records have no provenance.
+}
+
 function collectHumanDecisions(records, now, registeredStations, { profile = null, inScopeOrderIds = null } = {}) {
   const out = []
   for (const record of records) {
@@ -203,13 +216,17 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
           : null
       : null
 
-    const prefix = `[${decisionCategory(data)}] `
+    const category = decisionCategory(data)
+    const prefix = `[${category}] `
+    const source = decisionSource(id, data)
+    const prompt = decisionPrompt(data.question ?? data.summary, rawReason, source, category)
     out.push({
       id,
       stationId,
       orderId,
-      category: decisionCategory(data),
-      question: prefix + sanitizePlainText(data.question ?? data.summary, MAX_DECISION_QUESTION_LEN - prefix.length, "Decision needed"),
+      category,
+      ...(source ? { source } : {}),
+      question: prefix + sanitizePlainText(prompt, MAX_DECISION_QUESTION_LEN - prefix.length, "Decision needed"),
       options,
       createdAt,
       reason,

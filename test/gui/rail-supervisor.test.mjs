@@ -472,6 +472,9 @@ test("RPC schema and sanitizeSnapshotOutput accept optional observability fields
   assert.equal(sanitizeSnapshotOutput({
     ...valid.value, decisions: [{ ...valid.value.decisions[0], category: "operational" }],
   }).ok, false)
+  assert.equal(sanitizeSnapshotOutput({
+    ...valid.value, decisions: [{ ...valid.value.decisions[0], source: "unknown" }],
+  }).ok, false)
   assert.equal(valid.value.cards[0].holdReason, "worktree_dirty")
   assert.equal(valid.value.stations[0].supervisor.knowledgePending, 1)
 
@@ -929,7 +932,43 @@ test("GUI and TUI contract normalizers handle optional supervisor, decisions, an
   assert.equal(tui.decisions.length, 1)
 })
 
-test("projection: prose escalation reason+summary projects to question with null reason, while secret reason is redacted", async () => {
+test("generated escalation reports stay out of Rail, including legacy decision notices", async () => {
+  const summary = "PR #19 on team/site merged. Reconcile abc123def (head_mismatch). Do not redo or land again."
+  const report = "Report: ses_private /tmp/source.js:47 abc123def"
+  const records = [
+    { reason: "external_merge_unverified", category: "security", summary, question: summary },
+    { reason: "failed", summary: report, question: report },
+    { reason: "failed", summary: report },
+    { reason: "failed", category: "product-purpose", summary: report, question: "Keep the free plan?" },
+    { reason: "failed", category: "security", summary: report, question: "Choose a sign-in policy" },
+    { reason: "failed", summary: `${report}?`, question: `${report}?` },
+  ].map((data, i) => ({
+    space: "decision", key: `esc-${i}`,
+    data: { kind: "human_decision", status: "pending", notifyOrigin: true, ...data },
+  }))
+  const projected = await projectRail({
+    pass: { read: async () => ({ rev: 1, orders: [], tasks: [], records }) },
+    now: 2000, profile: "home", stations: [],
+  })
+  assert.doesNotMatch(JSON.stringify(projected.decisions), /head_mismatch|abc123def|ses_private|source.js/)
+  const rpc = sanitizeSnapshotOutput(projected)
+  assert.equal(rpc.ok, true, rpc.reason)
+  const gui = normalizeGuiSnapshot(rpc.value).snapshot.decisions
+  assert.match(gui[0].question, /merged outside/)
+  for (const i of [1, 2, 5]) assert.match(gui[i].question, /paused for guidance/)
+  assert.equal(gui[3].question, "Keep the free plan?")
+  assert.equal(gui[4].question, "Choose a sign-in policy")
+  const legacy = normalizeGuiSnapshot(makeBaseGuiSnapshot({ decisions: [
+    { id: "esc-1", reason: "external_merge_unverified", question: `[security] ${summary}` },
+    { id: "esc-2", question: `[uncategorized] ${report}` },
+    { id: "esc-3", question: "[product-purpose] Keep the free plan?" },
+  ] })).snapshot.decisions
+  assert.equal(legacy[0].question, gui[0].question)
+  assert.equal(legacy[1].question, gui[1].question)
+  assert.equal(legacy[2].question, gui[3].question)
+})
+
+test("legacy questions survive projection while non-question summaries and secret reasons stay hidden", async () => {
   const projected = await projectRail({
     pass: {
       read: async () => ({
@@ -996,7 +1035,7 @@ test("projection: prose escalation reason+summary projects to question with null
   assert.equal(projected.decisions[0].reason, null)
   assert.equal(projected.decisions[1].question, "[uncategorized] Which target branch?")
   assert.equal(projected.decisions[1].reason, null)
-  assert.equal(projected.decisions[2].question, "[uncategorized] Token issue")
+  assert.match(projected.decisions[2].question, /paused for guidance/)
   assert.equal(projected.decisions[2].reason, "redacted_reason")
 })
 

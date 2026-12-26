@@ -1,4 +1,4 @@
-import { progressNote, reasons, safeFact } from "./reasons.js"
+import { decisionPrompt, progressNote, reasons, safeFact } from "./reasons.js"
 
 export const RAIL_RPC_ID = "escoffier.rail"
 export const RAIL_RPC_METHOD = "snapshot"
@@ -412,15 +412,17 @@ function normalizeDecision(raw: unknown): RailDecision | null {
   const question = sanitizeDecisionText(raw.question, 400, "Decision needed")
   const prefix = ["security", "product-purpose", "uncategorized"].find(category => question.startsWith(`[${category}] `))
   const category = raw.category ?? prefix
+  const prompt = prefix ? question.slice(prefix.length + 3) : question
+  const reason = asSafeCode(raw.reason)
   return {
     id,
     stationId,
     orderId,
-    question: prefix ? question.slice(prefix.length + 3) : question,
-    personal: category === "security" || category === "product-purpose",
+    question: decisionPrompt(prompt, reason, raw.source, category),
+    personal: raw.source === "program" || category === "security" || category === "product-purpose",
     options,
     createdAt: asNullableNumber(raw.createdAt),
-    reason: asSafeCode(raw.reason),
+    reason,
   }
 }
 

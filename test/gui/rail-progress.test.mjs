@@ -1,6 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { normalizeSnapshot } from "../../src/gui/contract.ts"
+import { projectRail } from "../../src/rail/projection.js"
+import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { setupRailWindow } from "../../src/gui/rail-window.ts"
 import { collectText, createMockGuiHost, createMockView, findAll, findByKey, flushMicrotasks } from "./helpers.mjs"
 
@@ -40,6 +42,16 @@ async function open(cards, opts = {}, decisions = undefined) {
   }
 }
 const spinners = (tree) => findAll(tree, (n) => n.type === "loader").length
+
+function assertSelectionIgnored(page, key) {
+  const before = collectText(page.render())
+  const urls = [...page.host.openedUrls]
+  for (const event of [{ kind: "drag", phase: "up", dx: 17 }, { kind: "press", cancelled: true }]) {
+    findByKey(page.render(), key).props.onPress(event)
+    assert.deepEqual(page.host.openedUrls, urls, key)
+    assert.deepEqual(collectText(page.render()), before, key)
+  }
+}
 
 test("the current step spins and names its agents while they work", async () => {
   const { host, render } = await open([card({}, progress())])
@@ -112,8 +124,11 @@ test("the spinner stops when a refresh fails, and when data goes stale without p
 
 test("the pull request opens only through a checked link", async () => {
   const pr = (url) => progress({ activity: null, pr: { number: 7, url }, facts: ["Checks running"] })
-  const { host, render } = await open([card({}, pr(URL), pr("javascript:alert(1)"))])
-  findByKey(render(), "rail-pr-ORD-1::n1").props.onPress({})
+  const page = await open([card({}, pr(URL), pr("javascript:alert(1)"))])
+  const { host, render } = page
+  assertSelectionIgnored(page, "rail-pr-ORD-1::n1")
+  assertSelectionIgnored(page, "rail-task-header-ORD-1::n1")
+  findByKey(render(), "rail-pr-ORD-1::n1").props.onPress({ kind: "press" })
   assert.deepEqual(host.openedUrls, [URL])
   assert.equal(findByKey(render(), "rail-pr-ORD-1::n2"), null)
   assert.ok(collectText(render()).includes("PR #7"))
@@ -152,7 +167,11 @@ test("long active checklists collapse completed and distant pending steps with d
     step("Later 1", "pending"),
     step("Later 2", "pending"),
   ]
-  const { host, render } = await open([card({}, progress({ steps: longSteps }))])
+  const page = await open([card({}, progress({ steps: longSteps }))])
+  const { host, render } = page
+  for (const key of ["task-header", "done-steps-toggle", "pending-steps-toggle"]) {
+    assertSelectionIgnored(page, `rail-${key}-ORD-1::n1`)
+  }
   let tree = render()
   assert.equal(findByKey(tree, "rail-step-ORD-1::n1-0"), null)
   assert.ok(findByKey(tree, "rail-done-steps-toggle-ORD-1::n1"))
@@ -272,7 +291,11 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
     },
   ]
 
-  const { host, render } = await open([cooking, escalated, adminCard, bare, served], {}, decisions)
+  const page = await open([cooking, escalated, adminCard, bare, served], {}, decisions)
+  const { host, render } = page
+  for (const key of ["rail-order-decision-esc-1-link-0", "rail-link-ORD-ESC::n1-0", "rail-row-link-ORD-COOK-0"]) {
+    assertSelectionIgnored(page, key)
+  }
   const tree = render()
 
   // Escalated order is selected first: inspector decision notice & compact GitHub bar show deduplicated Issue #99 (no "Created on GitHub" heading).
@@ -299,6 +322,7 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
 
   // Selecting the cooking order shows the escalated decision notice in the triage list WITH its Issue #99 link.
   findByKey(tree, "rail-order-row-ORD-COOK").props.onPress({})
+  assertSelectionIgnored(page, "rail-global-decision-esc-1-link-0")
   const tree2 = render()
   findByKey(tree2, "rail-global-decision-esc-1-link-0").props.onPress({})
   assert.equal(host.openedUrls.at(-1), escIssueUrl)
@@ -318,6 +342,7 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
     progress({ activity: null, pr: null }),
   )
   const m = await open([multi])
+  assertSelectionIgnored(m, "rail-link-ORD-MULTI::n1-0")
   const mTree = m.render()
   findByKey(mTree, "rail-link-ORD-MULTI::n1-0").props.onPress({})
   assert.equal(findByKey(mTree, "rail-link-ORD-MULTI::n1-1"), null)
@@ -465,6 +490,34 @@ test("only personal decisions and reserved approvals enter Needs You", async () 
   page.host.dispose()
 })
 
+
+test("program human_gate and pauseAfter approvals reach Desktop as personal decisions", async () => {
+  const records = [
+    ["review", "choose", "Choose the launch audience"],
+    ["build", "pause", 'Stage "build" of program "launch" completed. Approve advancing to next stage?'],
+  ].map(([stageId, decisionId, question]) => ({
+    space: "decision", key: `prg:launch:${stageId}:${decisionId}`,
+    data: { kind: "human_decision", status: "pending", notifyOrigin: true, programId: "launch",
+      stageId, decisionId, stationId: "demo", question, proposal: { actor: "program", action: "human_decision" } },
+  }))
+  records.push({ space: "decision", key: "prg:launch:other:pause", data: {
+    kind: "human_decision", status: "pending", question: "Approve advancing to next stage?",
+  } })
+  const projected = await projectRail({
+    pass: { read: async () => ({ rev: 1, orders: [], tasks: [], records }) },
+    now: asOf, profile: "home", stations: [{ id: "demo", capacity: 1 }],
+  })
+  const rpc = sanitizeSnapshotOutput(projected)
+  assert.equal(rpc.ok, true, rpc.reason)
+  const page = await open([], {}, rpc.value.decisions)
+  for (const { key, data } of records) {
+    const text = collectText(findByKey(page.render(), `rail-global-decision-${key}`))
+    assert.ok(text.includes(data.question))
+    assert.equal(text.includes("Answer in Head Chef"), Boolean(data.programId))
+    assert.equal(text.includes("Head Chef handling"), !data.programId)
+  }
+  page.host.dispose()
+})
 
 test("a legacy decision stays selectable without a matching card", async () => {
   const page = await open([], {}, [{ id: "global", question: "[security] Allow access?", options: [] }])

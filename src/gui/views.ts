@@ -963,6 +963,14 @@ function renderPanelBody(
   )
 }
 
+// Filter before registering with the host: Handler may return an opaque handle.
+function cardPress(view: PanelViewInput["view"], activate: () => void) {
+  return view.Handler((event: any) => {
+    if (event?.cancelled || (event?.kind && event.kind !== "press")) return
+    return activate()
+  })
+}
+
 // Memoize native text leaves, not snapshots: clocks and live activity can change
 // independently. Never register onDrag or menuTrigger over selectable text: the
 // host owns selection. The API does not expose a selection range on press.
@@ -1219,7 +1227,7 @@ function renderOpenDecisionNotice(
               icon: "outline-arrow-up-right",
               size: "small",
               variant: "ghost",
-              onPress: input.view.Handler(() => input.onOpenUrl(link.url)),
+              onPress: cardPress(input.view, () => input.onOpenUrl(link.url)),
             }),
           ),
         )
@@ -1340,10 +1348,7 @@ function renderTriageList(
           cursor: "pointer",
           focusable: true,
           label: `Inspect order ${order.card.id}`,
-          onPress: view.Handler((event: any) => {
-            if (event?.cancelled || (event?.kind && event.kind !== "press")) return
-            input.onSelectOrder?.(order.card.id)
-          }),
+          onPress: cardPress(view, () => input.onSelectOrder?.(order.card.id)),
         },
         [
           ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -1392,7 +1397,7 @@ function renderTriageList(
                     icon: "outline-arrow-up-right",
                     size: "small",
                     variant: "ghost",
-                    onPress: view.Handler(() => input.onOpenUrl(link.url)),
+                    onPress: cardPress(view, () => input.onOpenUrl(link.url)),
                   }),
                 ),
               )
@@ -1443,7 +1448,7 @@ function renderPrControl(input: PanelViewInput, key: string, progress: RailProgr
       icon: "outline-arrow-up-right",
       size: "small",
       variant: "ghost",
-      onPress: view.Handler(() => input.onOpenUrl(pr.url as string)),
+      onPress: cardPress(view, () => input.onOpenUrl(pr.url as string)),
     })
   }
   return ui.text(label, { ...TEXT_SUBTLE, field: `${key}:pr` })
@@ -1508,7 +1513,7 @@ function renderInspector(
               icon: "chevron-left",
               size: "small",
               variant: "ghost",
-              onPress: view.Handler(() => input.onCloseCompactDetail?.()),
+              onPress: cardPress(view, () => input.onCloseCompactDetail?.()),
             })
           : null,
         ui.text(order.title, {
@@ -1542,7 +1547,7 @@ function renderInspector(
         size: "small", variant: "outline",
         key: `rail-copy-${card.id}`,
         text: "Copy for Head Chef",
-        onPress: view.Handler(() => input.onCopyCard(`[Card: ${order.title} - ${card.id}]`)),
+        onPress: cardPress(view, () => input.onCopyCard(`[Card: ${order.title} - ${card.id}]`)),
       }),
       order.title !== card.id
         ? ui.text(card.id, { field: "order-id", size: 11, color: "text-weaker", mono: true, wrap: true })
@@ -1618,7 +1623,7 @@ function renderInspector(
                 icon: "outline-arrow-up-right",
                 size: "small",
                 variant: "ghost",
-                onPress: view.Handler(() => input.onOpenUrl(link.url)),
+                onPress: cardPress(view, () => input.onOpenUrl(link.url)),
               }),
             ),
             item.progress.facts.length > 0
@@ -1640,7 +1645,7 @@ function renderInspector(
               icon: "outline-arrow-up-right",
               size: "small",
               variant: "ghost",
-              onPress: view.Handler(() => input.onOpenUrl(link.url)),
+              onPress: cardPress(view, () => input.onOpenUrl(link.url)),
             }),
           ),
         ]),
@@ -1661,7 +1666,7 @@ function renderInspector(
             size: "small",
             variant: "ghost",
             focusable: true,
-            onPress: view.Handler(() => input.onToggleCard(toggleKey)),
+            onPress: cardPress(view, () => input.onToggleCard(toggleKey)),
           }),
         )
         if (expanded) {
@@ -1685,7 +1690,7 @@ function renderInspector(
               cursor: "pointer",
               focusable: true,
               label: `Toggle steps for ${item.orderId} / ${item.nodeId}`,
-              onPress: view.Handler(() => input.onToggleCard(toggleKey)),
+              onPress: cardPress(view, () => input.onToggleCard(toggleKey)),
             },
             [
               ui.icon(expanded ? "chevron-down" : "chevron-right", { size: 13, color: "icon-weak" }),
@@ -1752,7 +1757,7 @@ function renderInspector(
               cursor: item.progress ? "pointer" : undefined,
               focusable: Boolean(item.progress),
               label: `Toggle details for ${item.orderId} / ${item.nodeId}`,
-              onPress: view.Handler(() => {
+              onPress: cardPress(view, () => {
                 if (item.progress) input.onToggleCard(toggleKey)
               }),
             },
@@ -1779,7 +1784,7 @@ function renderInspector(
                     icon: "outline-arrow-up-right",
                     size: "small",
                     variant: "ghost",
-                    onPress: view.Handler(() => input.onOpenUrl(link.url)),
+                    onPress: cardPress(view, () => input.onOpenUrl(link.url)),
                   }),
                 ),
               )
@@ -1925,7 +1930,7 @@ function renderChecklist(
         icon: "chevron-right",
         size: "small",
         variant: "ghost",
-        onPress: view.Handler(() => input.onToggleDoneSteps?.(key)),
+        onPress: cardPress(view, () => input.onToggleDoneSteps?.(key)),
       }),
     )
   }
@@ -1943,7 +1948,7 @@ function renderChecklist(
             icon: "chevron-right",
             size: "small",
             variant: "ghost",
-            onPress: view.Handler(() => input.onTogglePendingSteps?.(key)),
+            onPress: cardPress(view, () => input.onTogglePendingSteps?.(key)),
           }),
         )
       }
@@ -1970,7 +1975,7 @@ function renderChecklist(
             icon: "outline-arrow-up-right",
             size: "small",
             variant: "ghost",
-            onPress: view.Handler(() => input.onOpenUrl(link.url)),
+            onPress: cardPress(view, () => input.onOpenUrl(link.url)),
           }),
         )
       : []),
@@ -2793,7 +2798,7 @@ function renderStationAssignment(
       cursor: "pointer",
       focusable: true,
       label: `Open order ${assignment.orderId} in Board`,
-      onPress: view.Handler(() => input.onJumpToOrder?.(assignment.orderId)),
+      onPress: cardPress(view, () => input.onJumpToOrder?.(assignment.orderId)),
     },
     [
       ui.row({ w: "full", align: "center", gap: 6 }, [
@@ -3316,7 +3321,7 @@ function renderAutomationCard(
         size: "small",
         variant: "ghost",
         label: `Open linked GitHub issue for ${auto.jobId}`,
-        onPress: view.Handler(() => input.onOpenUrl(auto.activeIssueUrl as string)),
+        onPress: cardPress(view, () => input.onOpenUrl(auto.activeIssueUrl as string)),
       }),
     )
   } else if (auto.activeSource) {
@@ -3331,7 +3336,7 @@ function renderAutomationCard(
         size: "small",
         variant: "ghost",
         label: `Open order ${auto.activeOrderId} on Board`,
-        onPress: view.Handler(() => input.onOpenOrder?.(auto.activeOrderId as string)),
+        onPress: cardPress(view, () => input.onOpenOrder?.(auto.activeOrderId as string)),
       }),
     )
   }
@@ -3347,7 +3352,7 @@ function renderAutomationCard(
       variant: "outline",
       disabled: !controlsAvailable,
       label: `Request manual run for ${auto.jobId} via pass_schedule`,
-      onPress: view.Handler(() => input.onRequestAutomationAction?.(auto.jobId, "run")),
+      onPress: cardPress(view, () => input.onRequestAutomationAction?.(auto.jobId, "run")),
     }),
     ui.button({
       key: `rail-automation-toggle-${auto.jobId}`,
@@ -3357,7 +3362,7 @@ function renderAutomationCard(
       variant: "outline",
       disabled: !controlsAvailable,
       label: `Request ${secondaryAction} for ${auto.jobId} via pass_schedule`,
-      onPress: view.Handler(() => input.onRequestAutomationAction?.(auto.jobId, secondaryAction)),
+      onPress: cardPress(view, () => input.onRequestAutomationAction?.(auto.jobId, secondaryAction)),
     }),
     !controlsAvailable
       ? ui.text(disabledReason, {
@@ -3380,7 +3385,7 @@ function renderAutomationCard(
           size: "small",
           variant: "ghost",
           label: `${expanded ? "Collapse" : "Expand"} run history for ${auto.jobId}`,
-          onPress: view.Handler(() => input.onToggleAutomation?.(auto.jobId)),
+          onPress: cardPress(view, () => input.onToggleAutomation?.(auto.jobId)),
         })
       : ui.text("No run history recorded", { ...TEXT_MUTED, field: "empty" }),
   ])
@@ -3448,7 +3453,7 @@ function renderAutomationCard(
                           icon: "outline-arrow-up-right",
                           size: "small",
                           variant: "ghost",
-                          onPress: view.Handler(() => input.onOpenUrl(entry.issueUrl as string)),
+                          onPress: cardPress(view, () => input.onOpenUrl(entry.issueUrl as string)),
                         })
                       : null,
                     entry.orderId
@@ -3457,7 +3462,7 @@ function renderAutomationCard(
                           text: `Order: ${entry.orderId}`,
                           size: "small",
                           variant: "ghost",
-                          onPress: view.Handler(() => input.onOpenOrder?.(entry.orderId as string)),
+                          onPress: cardPress(view, () => input.onOpenOrder?.(entry.orderId as string)),
                         })
                       : null,
                   ])

@@ -26,6 +26,19 @@ export const reasons = new Map([
   ["external_pr_open", "A pull request is still open. Head Chef will check its progress."],
 ])
 
+// Older Rail snapshots flattened supervisor summaries into the question and
+// omitted provenance. Keep direct questions, not arbitrary report statements.
+export function decisionPrompt(question, reason, source, category) {
+  if (reason === "external_merge_unverified") {
+    return "The change was merged outside the kitchen. Can you confirm that the right change was merged?"
+  }
+  if (source === "program" || source === "question" ||
+      (source == null && typeof question === "string" && question.trimEnd().endsWith("?"))) return question
+  if (category === "security") return "The cook paused for a security decision. Please review it with Head Chef."
+  if (category === "product-purpose") return "The cook needs your guidance on the product goal. Please review it with Head Chef."
+  return reasons.get("escalated")
+}
+
 const known = new Set(reasons.values())
 // A replacement changes the current phase, not the historical checklist.
 // Match the old projection's labels exactly; never parse a cook's report.

@@ -110,6 +110,7 @@ const DECISIONS_SCHEMA = {
     additionalProperties: false,
     properties: {
       category: { type: "string", enum: ["security", "product-purpose", "uncategorized"] },
+      source: { type: "string", enum: ["program", "question", "generated"] },
       id: { type: "string", maxLength: 128 },
       stationId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
       orderId: { anyOf: [{ type: "string", maxLength: 64 }, { type: "null" }] },
