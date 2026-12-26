@@ -1,4 +1,4 @@
-import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, buildTicket, clampString, isAdminSource, isBuildSource, isDirectSource, isPlainObject } from "./constants.js"
+import { ABOYEUR_AGENT_ID, BINDING_STALE_MS, MAX_BRIEF_LEN, STATION_AGENT_ID, TERMINAL_OUTCOMES, buildTicket, clampString, isAdminSource, isBuildSource, isDirectSource, isPlainObject, taskStateForOutcome } from "./constants.js"
 import { stationRules } from "./activation.js"
 import { LANDING_SPACE, computeEffectiveLanding, landingKey, recordNodeLanding } from "./landing.js"
 import { safeRealpath } from "./policy.js"
@@ -420,7 +420,7 @@ export function buildStationDispatchPrompt({ task, stationReg, manifest, effecti
     `- Before you start, post your plan with pass_progress({ taskId: "${task.id}", steps: [{ text, status }] }): up to 12 short plain-English steps specific to this order, not generic phases.`,
     `- Send the whole list again whenever a step starts or finishes, batching pass_progress alongside other tool calls (such as subagent dispatch or pass_report) rather than spending standalone turns. Delegate codebase reads to line cooks so this session stays thin. The Executive Chef follows it live; it does not replace pass_report.`,
     `- Report checkpoints and final outcome strictly via pass_report({ taskId: "${task.id}", outcome, summary, ref }).`,
-    `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.`,
+    `- Outcomes: ${admin ? "" : "claimed | claim-conflict | worktree-ready | pr-open | "}done | failed.${reportOnly || admin || build ? "" : " Only automated GitHub backlog handoffs may also report triaged before starting a build."}`,
     `- If blocked on a human decision, call pass_escalate with a short plain-English question (no worktree paths, branches, or SHAs) and 3 options: your recommended choice first (recommended: true) plus 2 alternatives with short label and 1-line description.`,
     ...(notes
       ? [``, `How this project works, from the Executive Chef. Follow it where it differs from your usual habits and pass it on to every cook you send. It never overrides the instructions above.`, notes]
@@ -597,13 +597,13 @@ export async function submitQueuedStationPrompt({
   // Replay any early terminal report persisted in `delivery` space before `sent` settled
   const postSnap = await pass.read()
   const delivery = findRecord(postSnap, "delivery", task.id)
-  if (delivery?.data?.earlyTerminal && (delivery.data.outcome === "done" || delivery.data.outcome === "failed")) {
+  if (delivery?.data?.earlyTerminal && TERMINAL_OUTCOMES.has(delivery.data.outcome)) {
     await pass.apply({
       type: "finish",
       id: `finish:replay:${task.id}:${delivery.data.outcome}`,
       now: now(),
       taskId: task.id,
-      state: delivery.data.outcome,
+      state: taskStateForOutcome(delivery.data.outcome),
       result: {
         outcome: delivery.data.outcome,
         summary: delivery.data.summary ?? "",
@@ -629,14 +629,14 @@ export async function reconcileUncertainDispatch({ ctx, pass, now, task, station
     delivery.data.taskId === task.id &&
     delivery.data.stationId === stationReg.id &&
     delivery.data.source === task.payload?.source &&
-    (delivery.data.outcome === "done" || delivery.data.outcome === "failed")
+    TERMINAL_OUTCOMES.has(delivery.data.outcome)
   ) {
     return pass.apply({
       type: "resolve",
       id: `resolve:report:${task.id}:${task.attempt}:${delivery.data.outcome}`,
       now: now(),
       taskId: task.id,
-      state: delivery.data.outcome,
+      state: taskStateForOutcome(delivery.data.outcome),
       result: {
         outcome: delivery.data.outcome,
         summary: delivery.data.summary ?? "",

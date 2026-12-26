@@ -1419,6 +1419,192 @@ test("collectRailAutomations and sanitizeSnapshotOutput drop injected or oversiz
   assert.equal(sanitized.value.automations[0].history[0].source, null)
 })
 
+for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
+  test(`backlog triage verifies the claimed issue before terminal non-delivery: ${scenario}`, async (t) => {
+    const { pass, policy, realRepo, stationReg, manifest, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const now = () => NOW
+    const kitchenHome = sb.kitchenHome
+    const orderId = makeBacklogOrderId(JOB_ID, 42)
+    const source = `github:${REPO}#42`
+    const taskId = `dispatch:${orderId}:n1`
+    const closed = makeIssue(42, { state: "closed" })
+    let observed = makeIssue(42)
+    const openPrs = []
+    const timelines = { 42: [] }
+    const reads = []
+    const cleanup = await start(ctx, {
+      pass, now, kitchenHome, disableTimer: true, disableEventLoop: true,
+      verifyClaim: async () => observed.state === "open",
+      backlogGh: makeGhRouter({
+        openPrs, timelines, onCall: args => reads.push(args),
+        freshIssues: { 42: () => {
+          if (!observed) throw new Error("unavailable")
+          return observed
+        } },
+      }),
+    })
+    t.after(cleanup)
+    if (scenario === "manual") {
+      const brief = buildBacklogBrief({ source, repo: REPO, issueNumber: 42, jobId: JOB_ID, runId: "run" })
+      const order = { id: orderId, nodes: [{ id: "n1", station: STATION_ID, source, brief, after: [] }] }
+      assert.equal((await pass.apply({ type: "submit", id: `submit:${orderId}`, now: NOW, order })).ok, true)
+    } else {
+      const binding = createGitHubBacklogBinding({ gh: makeGhRouter({ issues: [makeIssue(42)] }), repo: REPO })
+      const result = await runBacklogJob({ pass, policy, job: makeJob(), runId: "run", stations: [{ reg: stationReg, manifest }], now, kitchenHome, binding })
+      assert.equal(result.status, "dispatched")
+    }
+    const worker = cleanup.controller.worker
+    await worker.tick()
+    const sessionID = ctx.__test.prompts.at(-1).sessionID
+    const report = (outcome, ref = null) => ctx.__test.invokeTool("pass_report",
+      { taskId, outcome, summary: "The requested option already exists in settings.", ref }, { agent: "chef-de-partie", sessionID })
+    assert.equal((await report("triaged")).ok, false)
+    assert.equal((await report("claimed")).ok, true)
+    assert.equal((await report("done")).reason, "ref_required_for_delivery_done")
+    const pr = { forge: "github", repo: REPO, number: 1, head: "a".repeat(40), base: "main" }
+    if (scenario === "worktree-ready" || scenario === "pr-open") {
+      assert.equal((await report(scenario, scenario === "pr-open" ? pr : null)).ok, true)
+      assert.equal((await report("claimed")).ok, true)
+    }
+    if (scenario !== "closed") {
+      assert.equal((await report("triaged")).ok, false)
+      assert.equal(reads.length, 0)
+      return
+    }
+    assert.equal((await report("triaged", pr)).ok, false)
+    assert.equal(reads.length, 0)
+    openPrs.push(makePr(2, { body: "Fixes #42" }))
+    observed = closed
+    const linked = await report("triaged")
+    assert.equal(linked.ok, false, JSON.stringify(linked))
+    assert.equal(linked.reason, "backlog_closure_unverified")
+    openPrs.pop()
+    timelines[42].push({ event: "cross-referenced", source: { issue: { state: "closed", pull_request: {} } } })
+    assert.equal((await report("triaged")).reason, "backlog_closure_unverified")
+    timelines[42].pop()
+    const blocked = await pass.read()
+    assert.equal(blocked.orders[0].nodes[0].held, true)
+    assert.equal(blocked.records.find(r => r.space === "delivery" && r.key === taskId).data.outcome, "claimed")
+    for (observed of [null, makeIssue(42), { ...closed, number: 43 }, { ...closed, repository_url: "https://api.github.com/repos/example/other" }, { ...closed, pull_request: {} }]) {
+      assert.equal((await report("triaged")).ok, false)
+    }
+    observed = closed
+    const boardDir = path.join(kitchenHome, "state", STATION_ID)
+    fs.mkdirSync(boardDir, { recursive: true })
+    const board = path.join(boardDir, "board.json")
+    fs.writeFileSync(board, JSON.stringify({ stationId: STATION_ID, active: { "42": { state: "PR_OPEN" } }, history: [] }))
+    assert.equal((await report("triaged")).reason, "backlog_worktree_not_excluded")
+    fs.unlinkSync(board)
+    const result = await report("triaged")
+    assert.equal(result.finished, true, JSON.stringify(result))
+    assert.deepEqual(reads.at(-1), ["api", "--hostname", "github.com", "--method", "GET", `repos/${REPO}/issues/42`])
+    assert.equal((await report("triaged")).idempotent, true)
+    await worker.tick()
+    const snap = await pass.read()
+    assert.equal(snap.orders[0].nodes[0].held, false)
+    assert.equal(snap.orders[0].nodes[0].state, "done")
+    assert.equal(snap.records.find(r => r.space === BACKLOG_STATE_SPACE && r.key === JOB_ID).data.state, "done")
+    assert.equal(snap.tasks.find(t => t.id === taskId).result.outcome, "triaged")
+    assert.equal(snap.records.find(r => r.space === "delivery" && r.key === taskId).data.outcome, "triaged")
+  })
+}
+
+for (const scenario of ["removed", "prior PR", "unclaimed", "lost receipt"]) {
+  test(`scheduled triage after worktree-ready: ${scenario}`, async t => {
+    const { pass, realRepo, sb } = await createPassFixture(t)
+    const ctx = createFakeCtx({ directory: realRepo, options: { profile: "home" } })
+    const orderId = makeBacklogOrderId(JOB_ID, 42)
+    const taskId = `dispatch:${orderId}:n1`
+    const kitchenHome = sb.kitchenHome
+    const tree = path.join(kitchenHome, "worktrees", STATION_ID, "42")
+    const git = (...args) => execFileSync("git", ["-C", realRepo, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "base")
+    const issue = makeIssue(42)
+    const timelines = { 42: [] }
+    const openPrs = []
+    const gh = makeGhRouter({ issues: [issue], timelines, openPrs })
+    const cleanup = await start(ctx, {
+      pass, kitchenHome, now: () => NOW, disableTimer: true, disableEventLoop: true,
+      providers: { profile: "home", jobs: { [JOB_ID]: createGitHubBacklogBinding({ gh, repo: REPO }) } },
+      backlogGh: gh, verifyClaim: async () => issue.state === "open",
+    })
+    t.after(cleanup)
+    const worker = cleanup.controller.worker
+    const report = (outcome, ref = null) => ctx.__test.invokeTool("pass_report",
+      { taskId, outcome, summary: "Verified the option exists in settings.", ref },
+      { agent: "chef-de-partie", sessionID: ctx.__test.prompts.at(-1).sessionID })
+    const lock = snap => snap.records.find(r => r.space === "jobrun" && r.key === JOB_ID).data
+    const investigate = async () => {
+      assert.equal((await report(scenario === "unclaimed" ? "claim-conflict" : "claimed")).ok, true)
+      git("worktree", "add", "-b", `chef/${STATION_ID}/42`, tree)
+      assert.equal((await report("worktree-ready")).ok, true)
+      if (scenario === "prior PR") {
+        assert.equal((await report("pr-open", { forge: "github", repo: REPO, number: 2, head: "a".repeat(40), base: "main" })).ok, true)
+        assert.equal((await report("worktree-ready")).ok, true)
+      }
+      issue.state = "closed"
+      fs.writeFileSync(path.join(tree, "local"), "unsaved")
+      assert.equal((await report("triaged")).ok, false)
+      assert.equal(lock(await pass.read()).active, true)
+      fs.unlinkSync(path.join(tree, "local"))
+      assert.equal((await report("triaged")).ok, false)
+      git("worktree", "remove", tree)
+      if (scenario === "removed") {
+        timelines[42] = [{ event: "cross-referenced", source: { issue: { state: "closed", pull_request: {} } } }]
+        assert.equal((await report("triaged")).ok, false)
+        timelines[42] = []
+        openPrs.push(makePr(2, { body: "Fixes #42" }))
+        assert.equal((await report("triaged")).ok, false)
+        openPrs.pop()
+        const board = path.join(kitchenHome, "state", STATION_ID, "board.json")
+        fs.mkdirSync(path.dirname(board), { recursive: true })
+        const archived = { ticket: "42", worktreePath: tree, state: "CANCELLED" }
+        const archive = entry => fs.writeFileSync(board, JSON.stringify({ stationId: STATION_ID, active: {}, history: [entry] }))
+        archive({ ...archived, pr: 2 })
+        assert.equal((await report("triaged")).ok, false)
+        archive(archived)
+      }
+      return report("triaged")
+    }
+    let early
+    if (scenario === "lost receipt") {
+      const prompt = ctx.session.prompt
+      ctx.session.prompt = async input => {
+        await prompt(input)
+        early = await investigate()
+        throw new Error("lost receipt")
+      }
+    }
+    await pass.apply({ type: "enqueue", id: "enqueue", now: NOW, taskId: "job:run", kind: "job", target: JOB_ID, payload: { runId: "run" }, due: NOW })
+    await worker.tick()
+    assert.equal(lock(await pass.read()).active, true)
+    await worker.tick()
+    const result = scenario === "lost receipt" ? early : await investigate()
+    if (scenario === "prior PR" || scenario === "unclaimed") {
+      assert.equal(result.ok, false)
+      await worker.tick()
+      const snap = await pass.read()
+      assert.equal(snap.orders[0].nodes[0].held, true)
+      assert.equal(lock(snap).active, true)
+      return
+    }
+    assert.equal(result.ok, true, JSON.stringify(result))
+    assert.equal(result.earlyTerminal ?? false, scenario === "lost receipt")
+    await worker.tick()
+    await worker.tick()
+    const snap = await pass.read()
+    const receipt = snap.tasks.find(task => task.id === taskId).result
+    assert.equal(receipt.outcome, "triaged")
+    if (scenario === "lost receipt") assert.equal(receipt.reconciledFrom, "delivery_report")
+    assert.equal(snap.orders[0].nodes[0].state, "done")
+    assert.equal(snap.orders[0].nodes[0].held, false)
+    assert.equal(lock(snap).active, false)
+    assert.equal(lock(snap).status, "done")
+  })
+}
+
 test("end-to-end bindProviders + createWorker runs github-backlog through handoff, hold, release, and unlock", async (t) => {
   const { pass, policy, sb } = await createPassFixture(t)
   const ctx = createFakeCtx({ directory: policy.canonicalDir, options: { profile: "home" } })

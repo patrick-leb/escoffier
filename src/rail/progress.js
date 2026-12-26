@@ -171,10 +171,14 @@ function adminResults(items) {
  * @param board the station board entry, `outcome` the last delivery report, `cook` the cook's own steps
  */
 export function projectProgress({ report, admin = null, build, started, state, quiet, summary, board, outcome, pr, issue = null, cook, activity, prState, landing }) {
+  if (outcome === "triaged") {
+    report = true
+    cook = null
+  }
   const at = reached({ report, admin, started, state, board, outcome, pr })
   const delivered = at.step >= (report || admin ? REPORT_STEPS.length : BUILD_STEPS.length + 1)
   const finalLabel = report
-    ? REPORT_STEPS.at(-1)
+    ? outcome === "triaged" ? "Issue closed without a build" : REPORT_STEPS.at(-1)
     : prState?.state === "merged"
       ? "Merged"
       : prState?.state === "closed"
