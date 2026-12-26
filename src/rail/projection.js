@@ -259,7 +259,9 @@ function resolveNodeHoldReason(node, state, task, board, save) {
     (node.held === true && typeof task?.result?.reason === "string" && task.result.reason !== "cancelled"
       ? task.result.reason
       : null)
-  return sanitizeCode(raw, 64, "redacted_reason")
+  // Running work also reserves a slot. Only terminal reservations are holds.
+  const terminalHold = node.held === true && ["done", "failed", "parked"].includes(node.state)
+  return sanitizeCode(raw, 64, "redacted_reason") ?? (terminalHold ? "held" : null)
 }
 
 function compareLex(a, b) {
@@ -696,8 +698,9 @@ function projectSubmittedOrder(order, stationTasks, stationAgents, pendingApprov
   const updatedAt = isReliableTimestamp(order.updatedAt) ? order.updatedAt : null
   const cardHoldReason = dismissed || replacedBy
     ? null
-    : (projectedNodes.find((n) => typeof n.holdReason === "string")?.holdReason ??
-        ((hasHeld || blocked) ? sanitizeCode(order.holdReason, 64, "redacted_reason") : null))
+    : (projectedNodes.find(n => n.holdReason && n.holdReason !== "held")?.holdReason ??
+        ((hasHeld || blocked) ? sanitizeCode(order.holdReason, 64, "redacted_reason") : null) ??
+        (projectedNodes.some(n => n.holdReason === "held") ? "held" : null))
 
   return {
     id: order.id,

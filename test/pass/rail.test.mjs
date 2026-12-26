@@ -170,7 +170,8 @@ test("lifecycle transitions, terminal holds, and truthful agent binding", async 
   assert.equal(snap.cards[0].stage, "held")
   assert.equal(snap.cards[0].blocked, false)
   assert.equal(snap.cards[0].updatedAt, 1400)
-  assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "held" }])
+  assert.equal(snap.cards[0].holdReason, "held")
+  assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "held", holdReason: "held" }])
 
   // Release -> now served with updatedAt at release timestamp
   await run("release", { now: 1500, orderId: "ord-1", nodeId: "n1" })
@@ -179,6 +180,7 @@ test("lifecycle transitions, terminal holds, and truthful agent binding", async 
   assert.equal(snap.cards[0].column, "served")
   assert.equal(snap.cards[0].stage, "report delivered")
   assert.equal(snap.cards[0].updatedAt, 1500)
+  assert.equal(snap.cards[0].holdReason, undefined)
   assert.deepEqual(snap.cards[0].nodes, [{ id: "n1", station: "core", state: "done" }])
 })
 

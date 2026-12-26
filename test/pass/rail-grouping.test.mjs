@@ -9,7 +9,10 @@ import {
   assignOrderBadges as guiAssignOrderBadges,
   classifyNodeLane as guiClassifyNodeLane,
   flattenCardsToTaskItems as guiFlattenCardsToTaskItems,
+  normalizeSnapshot as desktop,
+  formatHoldReason as desktopHold,
 } from "../../src/gui/contract.ts"
+import { normalizeSnapshot as terminal, formatHoldReason as terminalHold } from "../../src/tui/model.js"
 import { projectProgress } from "../../src/rail/progress.js"
 import { matchesQuery, projectRail } from "../../src/rail/projection.js"
 
@@ -303,6 +306,46 @@ test("GUI contract grouping mirror matches src/rail/grouping.js exactly", () => 
   assert.equal(alphaSummary.progressLabel, "1/4 done")
 })
 
+test("Desktop and Terminal classify sanitized legacy escalations without borrowing a sibling's stage", () => {
+  const stage = "escalated, needs you"
+  const progress = { steps: [{ text: "Review", status: "stopped", note: "Escalated: ses_private /tmp/demo.js" }] }
+  const node = { id: "first", station: "core", state: "sent", progress }
+  const raw = { asOf: AS_OF, cards: [
+    { id: "single", column: "orders", stage, nodes: [node] },
+    { id: "mixed", column: "orders", stage, nodes: [{ ...node, nodeStage: stage }, { ...node, id: "second" }] },
+  ] }
+  for (const board of [guiFlattenCardsToTaskItems(desktop(raw).snapshot.cards), flattenCardsToTaskItems(terminal(raw).cards)]) {
+    assert.deepEqual(board.items.map(i => [i.lane, i.phase, i.stage, i.blocked]), [
+      ["orders", "blocked", "escalated", true],
+      ["orders", "blocked", "escalated", true],
+      ["orders", "awaiting-pickup", "awaiting pickup", false],
+    ])
+    assert.equal(board.counts.blocked, 2)
+    assert.match(board.items[0].progress.steps[0].note, /paused for guidance/)
+    assert.doesNotMatch(JSON.stringify(board.items), /ses_private|demo.js|needs you/)
+  }
+})
+
+test("both clients distinguish a failed terminal hold from release while a sibling runs", async () => {
+  const failed = { id: "failed", station: "core", state: "failed", held: true }
+  const order = { id: "mixed", nodes: [failed, { id: "active", station: "core", state: "reserved", held: true }] }
+  const tasks = order.nodes.map(({ id }) => ({ id: `dispatch:mixed:${id}`, kind: "station",
+    state: id === "failed" ? "failed" : "sent", payload: { orderId: order.id, nodeId: id } }))
+  const pass = { read: async () => ({ orders: [order], tasks }) }
+  for (const held of [true, false]) {
+    failed.held = held
+    const raw = await projectRail({ pass, now: AS_OF, evidence: new Map() })
+    for (const [snapshot, format] of [[desktop(raw).snapshot, desktopHold], [terminal(raw), terminalHold]]) {
+      const card = snapshot.cards[0]
+      assert.equal(card.stage, "failed")
+      assert.equal(card.holdReason, held ? "held" : undefined)
+      assert.equal(card.nodes[0].holdReason, card.holdReason)
+      assert.equal(card.nodes[1].holdReason, undefined)
+      assert.equal(format(card.holdReason), held ? "The workspace is still reserved. Head Chef will check when it can be released." : "")
+    }
+  }
+})
+
 test("orderSummaries exclude dismissed siblings from done/total and label all-dismissed orders", () => {
   const cards = [
     {
@@ -455,4 +498,9 @@ test("a running node that holds its slot shows its real stage; only ended work r
   const evidence = new Map(cases.map(([id, , , found]) => [taskId(id), { board: null, pr: null, activity: null, ...found }]))
   const { cards } = await projectRail({ pass: { read: async () => snap }, query: "", offset: 0, now: AS_OF, evidence })
   assert.deepEqual(cards[0].nodes.map((n) => [n.id, n.nodeStage]), cases.map((c) => [c[0], c[4]]))
+  assert.deepEqual(cards[0].nodes.filter(n => n.holdReason === "held").map(n => n.id), ["finished", "cancelled", "failed"])
+  evidence.get(taskId("failed")).board = { holdReason: "worktree_dirty" }
+  const specific = await projectRail({ pass: { read: async () => snap }, now: AS_OF, evidence })
+  assert.equal(specific.cards[0].holdReason, "worktree_dirty")
+  assert.equal(specific.cards[0].nodes.at(-1).holdReason, "worktree_dirty")
 })

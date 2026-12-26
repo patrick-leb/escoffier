@@ -358,7 +358,8 @@ function classifyFallbackNode(card, node) {
   if (state === "done" || state === "held" || state === "failed" || state === "cancelled" || state === "uncertain" || state === "reserved" || state === "leased" || state === "waiting" || state === "queued" || state === "sent" || state === "waiting for a cook" || state.startsWith("running, no news")) {
     const isHeld = state === "held"
     const normalized = isHeld ? "done" : state
-    const boardState = inferBoardStateFromProgress(progress)
+    const stage = node.nodeStage ?? (card.nodes?.length === 1 ? card.stage : null)
+    const boardState = stage === "escalated" ? "ESCALATED" : inferBoardStateFromProgress(progress)
     const report =
       card?.stage === "report delivered" ||
       progress?.steps?.at(-1)?.text === "Report delivered"
