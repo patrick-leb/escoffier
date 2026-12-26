@@ -251,6 +251,15 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     return res.ok ? { ok: true, orderId, action: "dismiss" } : { ...res, reason: "kitchen_changed", nextAction: "Check pass_status, then ask again." }
   }
 
+  async function applyRestart(batch) {
+    try {
+      return await pass.apply(batch)
+    } catch {
+      // A lost response can follow a commit. Read the exact receipt without replaying the batch.
+      return await pass.receipt(batch) ?? { ok: false, code: "unconfirmed" }
+    }
+  }
+
   async function answerDecision({ decisionId, answer }, proposalId) {
     const snap = await pass.read()
     const seen = inspectDecision(snap, decisionId)
@@ -298,7 +307,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     if (orderId && nodeId && stationId && node?.state === "failed" && node.held === true) {
       const bind = boundTo(snap, stationId, orderId, nodeId)
       if (bind?.status === "ready" && typeof bind?.sessionID === "string" && bind.sessionID.length > 0) {
-        res = await pass.apply({
+        res = await applyRestart({
           type: "batch",
           id: `decision:answer-resume:${proposalId}`,
           now: ts,
@@ -325,7 +334,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
         blocked = { reason: "order_session_not_ready" }
       }
     } else if (retry) {
-      res = await pass.apply({
+      res = await applyRestart({
         type: "batch",
         id: `decision:answer-retry:${proposalId}`,
         now: ts,
@@ -350,7 +359,7 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       }
     }
 
-    // A rejected batch rolled back the answer too. Never replay the restart.
+    // Only an unchanged, still-pending question can fall back to an answer-only write.
     if (res?.ok === false) {
       const fresh = await pass.read()
       ts = now()

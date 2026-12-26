@@ -1488,7 +1488,7 @@ test("answerDecision resumes a held failed node on a new task and delivers taskI
   assert.equal((await k.pass.read()).orders.find((o) => o.id === "o4").nodes[0].state, "done")
 })
 
-async function unheldFailedDecision(t) {
+async function failedDecision(t, { held = false } = {}) {
   const k = await setupKitchen(t, { limit: 1 })
   const head = await k.createHeadSession()
   await k.planAndDispatch(
@@ -1503,8 +1503,7 @@ async function unheldFailedDecision(t) {
     { agent: STATION_AGENT_ID, sessionID: t0.result.sessionID },
   )
   assert.equal(repFail.ok, true)
-  // Release slot so node is failed + held=false
-  await k.worker.releaseNode({ orderId: "o5", nodeId: "n1" })
+  if (!held) await k.worker.releaseNode({ orderId: "o5", nodeId: "n1" })
 
   const { escalateDecision } = await import("../../src/host/supervisor.js")
   const esc = await escalateDecision({
@@ -1523,7 +1522,7 @@ async function unheldFailedDecision(t) {
 }
 
 async function checkBlockedAnswer(t, reason) {
-  const { k, head, esc, sessionID } = await unheldFailedDecision(t)
+  const { k, head, esc, sessionID } = await failedDecision(t)
   const decision = snap => snap.records.find(r => r.space === "decision" && r.key === esc.decisionId).data
   const before = await k.pass.read()
   const node = before.orders[0].nodes[0]
@@ -1583,7 +1582,7 @@ for (const reason of ["retained_worktree", "dirty_or_ignored_worktree", "station
 
 for (const lookup of ["session", "checkout"]) {
   test(`answer settles without restarting when the ${lookup} lookup throws`, async t => {
-    const { k, head, esc, sessionID } = await unheldFailedDecision(t)
+    const { k, head, esc, sessionID } = await failedDecision(t)
     const before = await k.pass.read()
     const unavailable = async () => { throw new Error("database is locked") }
     if (lookup === "session") {
@@ -1606,7 +1605,7 @@ for (const lookup of ["session", "checkout"]) {
 }
 
 test("answer survives an admission exception without duplicating the committed retry", async t => {
-  const { k, head, esc } = await unheldFailedDecision(t)
+  const { k, head, esc } = await failedDecision(t)
   const admit = k.worker.admitWaitingNodes
   t.mock.method(k.worker, "admitWaitingNodes", async () => {
     await admit()
@@ -1629,7 +1628,7 @@ test("answer survives an admission exception without duplicating the committed r
 })
 
 test("answer reports a queued retry separately when station capacity is full", async t => {
-  const { k, head, esc } = await unheldFailedDecision(t)
+  const { k, head, esc } = await failedDecision(t)
   await k.planAndDispatch({ id: "busy", nodes: [
     { id: "n1", station: "demo", source: "direct:busy:n1", after: [], brief: "Use the slot" },
   ] }, head)
@@ -1647,7 +1646,7 @@ test("answer reports a queued retry separately when station capacity is full", a
 
 for (const blocked of [true, false]) {
   test(`an answer expiring during ${blocked ? "blocked" : "successful"} retry preflight cannot settle or restart`, async t => {
-    const { k, head, esc } = await unheldFailedDecision(t)
+    const { k, head, esc } = await failedDecision(t)
     const decisionId = "expiring"
     const expiresAt = k.now() + 60_000
     const data = { ...esc.record.data, expiresAt }
@@ -1671,9 +1670,70 @@ for (const blocked of [true, false]) {
   })
 }
 
+for (const restart of ["resume", "retry"]) {
+  for (const committed of [false, true]) {
+    test(`answer reconciles ${restart} throwing ${committed ? "after" : "before"} commit without replay`, async t => {
+      const { k, head, esc } = await failedDecision(t, { held: restart === "resume" })
+      const before = await k.pass.read()
+      const apply = k.pass.apply
+      let batches = 0
+      let puts = 0
+      t.mock.method(k.pass, "apply", async cmd => {
+        if (cmd.id.startsWith(`decision:answer-${restart}:`)) {
+          batches++
+          if (committed) await apply(cmd)
+          throw new Error("database is locked")
+        }
+        if (cmd.id.startsWith("decision:answer:")) puts++
+        return apply(cmd)
+      })
+      const answer = () => k.invoke("pass_recover", { action: "answer", decisionId: esc.decisionId, answer: "B" },
+        { agent: HEAD_AGENT_ID, sessionID: head })
+      const result = await answer()
+      const after = await k.pass.read()
+      const stored = after.records.find(r => r.space === "decision" && r.key === esc.decisionId).data
+      assert.deepEqual([result.ok, result.answerSaved, stored.status, stored.answer, stored.consumedAt],
+        [true, true, "consumed", "B", result.consumedAt])
+      if (committed) {
+        assert.equal(restart === "resume" ? result.resumed : result.reopened, true)
+        assert.equal(result.taskId, "dispatch:o5:n1#2")
+        assert.equal(result.attempt, 2)
+        assert.equal(after.orders[0].nodes[0].attempt, 2)
+        assert.equal(after.tasks.filter(task => task.id === result.taskId).length, 1)
+      } else {
+        assert.equal(result.resumed, false)
+        assert.notEqual(result.reopened, true)
+        assert.deepEqual(after.orders, before.orders)
+        assert.deepEqual(after.tasks, before.tasks)
+      }
+      assert.equal((await answer()).reason, "decision_already_settled")
+      assert.deepEqual(await k.pass.read(), after)
+      assert.deepEqual([batches, puts], [1, committed ? 0 : 1])
+    })
+  }
+}
+
+test("a thrown restart cannot claim or overwrite another committed answer", async t => {
+  const { k, head, esc } = await failedDecision(t)
+  const apply = k.pass.apply
+  t.mock.method(k.pass, "apply", async cmd => {
+    if (!cmd.id.startsWith("decision:answer-retry:")) return apply(cmd)
+    const other = structuredClone(cmd)
+    other.commands[0].data.answer = "A"
+    await apply(other)
+    throw new Error("database is locked")
+  })
+  const result = await k.invoke("pass_recover", { action: "answer", decisionId: esc.decisionId, answer: "B" },
+    { agent: HEAD_AGENT_ID, sessionID: head })
+  assert.equal(result.reason, "decision_answer_conflict")
+  const after = await k.pass.read()
+  assert.equal(after.records.find(r => r.key === esc.decisionId).data.answer, "A")
+  assert.equal(after.records.some(r => r.data.kind === "human_decision_answered"), false)
+})
+
 for (const expires of [false, true]) {
   test(`a rejected restart batch ${expires ? "cannot consume an expired answer" : "saves a still-current answer without replaying retry"}`, async t => {
-    const { k, head, esc } = await unheldFailedDecision(t)
+    const { k, head, esc } = await failedDecision(t)
     const decisionId = "race-question"
     const expiresAt = k.now() + 60_000
     const data = { ...esc.record.data, expiresAt }
@@ -1719,7 +1779,7 @@ for (const expires of [false, true]) {
 
 for (const safe of [true, false]) {
   test(`a dismissal during ${safe ? "successful" : "blocked"} preflight prevents saving a stale answer`, async t => {
-    const { k, head, esc } = await unheldFailedDecision(t)
+    const { k, head, esc } = await failedDecision(t)
     const caller = { agent: HEAD_AGENT_ID, sessionID: head }
     t.mock.method(k.worker, "releaseNode", async () => {
       const dismissed = await k.invoke("pass_recover", { action: "dismiss", orderId: "o5", nodeId: "n1", reason: "stop" }, caller)
@@ -1735,7 +1795,7 @@ for (const safe of [true, false]) {
 }
 
 test("answerDecision reopens an unheld failed node via retry and includes answer in fresh dispatch prompt", async (t) => {
-  const { k, head, esc } = await unheldFailedDecision(t)
+  const { k, head, esc } = await failedDecision(t)
 
   const ans = await k.invoke(
     "pass_recover",
