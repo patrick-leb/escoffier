@@ -555,15 +555,26 @@ test("terminal notices retry transient session lookup errors before sending", as
   assert.equal(k.synthetics.length, 1)
 })
 
-test("quiet failures wait for restored synthetic support without a user prompt", async t => {
+for (const state of ["done", "failed"]) test(`${state} waits for synthetic support and retries transient errors without prompting`, async t => {
   const k = await setupKitchen(t, { withSynthetic: false })
-  await finishDirectOrder(k, "quiet", { sessionID: await k.createHeadSession(), state: "failed" })
+  await finishDirectOrder(k, "quiet", { sessionID: await k.createHeadSession(), state })
   await drainHeadNotifications(k)
   assert.equal(k.prompts.length, 0)
-  const { synthetics } = attachSynthetic(k.ctx)
+  const { synthetics } = attachSynthetic(k.ctx, {
+    handler: async () => {
+      if (synthetics.length === 1) throw new Error("temporary network error")
+    },
+  })
+  assert.equal((await drainHeadNotifications(k)).failed, 1)
+  assert.equal((await drainHeadNotifications(k)).sent, 0)
+  k.clock.t += RETRY_DELAYS_MS[0]
   assert.equal((await drainHeadNotifications(k)).sent, 1)
   assert.equal((await drainHeadNotifications(k)).sent, 0)
-  assert.equal(synthetics[0].resume, true)
+  assert.equal(synthetics.length, 2)
+  assert.equal(synthetics[0].id, synthetics[1].id)
+  assert.equal(synthetics[1].resume, true)
+  assert.match(synthetics[1].text, /Follow up internally only\. Do not interrupt the user/)
+  assert.equal(k.prompts.length, 0)
 })
 
 test("build order emits claim-conflict, deduplicated delivery_not_verified blocker, and accurate multi-node orderComplete", async (t) => {
@@ -888,13 +899,14 @@ test("prompt fallback delivers and checks session.context before retrying interr
   const k = await setupKitchen(t, { withSynthetic: false })
   const head = await k.createHeadSession()
 
-  // Normal prompt fallback delivery
-  await finishDirectOrder(k, "fb-ok", { sessionID: head })
+  // Non-terminal blockers still support prompt fallback.
+  await recordOrderOrigin({ ...k, orderId: "fb-ok", sessionID: head, profile: "home", root: k.headRepo })
+  await enqueueNotifyEvent({ ...k, orderId: "fb-ok", eventKey: "fb-blocked", kind: "node_blocked" })
   await k.worker.tick()
   const sentPrompt = k.prompts.find((p) => p.sessionID === head && p.metadata.orderId === "fb-ok")
   assert.ok(sentPrompt)
   assert.equal(sentPrompt.delivery, "queue")
-  assert.equal((await k.notifyRecords()).get("order:fb-ok:node:n1:task:dispatch:fb-ok:n1:outcome:done").status, "delivered")
+  assert.equal((await k.notifyRecords()).get("fb-blocked").status, "delivered")
 
   // Interrupted prompt `sending` WITH metadata already in session.context -> delivered without resending
   await finishDirectOrder(k, "fb-confirmed", { sessionID: head })
