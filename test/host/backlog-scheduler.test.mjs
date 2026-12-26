@@ -705,7 +705,7 @@ for (const replace of [false, true]) {
   })
 }
 
-for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy", "deps", "deps-secret", "pr"]) {
+for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename", "ignored", "unpushed", "dirty", "untracked", "symlink", "active", "foreign", "busy", "deps", "deps-secret", "dist-auth", "pr"]) {
   test(`failed backlog restart: legacy ESCALATED #1307, ${scenario}`, async (t) => {
     const { pass, policy, manifest, sb, realRepo, dir, stationReg } = await createPassFixture(t)
     const safe = ["clean", "absent", "pass", "precommit", "crash", "rename", "deps"].includes(scenario)
@@ -733,12 +733,17 @@ for (const scenario of ["clean", "absent", "pass", "precommit", "crash", "rename
     const branch = `chef/${STATION_ID}/1307`
     const git = (dir, ...args) => execFileSync("git", ["-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
     git(realRepo, "init", "-b", "main")
-    fs.writeFileSync(path.join(realRepo, ".gitignore"), ".env\nnode_modules/\n")
+    fs.writeFileSync(path.join(realRepo, ".gitignore"), ".env\nnode_modules/\ndist/\n")
     git(realRepo, "add", ".gitignore")
     git(realRepo, "commit", "-m", "base")
     git(realRepo, "update-ref", "refs/remotes/origin/main", "HEAD")
     if (scenario !== "absent") git(realRepo, "worktree", "add", "-b", branch, tree)
     if (scenario === "ignored") fs.writeFileSync(path.join(tree, ".env"), "secret")
+    if (scenario === "dist-auth") {
+      manifest.sensitivePaths = ["**/auth/**"]
+      fs.mkdirSync(path.join(tree, "dist/auth"), { recursive: true })
+      fs.writeFileSync(path.join(tree, "dist/auth/tokens.json"), "keep")
+    }
     if (scenario.startsWith("deps")) {
       fs.mkdirSync(path.join(tree, "node_modules"))
       fs.writeFileSync(path.join(tree, "node_modules", scenario === "deps" ? "index.js" : ".env"), "keep")

@@ -84,6 +84,14 @@ test("B+D cleanup: dirty, ignored, mismatched branch/head, or clean existing wor
     })
     assert.equal(directOk.ok, true)
     assert.equal(directOk.mode, "direct_no_tree")
+    const priorPr = verifySafeForRelease({
+      source: "direct:o1:n1", stationReg, boardEntry: null, kitchenHome: sb.kitchenHome,
+      failed: { hasPr: true }, deliveryRecord: { data: { hadPr: true } },
+    })
+    assert.equal(priorPr.ok, false)
+    assert.equal(priorPr.reason, "pr_present")
+    assert.equal(priorPr.needsSave, undefined)
+    assert.equal(priorPr.needsReconciliation, true)
   } finally {
     sb.cleanup()
   }

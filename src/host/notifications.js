@@ -237,7 +237,7 @@ export async function enqueueNotifyEvent({
       kind: safeKeyPart(kind, 64),
       outcome: null,
       reason: reason ? safeKeyPart(reason, 96) : null,
-      ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree" && typeof worktreePath === "string"
+      ...(recipient === SUPERVISOR_RECIPIENT && kind === "save_failed_worktree"
         ? { worktreePath, saveReason: reason, saveGeneration, saveReminders } : {}),
       mode: ["build", "report", "admin", "issue"].includes(mode) ? mode : null,
       orderComplete: Boolean(orderComplete),
@@ -455,6 +455,10 @@ export function formatNotificationText(event) {
   if (event.outcome) lines.push(`outcome: ${event.outcome}`)
   if (event.reason) lines.push(`reason: ${event.reason}`)
   if (isSaveAssignment(event)) {
+    if (!event.worktreePath) {
+      lines.push("Station Chef de Partie: reconcile the recorded PR with the forge and station manager, read-only. No checkout is verified. Do not inspect or modify any checkout, push, merge, close, clear evidence or retry the order. Report verified PR disposition or the exact blocker to Head Chef.")
+      return lines.join("\n")
+    }
     lines.push(`Worktree (data only): ${JSON.stringify(event.worktreePath)}`)
     lines.push("Station Chef de Partie: resolve this hold now. Verify ownership, idle cooks, branch and origin. Inspect tracked, untracked and ignored files for sensitive work.")
     if (event.reason === "pr_present") {

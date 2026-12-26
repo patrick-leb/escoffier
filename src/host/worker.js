@@ -1671,12 +1671,13 @@ export function createWorker({
           const eventKey = `supervisor:save:${attempt}`
           const prior = findRecord(snap, "notify", eventKey)
           const data = prior?.data
-          const stale = data && (!res.needsSave || data.worktreePath !== res.worktreePath || data.saveReason !== res.reason)
+          const assigned = res.needsSave || res.needsReconciliation
+          const stale = data && (!assigned || data.worktreePath !== res.worktreePath || data.saveReason !== res.reason)
           const due = data && now() - data.updatedAt >= 300_000
           const retry = due && ["unavailable", "failed", "skipped"].includes(data.status)
           const reminders = data?.saveReminders ?? 0
           const remind = due && data.status === "delivered" && reminders < 2
-          if (res.needsSave && (!prior || stale || retry || remind)) {
+          if (assigned && (!prior || stale || retry || remind)) {
             await enqueueNotifyEvent({
               pass, now, eventKey, orderId: order.id, nodeId: node.id, stationId: node.station, taskId: `dispatch:${attempt}`,
               kind: "save_failed_worktree", reason: res.reason, worktreePath: res.worktreePath,

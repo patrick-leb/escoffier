@@ -5,6 +5,7 @@ import path from "node:path"
 import test from "node:test"
 import { start } from "../../src/host/index.js"
 import { linkedIssue } from "../../src/host/ticket.js"
+import { formatNotificationText } from "../../src/host/notifications.js"
 import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { nextDeadline } from "../../src/host/worker.js"
 import { openPass } from "../../src/pass/index.js"
@@ -348,6 +349,23 @@ test("a PR checkpoint cannot be hidden by parking, even during an outage", async
   k.down = true
   assert.equal((await k.report()).reason, "pr_present")
   assert.equal((await k.pass.read()).records.find(r => r.space === "delivery").data.ref.number, 77)
+})
+
+test("PR evidence without a board holds the slot and requests read-only reconciliation", async t => {
+  const k = await kitchen(t)
+  const ref = { forge: "github", repo: "example/demo", number: 77, base: "main", head: "a".repeat(40) }
+  assert.ok((await k.report({ outcome: "pr-open", ref, work: undefined })).ok)
+  assert.ok((await k.report({ outcome: "failed", ref: null, work: undefined })).ok)
+  await k.worker.tick()
+  const snap = await k.pass.read()
+  assert.equal(snap.records.find(r => r.space === "delivery").data.hadPr, true)
+  assert.equal(snap.orders[0].nodes[0].held, true)
+  const note = snap.records.find(r => r.key === "supervisor:save:check:n")
+  assert.equal(note.data.saveReason, "pr_present")
+  assert.equal(note.data.worktreePath, null)
+  assert.match(formatNotificationText(note.data), /read-only\. No checkout is verified/)
+  await k.worker.tick()
+  assert.equal((await k.pass.read()).records.find(r => r.key === note.key).version, note.version)
 })
 
 test("dirty, unpushed and undeclared unmerged work cannot disappear behind resolution", async t => {

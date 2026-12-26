@@ -17,6 +17,7 @@ import {
   sha256Hex,
 } from "./constants.js"
 import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
+import { matchPaths } from "../product/validation.js"
 import { isPathInside, safeRealpath } from "./policy.js"
 
 export const worktreeKey = (stationId, source) => `${stationId}:${source}`
@@ -765,7 +766,9 @@ function onlyDisposableIgnored(tree, lines, sensitivePaths) {
   try {
     const paths = execFileSync("git", ["-C", tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
       { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
-    return paths.length > 0 && paths.split("\0").every(file => !file || isSafeDisposableIgnored(file, sensitivePaths))
+    const files = paths.split("\0").filter(Boolean)
+    return files.length > 0 && !matchPaths(files, sensitivePaths).length &&
+      files.every(file => isSafeDisposableIgnored(file, sensitivePaths))
   } catch {
     return false
   }
@@ -925,6 +928,10 @@ export function verifySafeForRelease({
 }) {
   if (!stationReg?.id || !kitchenHome) {
     return { ok: false, reason: "unverifiable_release_context" }
+  }
+  // A missing board cannot erase a PR checkpoint or identify a checkout.
+  if (failed?.hasPr && !boardEntry) {
+    return { ok: false, reason: "pr_present", needsReconciliation: true, worktreePath: null }
   }
 
   // 1. Only a verified failed attempt can retire an active entry.
