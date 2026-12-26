@@ -1387,10 +1387,11 @@ export function createWorker({
         return { ok: false, code: "blocked", reason: "board_changed" }
       }
     }
-    const failed = preserve && (!checkOnly || work) ? {
+    const failed = preserve && (!checkOnly || work || !boardEntry) ? {
       orderId, nodeId, source: node.source, ticket: owner?.ticket, fromPass: owner?.fromPass,
       work, baseBranch: policy.manifestsById?.get(node.station)?.forge?.baseBranch,
-      hasPr: deliveries.some(r => r.data?.ref || r.data?.hadPr || r.data?.outcome === "pr-open"),
+      sensitivePaths: policy.manifestsById?.get(node.station)?.sensitivePaths,
+      hasPr: legacy?.pr || legacy?.prUrl || deliveries.some(r => r.data?.ref || r.data?.hadPr || r.data?.outcome === "pr-open"),
       busy: snap.tasks.some(t => t.kind === "station" && !TERMINAL_OUTCOMES.has(t.state) && t.state !== "superseded" &&
         !(checkOnly && t.id === `dispatch:${retirementKey}`) &&
         (t.payload?.source === node.source || t.id.split("#")[0] === taskId)),
@@ -1404,7 +1405,7 @@ export function createWorker({
       const collision = [...activeStationOcc.entriesBySource.values()].some(other =>
         other !== owner && boardEntry?.worktreePath && other.entry?.worktreePath === boardEntry.worktreePath)
       const mismatch = legacy && (legacyOwner.ticket !== owner?.ticket || legacy.branch !== boardEntry?.branch || legacy.worktreePath !== boardEntry?.worktreePath ||
-        !["ESCALATED", "FAILED"].includes(legacy.state) || legacy.pr || legacy.prUrl || legacy.activeCooks ||
+        !["ESCALATED", "FAILED"].includes(legacy.state) || legacy.activeCooks ||
         (legacy.orderId && legacy.orderId !== orderId) || (legacy.nodeId && legacy.nodeId !== nodeId) ||
         (legacy.source && legacy.source !== node.source) || (legacy.stationId && legacy.stationId !== node.station) ||
         (legacy.ticket && legacy.ticket !== owner?.ticket))
@@ -1670,13 +1671,20 @@ export function createWorker({
           const eventKey = `supervisor:save:${attempt}`
           const prior = findRecord(snap, "notify", eventKey)
           const data = prior?.data
-          const stale = data && (!res.needsSave || data.worktreePath !== res.worktreePath || data.saveReason !== res.reason)
-          const retry = ["unavailable", "failed", "skipped"].includes(data?.status) && now() - data.updatedAt >= 300_000
-          if (res.needsSave && (!prior || stale || retry)) {
+          const assigned = res.needsSave || res.needsReconciliation
+          const stale = data && (!assigned || data.worktreePath !== res.worktreePath || data.saveReason !== res.reason ||
+            data.saveBranch !== res.branch)
+          const due = data && now() - data.updatedAt >= 300_000
+          const retry = due && ["unavailable", "failed", "skipped"].includes(data.status)
+          const reminders = data?.saveReminders ?? 0
+          const remind = due && data.status === "delivered" && reminders < 2
+          if (assigned && (!prior || stale || retry || remind)) {
             await enqueueNotifyEvent({
               pass, now, eventKey, orderId: order.id, nodeId: node.id, stationId: node.station, taskId: `dispatch:${attempt}`,
               kind: "save_failed_worktree", reason: res.reason, worktreePath: res.worktreePath,
-              saveGeneration: stale ? prior.version + 1 : data?.saveGeneration ?? 1,
+              saveBranch: res.branch,
+              saveGeneration: stale || remind ? prior.version + 1 : data?.saveGeneration ?? 1,
+              saveReminders: stale ? 0 : reminders + Number(Boolean(remind)),
               recipient: SUPERVISOR_RECIPIENT, replaceVersion: prior?.version ?? 0,
             })
           } else if (stale && data.status !== "skipped") {

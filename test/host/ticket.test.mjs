@@ -5,6 +5,7 @@ import path from "node:path"
 import test from "node:test"
 import { start } from "../../src/host/index.js"
 import { linkedIssue } from "../../src/host/ticket.js"
+import { formatNotificationText } from "../../src/host/notifications.js"
 import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { nextDeadline } from "../../src/host/worker.js"
 import { openPass } from "../../src/pass/index.js"
@@ -22,7 +23,7 @@ const head = { agent: "head-chef", sessionID: "head" }
 const tracker = "github:example/demo#42"
 const build = "build:check:n"
 
-async function kitchen(t, { source = build, resolved = false, early = false } = {}) {
+async function kitchen(t, { source = build, resolved = false, early = false, dependents = [] } = {}) {
   const sb = makeTempSandbox("escoffier-ticket-")
   const root = path.join(fs.realpathSync(sb.base), "demo")
   fs.mkdirSync(root)
@@ -69,7 +70,7 @@ async function kitchen(t, { source = build, resolved = false, early = false } = 
     },
     async submit(id, fields) {
       const node = { id: "n", station: "demo", after: [], brief: "Check", ...fields }
-      assert.ok((await k.pass.apply({ type: "submit", id, now: k.now, order: { id, nodes: [node] } })).ok)
+      assert.ok((await k.pass.apply({ type: "submit", id, now: k.now, order: { id, nodes: [node, ...dependents] } })).ok)
       await k.worker.tick()
     },
   }
@@ -209,6 +210,28 @@ test("status, briefing and Rail keep the receipt link across build registration 
   }
 })
 
+test("parked prerequisites park waiting descendants without dispatch or success", async t => {
+  const dependents = [["last", "middle"], ["middle", "n"]].map(([id, parent]) =>
+    ({ id, after: [parent], station: "demo", source: `direct:check:${id}`, brief: "Follow up" }))
+  const k = await kitchen(t, { dependents })
+  assert.equal((await k.report()).finished, true)
+  await k.worker.tick()
+  const snap = await k.pass.read()
+  assert.deepEqual(snap.orders[0].nodes.map(n => n.state), ["parked", "parked", "parked"])
+  assert.equal(snap.tasks.filter(t => t.kind === "station").length, 1)
+  const status = await k.ctx.__test.invokeTool("pass_status", { orderId: "check" }, head)
+  assert.equal(status.orders[0].nodes[1].parkReason, "prerequisite middle parked")
+  const { briefing } = await k.ctx.__test.invokeTool("pass_briefing", {}, head)
+  assert.match(briefing, /Parked check:middle · prerequisite n parked/)
+  const rail = await projectRail({ pass: k.pass, now: k.now, evidence: new Map() })
+  assert.match(rail.cards[0].nodes[1].nodeStage, /prerequisite middle parked/)
+  assert.equal((await k.pass.apply({ type: "reserve", id: "force", orderId: "check", nodeId: "middle", now: k.now, limit: 2, occupied: [] })).code, "blocked")
+  assert.ok((await k.pass.apply({ type: "submit", id: "replace", now: k.now, order: {
+    id: "next", replaces: ["check"], nodes: [{ id: "n", station: "demo", source: "direct:next:n", after: [], brief: "Follow up" }],
+  } })).ok)
+  assert.equal((await k.pass.read()).orders[0].replacedBy, "next")
+})
+
 test("replacement preserves parked evidence in History without a checkout", async t => {
   const k = await kitchen(t)
   assert.equal((await k.report()).finished, true)
@@ -327,6 +350,51 @@ test("a PR checkpoint cannot be hidden by parking, even during an outage", async
   assert.equal((await k.report()).reason, "pr_present")
   assert.equal((await k.pass.read()).records.find(r => r.space === "delivery").data.ref.number, 77)
 })
+
+test("PR evidence without a board holds the slot and requests read-only reconciliation", async t => {
+  const k = await kitchen(t)
+  const ref = { forge: "github", repo: "example/demo", number: 77, base: "main", head: "a".repeat(40) }
+  assert.ok((await k.report({ outcome: "pr-open", ref, work: undefined })).ok)
+  assert.ok((await k.report({ outcome: "failed", ref: null, work: undefined })).ok)
+  await k.worker.tick()
+  const snap = await k.pass.read()
+  assert.equal(snap.records.find(r => r.space === "delivery").data.hadPr, true)
+  assert.equal(snap.orders[0].nodes[0].held, true)
+  const note = snap.records.find(r => r.key === "supervisor:save:check:n")
+  assert.equal(note.data.saveReason, "pr_present")
+  assert.equal(note.data.worktreePath, null)
+  assert.match(formatNotificationText(note.data), /read-only\. No checkout is verified/)
+  await k.worker.tick()
+  assert.equal((await k.pass.read()).records.find(r => r.key === note.key).version, note.version)
+})
+
+for (const [source, slug] of [[tracker, "42"], [tracker, "gh-42"], [build, "check-n"]]) {
+  test(`ordinary failure with only an unpushed branch holds for reconciliation: ${slug}`, async t => {
+    const k = await kitchen(t, { source })
+    const branch = `chef/demo/${slug}`
+    const git = (...args) => execFileSync("git", ["-C", k.root, "-c", "user.name=test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", ...args], { stdio: "pipe" })
+    git("init", "-b", "main")
+    git("commit", "--allow-empty", "-m", "base")
+    git("update-ref", "refs/remotes/origin/main", "HEAD")
+    git("switch", "-c", branch)
+    git("commit", "--allow-empty", "-m", "local")
+    git("switch", "main")
+    assert.ok((await k.report({ outcome: "failed", work: undefined })).ok)
+    await k.worker.tick()
+    const snap = await k.pass.read()
+    assert.equal(snap.orders[0].nodes[0].held, true)
+    const note = snap.records.find(r => r.key === "supervisor:save:check:n")
+    assert.equal(note.data.saveReason, "unpushed_commits")
+    assert.equal(note.data.worktreePath, null)
+    assert.equal(note.data.saveBranch, branch)
+    assert.match(formatNotificationText(note.data), /read-only\. No checkout is verified/)
+    assert.equal((await k.worker.releaseNode({ orderId: "check", nodeId: "n", checkOnly: true })).reason, "unpushed_commits")
+    git("update-ref", `refs/remotes/origin/${branch}`, branch)
+    await k.worker.tick()
+    assert.equal((await k.pass.read()).orders[0].nodes[0].held, false)
+    git("show-ref", "--verify", `refs/heads/${branch}`)
+  })
+}
 
 test("dirty, unpushed and undeclared unmerged work cannot disappear behind resolution", async t => {
   const k = await kitchen(t, { source: tracker, resolved: true })

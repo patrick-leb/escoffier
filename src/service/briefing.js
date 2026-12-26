@@ -46,6 +46,10 @@ export function briefing(snapshot, now) {
       const ticket = delivery?.ticket
       const issue = githubIssue({ source: node.source }) ?? githubIssue({ forge: "github",
         repo: ticketIssue(delivery)?.repo ?? snapshot.issueRepos?.get(node.station), issue: node.issue })
+      if (!dismissed && node.parkReason) {
+        lines.push(`Parked ${key} · ${sanitizePlainText(node.parkReason, 100)}`)
+        continue
+      }
       if (!dismissed && (parked.has(taskId) || ticket)) {
         const report = sanitizePlainText(reports.get(`dispatch:${key}`), 240, "No report recorded")
         const label = parked.has(taskId) ? `Parked ${key} · ${parked.get(taskId)}` :

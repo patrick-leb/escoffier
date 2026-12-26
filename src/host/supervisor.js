@@ -882,7 +882,7 @@ export async function followThroughTick({
     // Suppression and outstanding save assignments bar retry, not parking.
     if (task.state === "failed" && plan.step !== "park") {
       const save = findRecord(snap, "notify", `supervisor:save:${attemptKey(orderId, node)}`)?.data
-      if (backlogJob(order) || (node.held && save?.taskId === task.id && save.status === "delivered")) continue
+      if (backlogJob(order) || (node.held && save?.taskId === task.id && save.status !== "skipped")) continue
     }
     if (plan.step === "done") {
       stats.skipped++
