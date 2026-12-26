@@ -88,20 +88,27 @@ export function notificationMessageID({ profile, sessionID, eventKey }) {
 }
 
 // The last validated Head tool caller owns terminal follow-up, not consent.
-// Read before session.get so a slow lookup cannot overwrite a newer binding.
+// Every validated visit advances the fence, even when the session is unchanged.
+// Compare monotonic start times only for overlapping visits (a lost CAS),
+// never against a binding inherited from before restart.
 export async function recordCurrentHead({ ctx, pass, policy, now, sessionID }) {
   const { profile, headRoot: root } = policy
   if (typeof sessionID !== "string" || !sessionID || policy.canonicalDir !== root) return
-  const prior = findRecord(await pass.read(), "head", "current")
-  if (prior?.data.sessionID === sessionID && prior.data.root === root && prior.data.profile === profile) return
-  const binding = { sessionID, root, profile, agent: HEAD_AGENT_ID }
+  const visit = process.hrtime.bigint().toString()
+  let version = findRecord(await pass.read(), "head", "current")?.version ?? 0
+  const binding = { sessionID, root, profile, agent: HEAD_AGENT_ID, visit }
   const live = await revalidateBoundRoot({ ctx, binding, expectedRoot: root, expectedAgent: HEAD_AGENT_ID })
   if (!live.ok || live.session.time?.archived != null) return
-  const version = prior?.version ?? 0
-  await pass.apply({
-    type: "put", id: `head:${version}:${sessionID}`, now: now(),
-    space: "head", key: "current", version, data: binding,
-  })
+  for (;;) {
+    const result = await pass.apply({
+      type: "put", id: `head:${version}:${visit}:${sessionID}`, now: now(),
+      space: "head", key: "current", version, data: binding,
+    })
+    if (result.code !== "stale") return
+    const winner = findRecord(await pass.read(), "head", "current")
+    if (!winner?.data?.visit || BigInt(winner.data.visit) >= BigInt(visit)) return
+    version = winner.version
+  }
 }
 
 /**

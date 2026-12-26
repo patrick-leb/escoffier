@@ -382,6 +382,37 @@ async function finishDirectOrder(k, orderId, { sessionID, root = k.headRepo, pro
 
 const visitHead = (k, sessionID) => k.invoke("pass_status", {}, { agent: HEAD_AGENT_ID, sessionID })
 
+for (const first of ["older", "newer"]) test(`a newer visit to current Head A beats competing B when ${first} validation finishes first`, async t => {
+  const k = await setupKitchen(t)
+  const a = await k.createHeadSession()
+  const b = await k.createHeadSession()
+  await visitHead(k, a)
+  const get = k.ctx.session.get
+  const gates = new Map([a, b].map(id => [id, { entered: Promise.withResolvers(), release: Promise.withResolvers() }]))
+  k.ctx.session.get = async input => {
+    const gate = gates.get(input.sessionID)
+    gate.entered.resolve()
+    await gate.release.promise
+    return get(input)
+  }
+  const older = visitHead(k, b)
+  await gates.get(b).entered.promise
+  const newer = visitHead(k, a)
+  await gates.get(a).entered.promise
+  const order = [[b, older], [a, newer]]
+  for (const [id, call] of first === "older" ? order : order.reverse()) {
+    gates.get(id).release.resolve()
+    await call
+  }
+  k.ctx.session.get = get
+  const binding = (await k.pass.read()).records.find(r => r.space === "head")
+  assert.equal(binding.data.sessionID, a)
+  assert.equal(binding.version, first === "older" ? 3 : 2)
+  await finishDirectOrder(k, "ordered", { sessionID: b })
+  await drainHeadNotifications(k)
+  assert.deepEqual(k.synthetics.map(s => s.sessionID), [a])
+})
+
 test("Head handoff survives restart, retries unavailable terminals, and leaves origin and decisions alone", async t => {
   const k = await setupKitchen(t)
   const a = await k.createHeadSession()
