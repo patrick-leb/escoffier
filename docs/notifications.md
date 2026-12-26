@@ -4,6 +4,8 @@ When a station finishes, fails or parks an order, Escoffier sends a short struct
 
 The current Head is the last root `head-chef` session to use a Head tool such as `pass_status` at this profile's HQ. The host validates the caller, stores the binding in Pass (`head/current`) across restarts, and checks the target again before sending. Opening a tab or answering a decision in its original conversation does not change the binding. Until a Head calls a tool, terminal notices use the recorded origin. A handoff never rewrites the origin or transfers approval authority.
 
+Program stages use the program's recorded origin when Pass confirms the stage submitted that order. Scheduled GitHub backlog orders have no originating conversation. Their outcomes wait for a current Head in the Home profile. Neither route grants authority to answer decisions.
+
 ## How delivery works
 
 1. **Origin capture:** When `pass_dispatch` submits an order, the host writes a write-once `origin` record in The Pass (`space: "origin"`, `key: <orderId>`) storing only safe identifiers: `orderId`, `sessionID`, `root`, `profile`, `actor`, and `proposalId`. No briefs, summaries, or secrets are stored.
@@ -20,7 +22,7 @@ The current Head is the last root `head-chef` session to use a Head tool such as
 | Durable `delivery` records with `done`, `failed`, `triaged`, or `claim-conflict` | `claimed`, `worktree-ready`, and `pr-open` checkpoints |
 | A cook without activity for 60 minutes (`cook_stalled`), when the [Sous Chef](sous-chef.md) is on | Kitchen problems without an originating chat, such as a failed update |
 | Station tasks in `uncertain` state | Synchronous `pass_plan`, `pass_schedule`, `pass_settings`, or `pass_recover` proposals |
-| `delivery_not_verified` blockers from `pass_report`, deduplicated once per `(taskId, reason)` | Orders whose `origin` is missing or belongs to another profile |
+| `delivery_not_verified` blockers from `pass_report`, deduplicated once per `(taskId, reason)` | Orders without a trusted origin or verified automation handoff, and orders from another profile |
 | Pending async `decision` records explicitly marked with `notifyOrigin: true`, `kind: "human_decision"`, or `kind: "slack_escalation"` with `origin.sessionID` | `ready_to_land` (the station lands the PR itself and reports `done` again) |
 | `external_merge_detected` and `human_decision_answered` events (`recipient: "supervisor"`) | Raw human decision answers or delivery summaries |
 

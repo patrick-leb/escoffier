@@ -3,6 +3,7 @@ import { decisionCategory } from "../pass/decisions.js"
 import {
   FORGE_REPO_RE,
   HEAD_AGENT_ID,
+  PROGRAM_SPACE,
   RETRY_DELAYS_MS,
   STATION_AGENT_ID,
   TERMINAL_OUTCOMES,
@@ -14,7 +15,7 @@ import {
   sha256Hex,
   supervisorBindingKey,
 } from "./constants.js"
-import { attemptKey, bindingKey, nodeBindingKey } from "../pass/validate.js"
+import { attemptKey, backlogJob, bindingKey, nodeBindingKey } from "../pass/validate.js"
 import { safeRealpath } from "./policy.js"
 import { revalidateBoundRoot } from "./sessions.js"
 
@@ -206,6 +207,35 @@ export function resolveOrderOrigin(snapshot, orderId, expectedProfile) {
   return best?.origin ?? null
 }
 
+function currentHeadBinding(head, policy) {
+  return head?.profile === policy.profile && head.root === policy.headRoot && head.agent === HEAD_AGENT_ID &&
+    typeof head.sessionID === "string" && head.sessionID ? head : null
+}
+
+// Automation provenance is for outcomes only, never questions or approval authority.
+function automatedTarget(snapshot, policy, order) {
+  if (!order || findRecord(snapshot, ORIGIN_SPACE, order.id)) return null
+  if (order.id.startsWith("prg-")) {
+    for (const { space, key, data } of snapshot.records) {
+      if (space !== PROGRAM_SPACE || data?.profile !== policy.profile || data.id !== key) continue
+      for (const [stage, state] of Object.entries(data.stageState ?? {})) {
+        if (state?.orderId === order.id && Number.isFinite(state.startedAt) &&
+            state.startedAt === order.createdAt && order.id === `prg-${key}-${stage}`)
+          return resolveOrderOrigin(snapshot, `program:${key}`, policy.profile)
+      }
+    }
+  }
+  const job = backlogJob(order)
+  if (!job || policy.profile !== "home") return null
+  if (order.backlogJobId !== job) {
+    // Older orders predate the durable handoff marker. A copied brief isn't proof.
+    const history = findRecord(snapshot, "backlog_history", job)?.data?.entries
+    if (!Array.isArray(history) || !history.some(e => e?.status === "dispatched" && e.orderId === order.id &&
+      e.at === order.createdAt && e.source === order.nodes[0].source)) return null
+  }
+  return currentHeadBinding(findRecord(snapshot, "head", "current")?.data, policy)
+}
+
 /**
  * Enqueues a durable, deduplicated notification event in Pass `notify` space (write-once).
  * Never stores raw summary, brief, or untrusted prose.
@@ -308,10 +338,11 @@ export function buildNotificationEvents(snapshot, policy) {
     const nodeId = task.payload?.nodeId
     if (!orderId || !nodeId) continue
 
-    const origin = resolveOrderOrigin(snapshot, orderId, policy.profile)
+    const order = ordersById.get(orderId) ?? null
+    const origin = resolveOrderOrigin(snapshot, orderId, policy.profile) ??
+      (TERMINAL_OUTCOMES.has(task.state) ? automatedTarget(snapshot, policy, order) : null)
     if (!origin || origin.profile !== policy.profile) continue
 
-    const order = ordersById.get(orderId) ?? null
     const node = order?.nodes.find((n) => n.id === nodeId) ?? null
     const delivery = deliveriesByTaskId.get(task.id) ?? null
     const verifiedTicket = delivery?.notifyHead === true && delivery.ticket?.status === "verified" &&
@@ -365,10 +396,11 @@ export function buildNotificationEvents(snapshot, policy) {
     const nodeId = task?.payload?.nodeId
     if (!orderId || !nodeId) continue
 
-    const origin = resolveOrderOrigin(snapshot, orderId, policy.profile)
+    const order = ordersById.get(orderId) ?? null
+    const origin = resolveOrderOrigin(snapshot, orderId, policy.profile) ??
+      (TERMINAL_OUTCOMES.has(d.outcome) ? automatedTarget(snapshot, policy, order) : null)
     if (!origin || origin.profile !== policy.profile) continue
 
-    const order = ordersById.get(orderId) ?? null
     const node = order?.nodes.find((n) => n.id === nodeId) ?? null
     const mode = sourceMode(node?.source ?? d.source ?? "")
 
@@ -475,7 +507,7 @@ function formatNotificationDescription(event) {
 
 function isQuietOutcome(event) {
   return event.kind === "recovery_parked" ||
-    event.kind === "task_terminal" && (event.outcome === "done" || event.outcome === "failed" || event.verifiedTicket)
+    event.kind === "task_terminal" && TERMINAL_OUTCOMES.has(event.outcome)
 }
 
 export function formatNotificationText(event) {
@@ -597,8 +629,7 @@ async function drainNotifications({
   const currentDir = safeRealpath(ctx?.location?.directory) ?? ctx?.location?.directory ?? null
   const snap = await pass.read()
   const head = findRecord(snap, "head", "current")
-  const currentHead = head?.data?.profile === policy.profile && head?.data?.root === policy.headRoot &&
-    head.data.agent === HEAD_AGENT_ID ? head.data.sessionID : null
+  const currentHead = currentHeadBinding(head?.data, policy)?.sessionID
   const useSynthetic = typeof ctx?.session?.synthetic === "function"
   const notifyRecords = new Map()
   for (const r of snap.records) {

@@ -34,7 +34,7 @@ import { collectRailAutomations, sanitizeSnapshotOutput } from "../../src/host/r
 import { RailRpc } from "../../src/rail/rpc.js"
 import { projectRail } from "../../src/rail/projection.js"
 import { createWorker, nextDeadline } from "../../src/host/worker.js"
-import { formatNotificationText } from "../../src/host/notifications.js"
+import { buildNotificationEvents, drainHeadNotifications, formatNotificationText, recordCurrentHead } from "../../src/host/notifications.js"
 import { executeRecoverAction } from "../../src/host/recover-tool.js"
 import { followThroughTick, MAX_AUTO_RECOVERS } from "../../src/host/supervisor.js"
 import {
@@ -636,6 +636,33 @@ for (const slots of [1, 2]) test(`a verified parked handoff frees one of ${slots
   await runJob("next")
   const next = makeBacklogOrderId(JOB_ID, 1307 + slots)
   assert.equal((await pass.read()).tasks.find(t => t.id === `dispatch:${next}:n1`)?.state, "sent")
+
+  const hq = { ...policy, canonicalDir: policy.headRoot, isHeadLocation: true, activeLocalStationIds: new Set() }
+  const headCtx = createFakeCtx({ directory: hq.headRoot, options: { profile: "home" } })
+  const notices = []
+  headCtx.session.synthetic = async notice => { notices.push(notice) }
+  const state = { policy: hq, enabledAgents: { "head-chef": true } }
+  const drain = () => drainHeadNotifications({ pass, ctx: headCtx, state, now })
+  assert.equal((await drain()).sent, 0)
+  const head = await headCtx.session.create({ location: { directory: hq.headRoot }, agent: "head-chef" })
+  await recordCurrentHead({ ctx: headCtx, pass, policy: hq, sessionID: head.id, now })
+  const projected = await pass.read()
+  projected.records = projected.records.filter(r => r.space !== BACKLOG_HISTORY_SPACE)
+  projected.records.push({ space: "decision", key: "question", data: {
+    kind: "human_decision", status: "pending", orderId: order.id,
+  } })
+  assert.deepEqual(buildNotificationEvents(projected, hq).map(e => e.outcome), ["parked"])
+  const legacy = await pass.read()
+  delete legacy.orders.find(o => o.id === order.id).backlogJobId
+  assert.deepEqual(buildNotificationEvents(legacy, hq).map(e => e.outcome), ["parked"])
+  legacy.records = legacy.records.filter(r => r.space !== BACKLOG_HISTORY_SPACE)
+  assert.deepEqual(buildNotificationEvents(legacy, hq), [], "a copied backlog brief is not provenance")
+  projected.records.find(r => r.space === "head").data.profile = "work"
+  assert.deepEqual(buildNotificationEvents(projected, hq), [])
+  assert.equal((await drain()).sent, 1)
+  assert.equal((await drain()).sent, 0)
+  assert.deepEqual(notices.map(n => [n.sessionID, n.metadata.orderId, n.resume]), [[head.id, order.id, true]])
+  assert.match(notices[0].text, /Do not interrupt the user/)
 })
 
 for (const replace of [false, true]) {

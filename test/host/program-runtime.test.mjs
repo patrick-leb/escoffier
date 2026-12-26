@@ -3,6 +3,7 @@ import fs from "node:fs"
 import path from "node:path"
 import test from "node:test"
 import { start } from "../../src/host/index.js"
+import { buildNotificationEvents } from "../../src/host/notifications.js"
 import { openPass } from "../../src/pass/index.js"
 import { createDemoManifest, createFakeCtx, makeTempSandbox, writePrivatePolicy, writeStationManifest } from "./helpers.mjs"
 
@@ -285,6 +286,8 @@ test("full 6-stage brownfield-migration loop across baskrel + bonbonmania with d
   // Seed head session so drainHeadNotifications can deliver to it
   const headSess = await setup.ctx.session.create({ location: { directory: setup.realHq }, agent: "head-chef" })
   const headSessionID = headSess.id
+  const notices = []
+  setup.ctx.session.synthetic = async notice => { notices.push(notice) }
 
   const stages = [
     {
@@ -425,6 +428,13 @@ test("full 6-stage brownfield-migration loop across baskrel + bonbonmania with d
     }),
   )
   await completeOrder("prg-mig-e2e-census")
+  const finished = await pass.read()
+  const project = () => buildNotificationEvents(finished, { profile: "home" })
+  assert.equal(project().find(e => e.orderId === "prg-mig-e2e-census").origin.sessionID, headSessionID)
+  finished.records.find(r => r.space === "program").data.profile = "work"
+  assert.ok(!project().some(e => e.orderId === "prg-mig-e2e-census"))
+  const nextHead = await setup.ctx.session.create({ location: { directory: setup.realHq }, agent: "head-chef" })
+  await setup.ctx.__test.invokeTool("pass_status", {}, { agent: "head-chef", sessionID: nextHead.id })
 
   // Tick 2: advances Stage 1 -> Stage 2 (domain-analysis) dynamic 2-node fanout across baskrel + bonbonmania
   await cleanup.controller.worker.tick()
@@ -432,6 +442,8 @@ test("full 6-stage brownfield-migration loop across baskrel + bonbonmania with d
   const domainOrder = snap.orders.find((o) => o.id === "prg-mig-e2e-domain-analysis")
   assert.ok(domainOrder)
   assert.equal(domainOrder.nodes.length, 2)
+  assert.deepEqual(notices.filter(n => n.metadata.orderId === "prg-mig-e2e-census")
+    .map(n => [n.sessionID, n.resume]), [[nextHead.id, true]])
   assert.deepEqual(domainOrder.nodes.map((n) => n.station).sort(), ["baskrel", "bonbonmania"])
   assert.ok(domainOrder.nodes.every((n) => n.source.startsWith("build:")))
 
@@ -528,4 +540,5 @@ test("full 6-stage brownfield-migration loop across baskrel + bonbonmania with d
   )
   assert.ok(doneNotif, "expected Head notification for completed transition")
   assert.equal(doneNotif.data.status, "delivered")
+  assert.equal(notices.filter(n => n.metadata.orderId === domainOrder.id).length, 2)
 })
