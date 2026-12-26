@@ -1582,6 +1582,32 @@ test("answer reports a queued retry separately when station capacity is full", a
   assert.equal(snap.tasks.some(x => x.id === "dispatch:o5:n1#2"), false)
 })
 
+for (const blocked of [true, false]) {
+  test(`an answer expiring during ${blocked ? "blocked" : "successful"} retry preflight cannot settle or restart`, async t => {
+    const { k, head, esc } = await unheldFailedDecision(t)
+    const decisionId = "expiring"
+    const expiresAt = k.now() + 60_000
+    const data = { ...esc.record.data, expiresAt }
+    const put = await k.pass.apply({ type: "put", id: "ask-expiring", now: k.now(),
+      space: "decision", key: decisionId, version: 0, data })
+    assert.ok(put.ok)
+    const before = await k.pass.read()
+    t.mock.method(k.worker, "releaseNode", async () => {
+      k.clock.t = expiresAt + 1
+      return blocked ? { ok: false, reason: "retained_worktree" } : { ok: true }
+    })
+    const result = await k.invoke("pass_recover", { action: "answer", decisionId, answer: "B" },
+      { agent: HEAD_AGENT_ID, sessionID: head })
+    assert.equal(k.worker.releaseNode.mock.callCount(), 1)
+    assert.equal(result.reason, "decision_expired")
+    const after = await k.pass.read()
+    assert.deepEqual(after.records.find(r => r.key === decisionId).data, data)
+    assert.deepEqual(after.tasks, before.tasks)
+    assert.deepEqual(after.orders, before.orders)
+    assert.equal(after.records.some(r => r.data.kind === "human_decision_answered"), false)
+  })
+}
+
 test("a dismissal during a blocked restart prevents saving a stale answer", async t => {
   const { k, head, esc } = await unheldFailedDecision(t)
   const caller = { agent: HEAD_AGENT_ID, sessionID: head }

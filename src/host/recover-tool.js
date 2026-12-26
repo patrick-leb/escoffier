@@ -254,8 +254,20 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
     const snap = await pass.read()
     const seen = inspectDecision(snap, decisionId)
     if (!seen.ok) return seen
-    const ts = now()
     const { orderId = null, nodeId = null, taskId = null, stationId = null } = seen.record.data
+    const node = decisionNode(snap.orders, seen.record.data)
+    let blocked = null
+    let retry = null
+    if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
+      const stationReg = state.policy.stationsById?.get(stationId)
+      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
+      const safe = binding.ok ? await checkRetry(orderId, nodeId) : binding
+      if (safe.ok) retry = binding
+      else blocked = safe
+    }
+
+    const ts = now()
+    if (humanQuestionExpired(seen.record.data, ts)) return { ok: false, code: "conflict", reason: "decision_expired" }
     const consumeDecisionCmd = {
       type: "put",
       id: `decision:answer:${proposalId}`,
@@ -272,14 +284,11 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       },
     }
 
-    const order = orderId ? snap.orders.find((o) => o.id === orderId) ?? null : null
-    const node = order && nodeId ? order.nodes.find((n) => n.id === nodeId) ?? null : null
     let res = null
     let activeTaskId = taskId
     let resumed = false
     let reopened = false
     let attempt = null
-    let blocked = null
 
     if (orderId && nodeId && stationId && node?.state === "failed" && node.held === true) {
       const bind = boundTo(snap, stationId, orderId, nodeId)
@@ -310,36 +319,29 @@ function createRecoverRunner({ ctx, pass, state, worker, now }) {
       } else {
         blocked = { reason: "order_session_not_ready" }
       }
-    } else if (orderId && nodeId && stationId && node?.state === "failed" && node.held === false) {
-      const stationReg = state.policy.stationsById?.get(stationId)
-      const binding = stationReg ? await bindingNeedsReset(ctx, snap, stationReg, orderId, nodeId) : { ok: false, reason: "unregistered_station" }
-      const safe = binding.ok ? await checkRetry(orderId, nodeId) : binding
-      if (!safe.ok) {
-        blocked = safe
-      } else {
-        res = await pass.apply({
-          type: "batch",
-          id: `decision:answer-retry:${proposalId}`,
-          now: ts,
-          commands: [
-            consumeDecisionCmd,
-            {
-              type: "retry",
-              id: `retry:${proposalId}`,
-              now: ts,
-              orderId,
-              nodeId,
-              rev: snap.rev,
-              rebind: binding.rebind,
-              reason: clampString(`Reopened after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
-            },
-          ],
-        })
-        if (res.ok && res.value?.[1]) {
-          reopened = true
-          attempt = res.value[1].attempt ?? null
-          activeTaskId = `dispatch:${attemptKey(orderId, res.value[1])}`
-        }
+    } else if (retry) {
+      res = await pass.apply({
+        type: "batch",
+        id: `decision:answer-retry:${proposalId}`,
+        now: ts,
+        commands: [
+          consumeDecisionCmd,
+          {
+            type: "retry",
+            id: `retry:${proposalId}`,
+            now: ts,
+            orderId,
+            nodeId,
+            rev: snap.rev,
+            rebind: retry.rebind,
+            reason: clampString(`Reopened after Executive Chef answered ${decisionId}`, MAX_REASON_LEN),
+          },
+        ],
+      })
+      if (res.ok && res.value?.[1]) {
+        reopened = true
+        attempt = res.value[1].attempt ?? null
+        activeTaskId = `dispatch:${attemptKey(orderId, res.value[1])}`
       }
     }
 
