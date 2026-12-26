@@ -4,11 +4,13 @@ import os from "node:os"
 import path from "node:path"
 import {
   ADMIN_SOURCE_RE,
+  BUILD_SOURCE_RE,
   DIRECT_SOURCE_RE,
   GITHUB_SOURCE_RE,
   JIRA_KEY_RE,
   JIRA_SOURCE_RE,
   WORKTREE_SPACE,
+  buildTicket,
   isAdminSource,
   isDirectSource,
   isPlainObject,
@@ -17,6 +19,7 @@ import {
   sha256Hex,
 } from "./constants.js"
 import { createWorktreeInspector, evaluateCleanup } from "../product/index.js"
+import { matchPaths } from "../product/validation.js"
 import { isPathInside, safeRealpath } from "./policy.js"
 
 export const worktreeKey = (stationId, source) => `${stationId}:${source}`
@@ -758,6 +761,22 @@ function branchSafety(git, head, failed) {
   return null
 }
 
+function onlyDisposableIgnored(tree, lines, sensitivePaths) {
+  if (!lines.every(line => DISPOSABLE_IGNORED_PREFIXES.some(dir => line === `!! ${dir}/`))) return false
+  // Porcelain collapses ignored directories. Check their contents too; a
+  // large dependency install can exceed execFileSync's default 1 MiB.
+  try {
+    const paths = execFileSync("git", ["-C", tree, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"],
+      { encoding: "utf8", maxBuffer: 32 * 1024 * 1024, stdio: ["ignore", "pipe", "pipe"] })
+    const files = paths.split("\0").filter(Boolean)
+    // A nested repository can still be collapsed to "dist/sub/" here.
+    return files.length > 0 && !matchPaths(files, sensitivePaths).length &&
+      files.every(file => !file.endsWith("/") && isSafeDisposableIgnored(file, sensitivePaths))
+  } catch {
+    return false
+  }
+}
+
 // Retire the slot, not the files or branch. Even a writer racing the final
 // inspection cannot lose work. Only the owning repo's linked checkout qualifies.
 function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktreesDir, expectedBranch, expectedHead, kitchenHome }) {
@@ -772,12 +791,15 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
       !(failed.fromPass ? ["active", "held"] : ["ESCALATED", "FAILED"]).includes(entry.state)) {
     return refuse("unverified_worktree_owner")
   }
-  if (entry.pr || entry.prUrl || failed.hasPr) return refuse("pr_present")
+  const hasPr = entry.pr || entry.prUrl || failed.hasPr
+  if (hasPr && failed.work) return refuse("pr_present")
   if ((entry.activeCooks ?? 0) !== 0) return refuse("active_cooks")
   const parent = safeRealpath(stationWorktreesDir) ?? stationWorktreesDir
   if (![stationWorktreesDir, parent].includes(path.dirname(worktreePath))) return refuse("unregistered_worktree_path")
+  let inspected
   const check = inspectExistingTreePath({
-    worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome, inspectGit: defaultInspectWorktreeGit,
+    worktreePath, stationReg, expectedBranch: branch, expectedHead, kitchenHome,
+    inspectGit: tree => (inspected = defaultInspectWorktreeGit(tree)),
   })
   const dirty = check.reason === "dirty_or_ignored_worktree"
   if (!check.absent && !check.clean && !dirty) return check
@@ -785,7 +807,7 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
     const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
     const ref = `refs/heads/${branch}`
     const head = git("for-each-ref", "--format=%(objectname)", ref)
-    if (!head && check.absent) return check
+    if (!head && check.absent) return hasPr ? { ...check, unsaved: "pr_present" } : check
     if (!/^[0-9a-f]{40,64}$/.test(head) || (expectedHead && head !== expectedHead)) return refuse("unverified_branch_head")
     if (!check.absent) {
       const treeGit = (...args) => defaultRunGit(["-C", worktreePath, ...args]).trim()
@@ -793,7 +815,8 @@ function verifyFailedTree({ stationReg, boardEntry: entry, failed, stationWorktr
           treeGit("rev-parse", "--path-format=absolute", "--git-common-dir") !== git("rev-parse", "--path-format=absolute", "--git-common-dir") ||
           treeGit("rev-parse", "HEAD") !== head || /^[a-zS] /m.test(treeGit("ls-files", "-v"))) return refuse("unverified_worktree_git")
     }
-    const unsaved = dirty ? check.reason : branchSafety(git, head, failed)
+    const unsafeFiles = dirty && (failed.work || !onlyDisposableIgnored(worktreePath, inspected.dirtyLines, failed.sensitivePaths))
+    const unsaved = hasPr ? "pr_present" : unsafeFiles ? check.reason : branchSafety(git, head, failed)
     if (unsaved === "declare_unmerged_work_preserved") return refuse(unsaved)
     return { ok: true, absent: check.absent, unsaved, saved: !unsaved }
   } catch {
@@ -866,6 +889,8 @@ function collectSourceEvidence({ source, stationReg, profile, records, board }) 
   }
 
   const directMatch = DIRECT_SOURCE_RE.exec(source) ?? ADMIN_SOURCE_RE.exec(source)
+  const buildMatch = BUILD_SOURCE_RE.exec(source)
+  if (buildMatch) candidateSlugs.add(buildTicket(buildMatch[1], buildMatch[2]))
   if (directMatch) {
     const [, orderId, nodeId] = directMatch
     for (const raw of [`${orderId}-${nodeId}`, orderId, source]) {
@@ -908,6 +933,10 @@ export function verifySafeForRelease({
 }) {
   if (!stationReg?.id || !kitchenHome) {
     return { ok: false, reason: "unverifiable_release_context" }
+  }
+  // A missing board cannot erase a PR checkpoint or identify a checkout.
+  if (failed?.hasPr && !boardEntry) {
+    return { ok: false, reason: "pr_present", needsReconciliation: true, worktreePath: null }
   }
 
   // 1. Only a verified failed attempt can retire an active entry.
@@ -1110,9 +1139,9 @@ export function verifySafeForRelease({
   }
 
   if (retainedPath && !registered) return { ok: false, reason: "unregistered_worktree_path", worktreePath: retainedPath }
-  // Removing a checkout does not remove its branch. A no-change report must
-  // account for matching local-only commits even with no active board entry.
-  if (failed?.work && lstatSafe(path.join(stationReg.root, ".git")).exists) {
+  // Removing a checkout does not remove its branch. Check every failed
+  // attempt, even without a ticket disposition or active board entry.
+  if (failed && lstatSafe(path.join(stationReg.root, ".git")).exists) {
     const git = (...args) => defaultRunGit(["-C", stationReg.root, ...args]).trim()
     try {
       for (const slug of ev.candidateSlugs) {
@@ -1122,12 +1151,15 @@ export function verifySafeForRelease({
         if (!head) continue
         if (!/^[0-9a-f]{40,64}$/.test(head)) return { ok: false, reason: "unverified_branch_head" }
         const reason = branchSafety(git, head, failed)
-        if (reason) return { ok: false, reason, branch }
+        if (reason) return { ok: false, reason, branch, worktreePath: null, needsReconciliation: true }
         savedBranch = true
       }
     } catch {
       return { ok: false, reason: "unverifiable_worktree_git" }
     }
+  }
+  if (unsaved && !retainedPath) {
+    return { ok: false, reason: unsaved, branch: boardEntry.branch, worktreePath: null, needsReconciliation: true }
   }
   if (unsaved) return { ok: false, reason: unsaved, worktreePath: boardEntry.worktreePath, needsSave: true }
   if (failed?.work === "preserved" && !savedBranch) return { ok: false, reason: "preserved_branch_not_verified" }

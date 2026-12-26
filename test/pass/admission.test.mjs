@@ -28,6 +28,21 @@ test("invalid DAGs never insert; forward references and independent branches are
   await reject("conflict", "reserve", slot("a"))
 })
 
+test("parking follows the current failed attempt only, not independent nodes or manual retries", async t => {
+  const {run, pass} = await fixture(t)
+  await run("submit", order("o", node("a"), node("b", ["a"]), node("c")))
+  const {id} = await run("reserve", slot("a"))
+  await run("lease", worker)
+  await run("settle", settle(id, "failed"))
+  await run("release", {orderId: "o", nodeId: "a"})
+  assert.equal((await pass.read()).orders[0].nodes[1].state, "waiting")
+  await run("put", {space: "followthrough", key: "o:a", version: 0, data: {lastTaskId: id, parkReason: "strict_consent"}})
+  const snapshot = await pass.read()
+  assert.deepEqual(snapshot.orders[0].nodes.map(n => n.state), ["failed", "parked", "waiting"])
+  await run("retry", {orderId: "o", nodeId: "a", reason: "approved", rev: snapshot.rev, rebind: false})
+  assert.deepEqual((await pass.read()).orders[0].nodes[1], {...node("b", ["a"]), held: false, state: "waiting"})
+})
+
 test("capacity counts the union of board and held sources, including done until cleanup", async t => {
   const {run, reject, pass} = await fixture(t)
   await run("submit", order("o", node("a"), node("b"), node("c", ["a"])))
