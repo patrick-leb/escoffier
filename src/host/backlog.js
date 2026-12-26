@@ -872,8 +872,9 @@ export async function verifyBacklogClosure({ snap, order, node, stationReg, gh }
     if (prs.some(pr => extractLinkedIssueNumbersFromPr(pr, repo).has(Number(number)))) return false
     const { data } = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${number}`), repo)
     validateIssueObject(data, repo, Number(number))
-    return data.state === "closed" && !Object.hasOwn(data, "pull_request")
-  } catch {
+    return data.state === "closed" && !Object.hasOwn(data, "pull_request") ? { issue: data } : false
+  } catch (error) {
+    if (error.transient) return { pending: true }
     return false
   }
 }

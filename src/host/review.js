@@ -1,5 +1,5 @@
 import { attemptKey, nodeBindingKey } from "../pass/validate.js"
-import { RECONCILE } from "../pass/failures.js"
+import { RECONCILE, ticketIssue } from "../pass/failures.js"
 import { STATION_AGENT_ID } from "./constants.js"
 
 export const REVIEW_FORMAT = [
@@ -90,11 +90,12 @@ export { RECONCILE }
 export async function holdLanded({ pass, now, task, delivery, ref, evidence }) {
   const at = now()
   const version = delivery?.version ?? 0
+  const issue = ticketIssue(delivery?.data)
   const landedRef = { ...ref, head: evidence.observedHead }
   const summary = `Already merged #${ref.number}. Do not redo or land again. Reconcile ${landedRef.head}: ${evidence.reconcile.reasons.join(", ")}. Restore evidence and report done for this merge only.`
   return pass.apply({
     type: "put", id: `landed:${task.id}:${version}`, now: at, space: "delivery", key: task.id, version,
     data: { taskId: task.id, stationId: task.target, source: task.payload.source, outcome: RECONCILE,
-      summary, ref: landedRef, evidence, reportedAt: at },
+      ...(issue ? { ticketIssue: issue } : {}), summary, ref: landedRef, evidence, reportedAt: at },
   })
 }

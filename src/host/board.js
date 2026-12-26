@@ -563,12 +563,7 @@ export function collectStationOccupancy({
   const loaded = readBoard(stationReg.id, kitchenHome)
   if (!loaded.ok) return loaded
 
-  const persistedTicketRecords = new Map()
-  for (const rec of records || []) {
-    if (rec.space === "ticket" && typeof rec.key === "string" && typeof rec.data?.source === "string") {
-      persistedTicketRecords.set(rec.key, rec.data.source)
-    }
-  }
+  const persistedTicketRecords = ticketSources(records)
 
   for (const [ticket, entry] of Object.entries(loaded.board.active)) {
     const resolved = resolveBoardTicketSource(ticket, stationReg, persistedTicketRecords, profile)
@@ -597,6 +592,14 @@ export function collectStationOccupancy({
     legacyBySource,
     board: loaded.board,
   }
+}
+
+export function ticketSources(records) {
+  const tickets = new Map()
+  for (const rec of records ?? []) {
+    if (rec.space === "ticket" && typeof rec.key === "string" && typeof rec.data?.source === "string") tickets.set(rec.key, rec.data.source)
+  }
+  return tickets
 }
 
 export function collectProfileOccupancy({

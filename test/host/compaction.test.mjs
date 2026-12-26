@@ -1,10 +1,11 @@
 import assert from "node:assert/strict"
-import { spawn, spawnSync } from "node:child_process"
+import { spawn } from "node:child_process"
 import fs from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import test from "node:test"
+import { activeEscoffier, hasNative, nativeFixture } from "../native-smoke.mjs"
 import { fileURLToPath } from "node:url"
 
 import {
@@ -441,11 +442,6 @@ test("host start(): omitted compaction option (non-HQ) and failed policy never r
   }
 })
 
-function hasOpenCode26() {
-  const res = spawnSync("opencode", ["--version"], { encoding: "utf8" })
-  return res.status === 0 && typeof res.stdout === "string" && /\bv?2\.(?:[5-9]|[1-9]\d)\./.test(res.stdout)
-}
-
 function getFreePort() {
   return new Promise((resolve, reject) => {
     const srv = net.createServer()
@@ -475,27 +471,11 @@ async function waitForPassword(proc, logChunks, timeoutMs = 15_000) {
 
 test(
   "Native OpenCode 2.6.7 loopback smoke (isolated temp HOME/XDG): HQ opt-in caps large models to 324,705 (trigger 276k), protects smaller/unknown models, and leaves foreign locations untouched",
-  { skip: !hasOpenCode26(), timeout: 30_000 },
+  { skip: !hasNative(/\bv?2\.(?:[5-9]|[1-9]\d)\./), timeout: 30_000 },
   async () => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "escoffier-compaction-native-"))
-    const isoHome = path.join(base, "home")
-    const isoConfig = path.join(base, "config")
-    const isoData = path.join(base, "data")
-    const isoCache = path.join(base, "cache")
-    const isoState = path.join(base, "state")
-    const isoTmp = path.join(base, "tmp")
-    const kitchenHome = path.join(base, "kitchen-home")
-    const hqDir = path.join(base, "hq")
-    const foreignDir = path.join(base, "foreign")
-
-    for (const d of [isoHome, isoConfig, isoData, isoCache, isoState, isoTmp, kitchenHome, hqDir, foreignDir]) {
-      fs.mkdirSync(d, { recursive: true, mode: 0o700 })
-    }
-
-    const realBase = fs.realpathSync(base)
-    const realHq = fs.realpathSync(hqDir)
-    const realForeign = fs.realpathSync(foreignDir)
-    const realKitchenHome = fs.realpathSync(kitchenHome)
+    const { base, project: realHq, kitchenHome: realKitchenHome, config, launchEnv } = nativeFixture()
+    const realForeign = path.join(base, "foreign")
+    fs.mkdirSync(realForeign, { mode: 0o700 })
     const realPkgRoot = fs.realpathSync(PACKAGE_ROOT)
     let proc = null
 
@@ -516,9 +496,8 @@ test(
         ]),
       )
 
-      const opencodeConfigFile = path.join(realBase, "opencode.json")
       fs.writeFileSync(
-        opencodeConfigFile,
+        config,
         JSON.stringify(
           {
             $schema: "https://opencode.ai/config.json",
@@ -545,19 +524,7 @@ test(
       const logChunks = []
       proc = spawn("opencode", ["serve", "--hostname", "127.0.0.1", "--port", String(port)], {
         cwd: realHq,
-        env: {
-          PATH: process.env.PATH ?? "",
-          HOME: isoHome,
-          XDG_CONFIG_HOME: isoConfig,
-          XDG_DATA_HOME: isoData,
-          XDG_CACHE_HOME: isoCache,
-          XDG_STATE_HOME: isoState,
-          TMPDIR: isoTmp,
-          OPENCODE_CONFIG: opencodeConfigFile,
-          OPENCODE_KITCHEN_HOME: realKitchenHome,
-          ESCOFFIER_PROFILE: "home",
-          OPENCODE_DISABLE_AUTOUPDATE: "true",
-        },
+        env: launchEnv(realPkgRoot),
         stdio: ["ignore", "pipe", "pipe"],
       })
       proc.stdout.on("data", (d) => logChunks.push(d.toString("utf8")))
@@ -578,7 +545,7 @@ test(
           const body = await res.json()
           lastPlugins = Array.isArray(body) ? body : body.data
           const items = Array.isArray(lastPlugins) ? lastPlugins : []
-          const escoffierReady = items.some((p) => p.id === "escoffier" && p.state?.status === "active")
+          const escoffierReady = activeEscoffier(items, realPkgRoot)
           if (escoffierReady) return
           await new Promise((r) => setTimeout(r, 150))
         }
