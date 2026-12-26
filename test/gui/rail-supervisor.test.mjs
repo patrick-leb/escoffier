@@ -237,6 +237,7 @@ test("projection: extracts supervisor state, knowledgePending count, open human_
           stationId: "core",
           orderId: "ord-held",
           category: "security",
+          questionSource: "question",
           question: "Worktree has uncommitted changes. Use glpat-1234567890abcdef password=hunter2 at /Users/alice/secret.env? " + "x".repeat(450),
           options: [
             { id: "save", label: "Save & clean" },
@@ -948,9 +949,11 @@ test("generated escalation reports stay out of Rail, including legacy decision n
     { reason: "external_merge_unverified", category: "security", summary, question: summary },
     { reason: "failed", summary: report, question: report },
     { reason: "failed", summary: report },
-    { reason: "failed", category: "product-purpose", summary: report, question: "Keep the free plan?" },
-    { reason: "failed", category: "security", summary: report, question: "Choose a sign-in policy" },
+    { reason: "failed", category: "product-purpose", questionSource: "question", summary: report, question: "Keep the free plan?" },
+    { reason: "failed", category: "security", questionSource: "question", summary: report, question: "Choose a sign-in policy" },
     { reason: "failed", summary: `${report}?`, question: `${report}?` },
+    { reason: "failed", summary: report, question: `${report}?` },
+    { reason: "failed", questionSource: "question", summary: report },
   ].map((data, i) => ({
     space: "decision", key: `esc-${i}`,
     data: { kind: "human_decision", status: "pending", notifyOrigin: true, ...data },
@@ -964,7 +967,7 @@ test("generated escalation reports stay out of Rail, including legacy decision n
   assert.equal(rpc.ok, true, rpc.reason)
   const gui = normalizeGuiSnapshot(rpc.value).snapshot.decisions
   assert.match(gui[0].question, /merged outside/)
-  for (const i of [1, 2, 5]) assert.match(gui[i].question, /paused for guidance/)
+  for (const i of [1, 2, 5, 6, 7]) assert.match(gui[i].question, /paused for guidance/)
   assert.equal(gui[3].question, "Keep the free plan?")
   assert.equal(gui[4].question, "Choose a sign-in policy")
   const raw = makeBaseGuiSnapshot({ decisions: [
@@ -1077,6 +1080,7 @@ test("structured escalation options project through RPC and render cleanly witho
               status: "pending",
               stationId: "wayfarers-path",
               orderId: "lazysail-cove-crosswind",
+              questionSource: "question",
               question: longWords,
               options: [
                 { id: "opt-1", label: "Optimize for 180 deg", description: "Preserve lift & cove_breeze", recommended: true },

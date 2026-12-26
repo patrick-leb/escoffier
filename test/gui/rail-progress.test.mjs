@@ -510,15 +510,15 @@ test("only personal decisions and reserved approvals enter Needs You", async () 
 
 test("program human_gate and pauseAfter approvals reach Desktop as personal decisions", async () => {
   const records = [
-    ["review", "choose", "Choose the launch audience"],
-    ["build", "pause", 'Stage "build" of program "launch" completed. Approve advancing to next stage?'],
-  ].map(([stageId, decisionId, question]) => ({
+    ["review", "choose", "Choose the launch audience", ["Everyone", "Invited members"]],
+    ["build", "pause", 'Stage "build" of program "launch" completed. Approve advancing to next stage?', ["Proceed", "Abort"]],
+  ].map(([stageId, decisionId, question, options]) => ({
     space: "decision", key: `prg:launch:${stageId}:${decisionId}`,
     data: { kind: "human_decision", status: "pending", notifyOrigin: true, programId: "launch",
-      stageId, decisionId, stationId: "demo", question, proposal: { actor: "program", action: "human_decision" } },
+      stageId, decisionId, stationId: "demo", question, options, proposal: { actor: "program", action: "human_decision" } },
   }))
   records.push({ space: "decision", key: "prg:launch:other:pause", data: {
-    kind: "human_decision", status: "pending", question: "Approve advancing to next stage?",
+    kind: "human_decision", status: "pending", question: "ses_private?", options: ["ses_private"],
   } })
   const projected = await projectRail({
     pass: { read: async () => ({ rev: 1, orders: [], tasks: [], records }) },
@@ -529,11 +529,29 @@ test("program human_gate and pauseAfter approvals reach Desktop as personal deci
   const page = await open([], {}, rpc.value.decisions)
   for (const { key, data } of records) {
     const text = collectText(findByKey(page.render(), `rail-global-decision-${key}`))
-    assert.ok(text.includes(data.question))
+    assert.equal(text.includes(data.question), Boolean(data.programId))
+    if (data.programId) {
+      for (const [i, label] of data.options.entries()) assert.ok(text.includes(`${i + 1}. ${label}`))
+    } else assert.doesNotMatch(text.join(" "), /ses_private/)
     assert.equal(text.includes("Answer in Head Chef"), Boolean(data.programId))
     assert.equal(text.includes("Head Chef handling"), !data.programId)
   }
   page.host.dispose()
+})
+
+test("mixed program choices keep structured IDs and bound sanitized string labels", async () => {
+  const data = { kind: "human_decision", status: "pending", programId: "launch", stageId: "gate", decisionId: "plan",
+    question: "Choose a plan", options: ["\n", "Keep\ncurrent", { id: "opt-1", label: "Other" },
+      "Try /tmp/private.txt password=hunter2", "Long ".repeat(40), "A", "B", "C", "D", "E"] }
+  const records = [{ space: "decision", key: "prg:launch:gate:plan", data }]
+  const rpc = sanitizeSnapshotOutput(await projectRail({ pass: { read: async () => ({ records }) }, now: asOf }))
+  assert.equal(rpc.ok, true, rpc.reason)
+  const options = rpc.value.decisions[0].options
+  assert.equal(options.length, 8)
+  assert.deepEqual(options.slice(0, 2), [{ id: "opt-2", label: "Keep current" }, { id: "opt-1", label: "Other" }])
+  assert.equal(new Set(options.map(o => o.id)).size, options.length)
+  assert.ok(options.every(o => o.label.length <= 80))
+  assert.doesNotMatch(JSON.stringify(options), /private.txt|hunter2/)
 })
 
 test("a legacy decision stays selectable without a matching card", async () => {

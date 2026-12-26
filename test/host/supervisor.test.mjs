@@ -38,6 +38,9 @@ import {
 } from "../../src/host/supervisor.js"
 import { openPass } from "../../src/pass/index.js"
 import { projectRail } from "../../src/rail/projection.js"
+import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
+import { normalizeSnapshot as desktop } from "../../src/gui/contract.ts"
+import { normalizeSnapshot as terminal } from "../../src/tui/model.js"
 import * as product from "../../src/product/index.js"
 import * as service from "../../src/service/index.js"
 import {
@@ -1236,6 +1239,20 @@ test("stale-attempt guard blocks auto-recover if task changed, and non-local wor
   assert.equal((await k.pass.read()).orders[0].nodes[0].state, "reserved")
 })
 
+test("deduplication distinguishes an authored question from identical fallback text", async t => {
+  const k = await setupKitchen(t)
+  const reason = "Allow guest access?"
+  const ask = question => escalateDecision({ ...k, reason, question })
+  const fallback = await ask("  ")
+  const authored = await ask(reason)
+  assert.ok(fallback.ok && authored.ok)
+  assert.notEqual(authored.decisionId, fallback.decisionId)
+  assert.equal((await ask(reason)).decisionId, authored.decisionId)
+  const rail = await projectRail({ pass: k.pass, now: k.now(), profile: "home" })
+  assert.match(rail.decisions.find(d => d.id === fallback.decisionId).question, /paused for guidance/)
+  assert.equal(rail.decisions.find(d => d.id === authored.decisionId).question, `[uncategorized] ${reason}`)
+})
+
 test("pass_recover action 'answer' delivers answer to bound order session and pass_status returns escalation question/summary", async (t) => {
   const k = await setupKitchen(t, { limit: 1 })
   const head = await k.createHeadSession()
@@ -1262,6 +1279,9 @@ test("pass_recover action 'answer' delivers answer to bound order session and pa
 
   const statusRes = await k.invoke("pass_status", {}, { agent: HEAD_AGENT_ID, sessionID: head })
   const dec = statusRes.pendingDecisions.find((d) => d.id === esc.decisionId)
+  assert.equal(esc.record.data.questionSource, "generated")
+  const rail = await projectRail({ pass: k.pass, now: k.now(), profile: "home" })
+  assert.doesNotMatch(rail.decisions.find(d => d.id === esc.decisionId).question, /main or staging/)
   assert.ok(dec, "expected pending decision in pass_status")
   assert.equal(dec.question, "Should I target main or staging?")
   assert.equal(dec.summary, "Should I target main or staging?")
@@ -1333,7 +1353,8 @@ test("pass_escalate accepts structured question and options (putting recommended
       orderId: "o2",
       nodeId: "n1",
       category: "product-purpose",
-      reason: "placement_choice",
+      reason: "Which anticyclone placement should we use?",
+      summary: "Which anticyclone placement should we use?",
       question: "Which anticyclone placement should we use?",
       options: [
         { id: "west", label: "Due west (-0.8 sigma)", description: "Closer to 180 deg with trades" },
@@ -1359,6 +1380,14 @@ test("pass_escalate accepts structured question and options (putting recommended
   assert.equal(dec.options.length, 3)
   assert.equal(dec.options[0].id, "opt")
   assert.equal(dec.options[0].recommended, true)
+  const rpc = sanitizeSnapshotOutput(await projectRail({ pass: k.pass, now: k.now(), profile: "home" }))
+  assert.equal(rpc.ok, true, rpc.reason)
+  for (const snapshot of [desktop(rpc.value).snapshot, terminal(rpc.value)]) {
+    const decision = snapshot.decisions.find(d => d.id === dec.id)
+    assert.equal(decision.personal, true)
+    assert.equal(decision.question, dec.question)
+    assert.deepEqual(decision.options, dec.options)
+  }
 
   const notifText = formatNotificationText({
     kind: "human_decision",

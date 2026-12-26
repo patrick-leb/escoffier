@@ -157,12 +157,9 @@ function decisionSource(id, data) {
   // is not evidence that an approval belongs to the user.
   if ([data.programId, data.stageId, data.decisionId].every(isSafeSlug) &&
       id === `prg:${data.programId}:${data.stageId}:${data.decisionId}`) return "program"
-  if (data.reason === "external_merge_unverified") return "generated"
-  if (data.question && data.question !== data.summary && data.question !== data.reason) return "question"
-  // The supervisor defaults question to summary, then reason. Neither
-  // fallback is authored question text, even if a report ends in '?'.
-  if (data.notifyOrigin === true || data.proposal?.action === "human_decision") return "generated"
-  return undefined // Older records have no provenance.
+  // Older records may have copied a technical report into the question.
+  return data.questionSource === "question" && typeof data.question === "string" && data.question.trim()
+    ? "question" : "generated"
 }
 
 function collectHumanDecisions(records, now, registeredStations, { profile = null, inScopeOrderIds = null } = {}) {
@@ -187,10 +184,21 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
     if (rawOrder !== null && rawOrder !== undefined && orderId === null) continue
     if (orderId !== null && stationId === null && inScopeOrderIds !== null && !inScopeOrderIds.has(orderId)) continue
 
+    const source = decisionSource(id, data)
     const options = []
     if (Array.isArray(data.options)) {
+      const reservedIds = new Set(data.options.map(opt => opt?.id))
+      let nextId = 1
       for (const opt of data.options) {
         if (options.length >= MAX_DECISION_OPTIONS) break
+        if (source === "program" && typeof opt === "string") {
+          const label = sanitizePlainText(opt, MAX_DECISION_OPTION_LABEL_LEN)
+          if (!label) continue
+          // IDs key Rail rows only. Head Chef answers with the choice text.
+          while (reservedIds.has(`opt-${nextId}`)) nextId++
+          options.push({ id: `opt-${nextId++}`, label })
+          continue
+        }
         if (!isPlainObject(opt) || !isSafeSlug(opt.id)) continue
         const label = sanitizePlainText(opt.label, MAX_DECISION_OPTION_LABEL_LEN, opt.id)
         const description =
@@ -218,14 +226,13 @@ function collectHumanDecisions(records, now, registeredStations, { profile = nul
 
     const category = decisionCategory(data)
     const prefix = `[${category}] `
-    const source = decisionSource(id, data)
-    const prompt = decisionPrompt(data.question ?? data.summary, rawReason, source, category)
+    const prompt = decisionPrompt(data.question, rawReason, source, category)
     out.push({
       id,
       stationId,
       orderId,
       category,
-      ...(source ? { source } : {}),
+      source,
       question: prefix + sanitizePlainText(prompt, MAX_DECISION_QUESTION_LEN - prefix.length, "Decision needed"),
       options,
       createdAt,

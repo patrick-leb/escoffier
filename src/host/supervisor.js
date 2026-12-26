@@ -408,7 +408,8 @@ export async function escalateDecision({
   const normOpts = normalizeEscalateOptions(options)
   if (!normOpts.ok) return normOpts
   const safeSummary = clampString(summary ?? safeReason, MAX_ESC_SUMMARY_LEN)
-  const safeQuestion = clampString(question ?? "", MAX_ESCALATE_QUESTION_LEN) || safeSummary || safeReason
+  const authoredQuestion = clampString(question, MAX_ESCALATE_QUESTION_LEN)
+  const safeQuestion = authoredQuestion || safeSummary || safeReason
 
   const snap = snapshot ?? await pass.read()
   const target = dispatchTarget(taskId)
@@ -437,7 +438,9 @@ export async function escalateDecision({
     return { ok: false, code: "blocked", reason: "escalation_origin_missing",
       nextAction: "No matching Head Chef conversation. Supply the affected orderId or taskId from a Head Chef dispatch. Keep the work on hold; do not proceed without a decision." }
   }
-  const fingerprint = JSON.stringify([stationId, orderId, nodeId, taskId, safeReason, safeSummary, safeQuestion, normOpts.options, ...(category ? [category] : [])])
+  // Distinguish an explicit repeat of the fallback without changing other pending decision keys.
+  const fingerprint = JSON.stringify([stationId, orderId, nodeId, taskId, safeReason, safeSummary, safeQuestion, normOpts.options,
+    ...(category ? [category] : []), ...(authoredQuestion === (safeSummary || safeReason) ? ["authored"] : [])])
   const base = `esc-${sha256Hex(fingerprint).slice(0, 16)}`
   let id = base
   for (let generation = 1; ; generation++) {
@@ -476,6 +479,7 @@ export async function escalateDecision({
     taskId: taskId ?? null,
     stationId: stationId ?? null,
     question: safeQuestion,
+    questionSource: authoredQuestion ? "question" : "generated",
     ...(normOpts.options.length > 0 ? { options: normOpts.options } : {}),
     reason: safeReason,
     summary: safeSummary,

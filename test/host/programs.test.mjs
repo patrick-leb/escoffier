@@ -16,7 +16,24 @@ import {
   validateProgramSpec,
 } from "../../src/host/programs.js"
 import { openPass } from "../../src/pass/index.js"
+import { projectRail } from "../../src/rail/projection.js"
+import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
+import { normalizeSnapshot as desktop } from "../../src/gui/contract.ts"
+import { normalizeSnapshot as terminal } from "../../src/tui/model.js"
 import { makeTempSandbox } from "./helpers.mjs"
+
+async function railChoices(pass, now, id, labels) {
+  const rpc = sanitizeSnapshotOutput(await projectRail({ pass, now, profile: "home" }))
+  assert.equal(rpc.ok, true, rpc.reason)
+  const record = (await pass.read()).records.find(r => r.space === "decision" && r.key === id)
+  assert.deepEqual(record.data.options, labels)
+  for (const snapshot of [desktop(rpc.value).snapshot, terminal(rpc.value)]) {
+    const decision = snapshot.decisions.find(d => d.id === id)
+    assert.equal(decision.personal, true)
+    assert.equal(decision.question, record.data.question)
+    assert.deepEqual(decision.options, labels.map((label, i) => ({ id: `opt-${i + 1}`, label })))
+  }
+}
 
 function makePolicy({ profile = "home", stations = [] } = {}) {
   const stationsById = new Map()
@@ -458,6 +475,7 @@ test("advancePrograms executes order stage, handles pauseAfter, and handles fail
       (r) => r.space === "decision" && r.key === "prg:p-order:s1:pause",
     )
     assert.equal(pauseDecisions.length, 1)
+    await railChoices(pass, clock, "prg:p-order:s1:pause", ["Proceed", "Abort"])
 
     // Consume pauseAfter decision -> advances to s2 and submits prg-p-order-s2
     clock += 100
@@ -563,6 +581,7 @@ test("advancePrograms executes fanout, human_gate (with knowledge write), and ba
     const d2Key = "prg:p-full:biz-gate:db-cutover"
     assert.ok(snap.records.find((r) => r.space === "decision" && r.key === d1Key))
     assert.ok(snap.records.find((r) => r.space === "decision" && r.key === d2Key))
+    await railChoices(pass, clock, d1Key, ["JWT", "Cookies"])
 
     // Answer only first decision -> still waiting_human
     clock += 100
