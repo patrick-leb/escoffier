@@ -2231,7 +2231,7 @@ export async function registerTools({
           if (state.policy.profile !== "home" || ref !== null || !safeSummary.trim() ||
               taskId !== `dispatch:${order.id}:${orderNode.id}` || source !== orderNode.source ||
               (!initialClaim && !afterTree) || snap.records.some(r => r.data?.taskId === taskId && r.data.ref != null) ||
-              !await verifyBacklogClosure({ snap, order, node: orderNode, stationReg, gh: deps.backlogGh, afterTree })) {
+              !await verifyBacklogClosure({ snap, order, node: orderNode, stationReg, gh: deps.backlogGh })) {
             return jsonContent({ ok: false, code: "denied", reason: "backlog_closure_unverified" })
           }
           const occupancy = collectProfileOccupancy({

@@ -847,7 +847,7 @@ export function buildBacklogBrief({ source, repo, issueNumber, jobId, runId }) {
   ].join("\n")
 }
 
-export async function verifyBacklogClosure({ snap, order, node, stationReg, gh, afterTree }) {
+export async function verifyBacklogClosure({ snap, order, node, stationReg, gh }) {
   const repo = normalizeRepo(stationReg.forgeRepo)
   const [, name, number] = GITHUB_SOURCE_RE.exec(node.source) ?? []
   if (!repo || name !== repo || order.nodes.length !== 1 || node.id !== "n1") return false
@@ -862,15 +862,13 @@ export async function verifyBacklogClosure({ snap, order, node, stationReg, gh, 
       entry.issueNumber === Number(number) && entry.handedOffAt === order.createdAt))
   if (!authorized || typeof gh !== "function") return false
   try {
-    if (afterTree) {
-      const timeline = await fetchBacklogPages(gh, repo,
-        page => `repos/${repo}/issues/${number}/timeline?per_page=${BACKLOG_PER_PAGE}&page=${page}`)
-      if (timeline.some(event => !isPlainObject(event) || event.source?.issue?.pull_request != null ||
-          event.subject?.pull_request != null || event.pull_request != null)) return false
-      const prs = await fetchBacklogPages(gh, repo,
-        page => `repos/${repo}/pulls?state=open&per_page=${BACKLOG_PER_PAGE}&page=${page}`)
-      if (prs.some(pr => extractLinkedIssueNumbersFromPr(pr, repo).has(Number(number)))) return false
-    }
+    const timeline = await fetchBacklogPages(gh, repo,
+      page => `repos/${repo}/issues/${number}/timeline?per_page=${BACKLOG_PER_PAGE}&page=${page}`)
+    if (timeline.some(event => !isPlainObject(event) || event.source?.issue?.pull_request != null ||
+        event.subject?.pull_request != null || event.pull_request != null)) return false
+    const prs = await fetchBacklogPages(gh, repo,
+      page => `repos/${repo}/pulls?state=open&per_page=${BACKLOG_PER_PAGE}&page=${page}`)
+    if (prs.some(pr => extractLinkedIssueNumbersFromPr(pr, repo).has(Number(number)))) return false
     const { data } = await callGh(gh, makeGhGetArgs(`repos/${repo}/issues/${number}`), repo)
     validateIssueObject(data, repo, Number(number))
     return data.state === "closed" && !Object.hasOwn(data, "pull_request")

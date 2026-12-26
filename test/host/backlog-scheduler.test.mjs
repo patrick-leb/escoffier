@@ -1429,16 +1429,20 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
     const source = `github:${REPO}#42`
     const taskId = `dispatch:${orderId}:n1`
     const closed = makeIssue(42, { state: "closed" })
-    let observed = closed
+    let observed = makeIssue(42)
+    const openPrs = []
+    const timelines = { 42: [] }
     const reads = []
     const cleanup = await start(ctx, {
       pass, now, kitchenHome, disableTimer: true, disableEventLoop: true,
-      verifyClaim: async () => true,
-      backlogGh: async args => {
-        reads.push(args)
-        if (!observed) throw new Error("unavailable")
-        return observed
-      },
+      verifyClaim: async () => observed.state === "open",
+      backlogGh: makeGhRouter({
+        openPrs, timelines, onCall: args => reads.push(args),
+        freshIssues: { 42: () => {
+          if (!observed) throw new Error("unavailable")
+          return observed
+        } },
+      }),
     })
     t.after(cleanup)
     if (scenario === "manual") {
@@ -1470,6 +1474,18 @@ for (const scenario of ["closed", "manual", "worktree-ready", "pr-open"]) {
     }
     assert.equal((await report("triaged", pr)).ok, false)
     assert.equal(reads.length, 0)
+    openPrs.push(makePr(2, { body: "Fixes #42" }))
+    observed = closed
+    const linked = await report("triaged")
+    assert.equal(linked.ok, false, JSON.stringify(linked))
+    assert.equal(linked.reason, "backlog_closure_unverified")
+    openPrs.pop()
+    timelines[42].push({ event: "cross-referenced", source: { issue: { state: "closed", pull_request: {} } } })
+    assert.equal((await report("triaged")).reason, "backlog_closure_unverified")
+    timelines[42].pop()
+    const blocked = await pass.read()
+    assert.equal(blocked.orders[0].nodes[0].held, true)
+    assert.equal(blocked.records.find(r => r.space === "delivery" && r.key === taskId).data.outcome, "claimed")
     for (observed of [null, makeIssue(42), { ...closed, number: 43 }, { ...closed, repository_url: "https://api.github.com/repos/example/other" }, { ...closed, pull_request: {} }]) {
       assert.equal((await report("triaged")).ok, false)
     }
