@@ -1,8 +1,9 @@
+import { reasons } from "../gui/reasons.js"
+
 // Turns the evidence for one node into a checklist. Pure: no I/O, safe to import anywhere.
 
 export const MAX_STEPS = 12
 export const MAX_STEP_TEXT = 80
-const MAX_EXCERPT = 300
 export const STEP_STATUSES = Object.freeze(["pending", "in_progress", "completed"])
 
 const BUILD_STEPS = ["Workspace ready", "Writing the code", "Pull request opened", "Checks and review"]
@@ -25,7 +26,7 @@ const BOARD_STATES = new Map([
   ["WAITING_REVIEW", { step: CHECK_STEP, note: "Waiting for review" }],
   ["ADDRESSING_REVIEW", { step: CHECK_STEP, note: "Addressing review comments" }],
   ["MERGE_CHECK", { step: CHECK_STEP, note: "Final merge check" }],
-  ["ESCALATED", { stopped: true, note: "Escalated: needs a person" }],
+  ["ESCALATED", { stopped: true, note: reasons.get("escalated") }],
   ["CANCELLED", { stopped: true, note: "Cancelled" }],
   // Only The Pass confirms the last step.
   ["MERGED", { step: CHECK_STEP + 1, note: "The station says it is merged; not confirmed yet" }],
@@ -50,15 +51,6 @@ export function plainText(value, max = Infinity) {
   if (typeof value !== "string") return ""
   const line = value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\s]+/gu, " ").trim()
   return line.length > max ? line.slice(0, max).replace(/[\uD800-\uDBFF]$/, "").trimEnd() : line
-}
-
-/** The start of a report or a reason. Reports can be very long, so only this much ever leaves the server. */
-function excerpt(label, value) {
-  const raw = typeof value === "string" ? value : ""
-  const text = plainText(raw.slice(0, 2000))
-  if (!text) return null
-  const cut = raw.length > 2000 || text.length > MAX_EXCERPT
-  return `${label}: ${plainText(text, MAX_EXCERPT)}${cut ? "… Head Chef has the full report." : ""}`
 }
 
 /** The cook's own list, cleaned, or null when it is not a valid list. */
@@ -136,7 +128,7 @@ function reached({ report, admin, started, state, board, outcome, pr }) {
   if (finished) return pr ? { step: BUILD_STEPS.length + 1 } : { step: PR_STEP, note: "Finished, but no pull request is recorded" }
   let at = { step: REPORTED_STEPS[outcome] ?? 0 }
   if (board) {
-    at = BOARD_STATES.get(board.state) ?? { note: `The station says: ${plainText(board.state, 40) || "unknown"}` }
+    at = BOARD_STATES.get(board.state) ?? {}
     at = { ...at, step: at.step ?? (pr ? CHECK_STEP : CODE_STEP) }
   }
   if (at.step > PR_STEP && !pr) {
@@ -151,14 +143,11 @@ const MAX_LINKS = 30
 function adminResults(items) {
   const count = (status) => items.filter((i) => i.status === status).length
   const counts = ["created", "updated", "skipped", "failed", "pending", "withdrawn"].map((s) => [count(s), s]).filter(([n]) => n > 0)
-  const failed = items.filter((i) => i.status === "failed")
   const linked = items.filter((i) => i.number && i.url)
   const label = ({ type, number, title }) => `${type === "milestone" ? "Milestone" : "Issue"} #${number}${title ? ` ${plainText(title, 80)}` : ""}`
   return {
     facts: [
       counts.map(([n, status]) => `${n} ${status}`).join(", "),
-      ...failed.slice(0, 5).map((i) => `Failed: ${plainText(i.title, 80) || label(i)} (${plainText(i.reason, 80)})`),
-      failed.length > 5 ? `and ${failed.length - 5} more failed` : null,
       linked.length > MAX_LINKS ? `${linked.length - MAX_LINKS} more links in Head Chef's report` : null,
     ].filter(Boolean),
     links: linked.slice(0, MAX_LINKS).map((i) => ({ label: label(i), url: i.url })),
@@ -168,10 +157,9 @@ function adminResults(items) {
 /**
  * @param admin the receipts of an admin order, or null for any other order
  * @param state the node's projected state; `started` once a cook had it; `quiet` its silence, such as "no news for 3h"
- * @param summary the cook's report, or the recorded reason why the work stopped
  * @param board the station board entry, `outcome` the last delivery report, `cook` the cook's own steps
  */
-export function projectProgress({ report, admin = null, build, started, state, quiet, summary, board, outcome, pr, issue = null, cook, activity, prState, landing }) {
+export function projectProgress({ report, admin = null, build, started, state, quiet, failure, board, outcome, pr, issue = null, cook, activity, prState, landing }) {
   if (outcome === "triaged") {
     report = true
     cook = null
@@ -203,9 +191,6 @@ export function projectProgress({ report, admin = null, build, started, state, q
     reserved: "Waiting for a cook",
     waiting: "Not started yet",
     leased: "Being handed to a cook",
-    failed: "Failed",
-    cancelled: "Cancelled",
-    uncertain: "The handover is uncertain: check it before retrying",
     held: "Finishing: the station still holds its slot",
   }[state]
   const claimed = cook !== null
@@ -220,25 +205,15 @@ export function projectProgress({ report, admin = null, build, started, state, q
     if (current < 0) current = steps.findIndex((s) => s.status === "pending")
   }
   const unproven = claimed && running && !stopped && !delivered && current === steps.length - 1
-  const isEscalatedStop =
-    board?.state === "ESCALATED" &&
-    state !== "failed" &&
-    state !== "cancelled" &&
-    state !== "uncertain" &&
-    outcome !== "failed" &&
-    outcome !== "done"
-  const skipEscalatedNote =
-    claimed &&
-    board?.state === "ESCALATED" &&
-    current >= 0 &&
-    /^escalat/i.test(steps[current]?.text ?? "")
-  const notes = [stateNote, unproven ? "Not confirmed yet" : null, (at.stopped || !claimed) && !skipEscalatedNote ? at.note : null, quiet].filter(Boolean)
-  const why = isEscalatedStop
-    ? null
-    : stopped
-      ? excerpt("Reason", summary) ?? (state === "failed" ? "No reason was recorded." : null)
-      : (report || admin) && delivered ? excerpt("Report", summary) : null
-  const note = [notes.join(" · "), why].filter(Boolean).join(". ") || null
+  const stop = outcome === "landed-reconciliation" ? outcome
+    : state === "cancelled" || state === "uncertain" ? state
+    : board?.state === "CANCELLED" ? "cancelled"
+    : board?.state === "ESCALATED" ? "escalated"
+    : failure === "station_gone" ? failure : "failed"
+  const note = admin?.some(item => item.status === "failed") ? reasons.get("admin")
+    : stopped ? reasons.get(stop)
+    : delivered && report ? reasons.get(outcome === "triaged" ? "triaged" : "report")
+    : stateNote ?? (unproven ? "Not confirmed yet" : null) ?? (!claimed ? at.note : null) ?? quiet ?? null
 
   return {
     claimed,

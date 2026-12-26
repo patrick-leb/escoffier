@@ -1,5 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { normalizeSnapshot } from "../../src/gui/contract.ts"
+import { projectRail } from "../../src/rail/projection.js"
+import { sanitizeSnapshotOutput } from "../../src/host/rail.js"
 import { setupRailWindow } from "../../src/gui/rail-window.ts"
 import { collectText, createMockGuiHost, createMockView, findAll, findByKey, flushMicrotasks } from "./helpers.mjs"
 
@@ -28,7 +31,8 @@ async function open(cards, opts = {}, decisions = undefined) {
   const host = createMockGuiHost({ routedSession: { id: "s1", serverId: "local", directory: "/home/kit" }, rpcHandler: () => reply() })
   const { store } = setupRailWindow(host.ctx, host.ui, host.scheduler, { now: () => clock })
   await flushMicrotasks()
-  const render = () => host.contributions.panels.get("rail").render(createMockView(opts), {
+  const view = createMockView(opts)
+  const render = () => host.contributions.panels.get("rail").render(view, {
     sessionId: "s1", directory: "/home/kit", active: true, placement: "side", width: 900, height: 700,
   })
   return {
@@ -38,6 +42,16 @@ async function open(cards, opts = {}, decisions = undefined) {
   }
 }
 const spinners = (tree) => findAll(tree, (n) => n.type === "loader").length
+
+function assertSelectionIgnored(page, key) {
+  const before = collectText(page.render())
+  const urls = [...page.host.openedUrls]
+  for (const event of [{ kind: "drag", phase: "up", dx: 17 }, { kind: "press", cancelled: true }]) {
+    findByKey(page.render(), key).props.onPress(event)
+    assert.deepEqual(page.host.openedUrls, urls, key)
+    assert.deepEqual(collectText(page.render()), before, key)
+  }
+}
 
 test("the current step spins and names its agents while they work", async () => {
   const { host, render } = await open([card({}, progress())])
@@ -50,7 +64,7 @@ test("the current step spins and names its agents while they work", async () => 
   for (const t of ["Fix the empty cart", "ORD-1", "32m", "3 agents working", "cook-coder: Write it", "cook-tester: Test it"]) {
     assert.ok(texts.includes(t), t)
   }
-  assert.equal(findByKey(tree, "rail-agents-working").props.text, "3 agents working")
+  assert.equal(findByKey(tree, "rail-agents-working").props.content, "3 agents working")
   // The header folds a live node checklist.
   findByKey(tree, "rail-task-header-ORD-1::n1").props.onPress({})
   assert.equal(findByKey(render(), "rail-steps-ORD-1::n1"), null)
@@ -62,7 +76,7 @@ test("every worked-on node of an order spins, and one agent is singular", async 
   const { host, render } = await open([card({}, one, one)])
   assert.equal(spinners(render()), 2)
   assert.ok(collectText(render()).includes("1 agent working"))
-  assert.equal(findByKey(render(), "rail-agents-working").props.text, "2 agents working")
+  assert.equal(findByKey(render(), "rail-agents-working").props.content, "2 agents working")
   host.dispose()
 })
 
@@ -110,8 +124,11 @@ test("the spinner stops when a refresh fails, and when data goes stale without p
 
 test("the pull request opens only through a checked link", async () => {
   const pr = (url) => progress({ activity: null, pr: { number: 7, url }, facts: ["Checks running"] })
-  const { host, render } = await open([card({}, pr(URL), pr("javascript:alert(1)"))])
-  findByKey(render(), "rail-pr-ORD-1::n1").props.onPress({})
+  const page = await open([card({}, pr(URL), pr("javascript:alert(1)"))])
+  const { host, render } = page
+  assertSelectionIgnored(page, "rail-pr-ORD-1::n1")
+  assertSelectionIgnored(page, "rail-task-header-ORD-1::n1")
+  findByKey(render(), "rail-pr-ORD-1::n1").props.onPress({ kind: "press" })
   assert.deepEqual(host.openedUrls, [URL])
   assert.equal(findByKey(render(), "rail-pr-ORD-1::n2"), null)
   assert.ok(collectText(render()).includes("PR #7"))
@@ -132,9 +149,9 @@ test("a failed order shows its reason at the step where it stopped, with one sta
     }),
   ])
   const node = findByKey(render(), "rail-inspector")
-  assert.ok(collectText(findByKey(node, "rail-step-ORD-1::n1-1")).includes(why))
+  assert.match(collectText(findByKey(node, "rail-step-ORD-1::n1-1")).join(" "), /Head Chef will review/)
   assert.equal(findByKey(node, "rail-step-ORD-1::n1-1").children[0].props.label, "Stopped")
-  assert.ok(collectText(node).some((t) => t.includes("failed, needs you")))
+  assert.doesNotMatch(collectText(node).join(" "), /needs you|no access/i)
   assert.equal(findAll(node, (n) => n.type === "badge" && n.props.text === "Blocked").length, 0)
   host.dispose()
 })
@@ -150,7 +167,11 @@ test("long active checklists collapse completed and distant pending steps with d
     step("Later 1", "pending"),
     step("Later 2", "pending"),
   ]
-  const { host, render } = await open([card({}, progress({ steps: longSteps }))])
+  const page = await open([card({}, progress({ steps: longSteps }))])
+  const { host, render } = page
+  for (const key of ["task-header", "done-steps-toggle", "pending-steps-toggle"]) {
+    assertSelectionIgnored(page, `rail-${key}-ORD-1::n1`)
+  }
   let tree = render()
   assert.equal(findByKey(tree, "rail-step-ORD-1::n1-0"), null)
   assert.ok(findByKey(tree, "rail-done-steps-toggle-ORD-1::n1"))
@@ -207,7 +228,7 @@ test("ESCALATED board state does not label prior worktree-ready delivery summary
   })
   const cur = p.steps.find((s) => s.status === "stopped")
   assert.ok(cur, "expected stopped step")
-  assert.equal(cur.note, null)
+  assert.equal(cur.note, "The cook paused for guidance. Head Chef will review the question.")
 })
 
 test("active and escalated Rail rows, decision notices, and inspector cards show clickable GitHub issue/PR links and omit empty/admin ones", async () => {
@@ -270,7 +291,11 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
     },
   ]
 
-  const { host, render } = await open([cooking, escalated, adminCard, bare, served], {}, decisions)
+  const page = await open([cooking, escalated, adminCard, bare, served], {}, decisions)
+  const { host, render } = page
+  for (const key of ["rail-order-decision-esc-1-link-0", "rail-link-ORD-ESC::n1-0", "rail-row-link-ORD-COOK-0"]) {
+    assertSelectionIgnored(page, key)
+  }
   const tree = render()
 
   // Escalated order is selected first: inspector decision notice & compact GitHub bar show deduplicated Issue #99 (no "Created on GitHub" heading).
@@ -297,6 +322,7 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
 
   // Selecting the cooking order shows the escalated decision notice in the triage list WITH its Issue #99 link.
   findByKey(tree, "rail-order-row-ORD-COOK").props.onPress({})
+  assertSelectionIgnored(page, "rail-global-decision-esc-1-link-0")
   const tree2 = render()
   findByKey(tree2, "rail-global-decision-esc-1-link-0").props.onPress({})
   assert.equal(host.openedUrls.at(-1), escIssueUrl)
@@ -316,9 +342,187 @@ test("active and escalated Rail rows, decision notices, and inspector cards show
     progress({ activity: null, pr: null }),
   )
   const m = await open([multi])
+  assertSelectionIgnored(m, "rail-link-ORD-MULTI::n1-0")
   const mTree = m.render()
   findByKey(mTree, "rail-link-ORD-MULTI::n1-0").props.onPress({})
   assert.equal(findByKey(mTree, "rail-link-ORD-MULTI::n1-1"), null)
   assert.deepEqual(m.host.openedUrls, [issueUrl])
   m.host.dispose()
+})
+
+test("selectable text keeps its identity across polling, but changed content updates", async () => {
+  const item = card({}, progress({ pr: { number: 7, url: URL } }))
+  const decision = { id: "d", orderId: "ORD-1", category: "security", question: "Allow public access?", options: [] }
+  const page = await open([item], {}, [decision])
+  findByKey(page.render(), "rail-task-header-ORD-1::n1").props.onPress({ kind: "press" })
+  const before = page.render()
+  const labels = tree => ["rail-order-row-ORD-1", "rail-inspector"].flatMap(key =>
+    findAll(findByKey(tree, key), n => n.type === "text"))
+  const nodes = labels(before)
+  assert.ok(nodes.every(n => n.props.selectable === true && n.props.cursor === "text"))
+  for (const value of ["Fix the empty cart", "ORD-1", "Fix the cart", "Allow public access?", "PR #7"]) {
+    assert.ok(nodes.some(n => n.props.content === value), value)
+  }
+  item.updatedAt += 10_000
+  item.nodes[0].progress.activity = { ...working, lastAt: item.updatedAt }
+  page.setReply(async () => ({ ok: true, status: 200, json: {
+    asOf: item.updatedAt, cards: [item], decisions: [decision], stations: [], total: 1, counts: {},
+    settings: { autoRefreshSeconds: 10 },
+  } }))
+  page.advance(10_000)
+  await flushMicrotasks()
+  assert.equal(page.store.getActiveState().snapshot.asOf, item.updatedAt)
+  const after = labels(page.render())
+  for (const node of nodes.filter(n => ["Fix the empty cart", "ORD-1", "Fix the cart", "Allow public access?"].includes(n.props.content))) {
+    assert.ok(after.includes(node), node.props.content)
+  }
+  item.nodes[0].progress.activity = { ...working, count: 4, agents: [...working.agents, { role: "cook-reviewer", title: "Review it" }] }
+  page.advance(10_000)
+  await flushMicrotasks()
+  const expanded = labels(page.render())
+  assert.ok(expanded.some(n => n.props.content === "cook-reviewer: Review it"))
+  for (const node of after.filter(n => steps.some(s => s.text === n.props.content))) {
+    assert.ok(expanded.includes(node), node.props.content)
+  }
+  item.nodes[0].progress.title = "Cart fixed"
+  await page.store.refreshActive()
+  assert.ok(collectText(page.render()).includes("Cart fixed"))
+  page.host.dispose()
+})
+
+test("changing one task's activity does not replace the next task's title, steps or notes", async () => {
+  const first = progress()
+  const second = progress({ title: "Check delivery", steps: [step("Review delivery", "in_progress", "Checks running")] })
+  const page = await open([card({}, first, second)])
+  const labels = () => findAll(findByKey(page.render(), "rail-task-ORD-1::n2"), n => n.type === "text")
+  const before = labels()
+  for (const value of ["Check delivery", "Review delivery", "Checks running"]) {
+    assert.ok(before.some(n => n.props.content === value), value)
+  }
+  first.activity = { ...working, count: 1, agents: working.agents.slice(0, 1) }
+  await page.store.refreshActive()
+  const after = labels()
+  for (const node of before) assert.ok(after.includes(node), node.props.content)
+  page.host.dispose()
+})
+
+test("legacy report, escalation and replaced disposition explanations use evidence, never report prose", () => {
+  const raw = "Report: ses_secret /tmp/example.js:73 branch/feature 123abcdef"
+  function normalized(stage, node, text, status) {
+    const { snapshot } = normalizeSnapshot({ asOf, counts: {}, total: 1, stations: [], cards: [
+      card({ stage, nodes: [{ id: "n", station: "demo", ...node, progress: progress({
+        activity: null, steps: [step("Picked up", "completed"), step(text, status, raw)],
+      }) }] }),
+    ] })
+    const result = snapshot.cards[0].nodes[0]
+    assert.doesNotMatch(JSON.stringify(result), /ses_secret|example.js|branch\/feature|123abcdef|missing_information/)
+    assert.equal(result.progress.steps[0].note, null)
+    return result.progress.steps[1]
+  }
+  for (const node of [
+    { state: "done", phase: "report-delivered" },
+    { state: "done", nodeStage: "report delivered" },
+  ]) {
+    assert.match(normalized("served", node, "Finished", "completed").note, /delivered a report/)
+  }
+  assert.match(normalized("report delivered", { state: "done" }, "Finished", "completed").note, /delivered a report/)
+  assert.match(normalized("served", { state: "done", outcome: "triaged" }, "Finished", "completed").note, /closed without a build/)
+  assert.match(normalized("escalated", { state: "sent" }, "Investigate", "stopped").note, /paused for guidance/)
+  assert.match(normalized("running", { state: "sent", phase: "blocked", nodeStage: "escalated, needs you" }, "Investigate", "stopped").note, /paused for guidance/)
+  const replaced = normalized("replaced by next", { state: "Parked (missing_information)", phase: "replaced" },
+    "Parked (missing_information)", "pending")
+  assert.equal(replaced.text, "Parked")
+  assert.match(replaced.note, /needs more information/)
+})
+
+test("legacy escalated orders without lane metadata remain visible for Head Chef", async () => {
+  const page = await open([card({ stage: "escalated, needs you" }, progress({
+    steps: [step("Investigate", "stopped", "Reason: ses_secret")],
+  }))])
+  const tree = page.render()
+  assert.ok(findByKey(tree, "rail-section-handling"))
+  assert.match(collectText(tree).join(" "), /paused for guidance/)
+  assert.doesNotMatch(collectText(tree).join(" "), /ses_secret|needs you/i)
+  page.host.dispose()
+})
+
+test("the card handler ignores drag and cancelled events; press opens details and copy only writes the reference", async () => {
+  const page = await open([card({}, progress()), card({ id: "other-order" }, progress({ title: "Fix delivery" }))])
+  const copies = []
+  page.host.ctx.GetService("System").CopyText = text => copies.push(text)
+  const row = findByKey(page.render(), "rail-order-row-other-order")
+  assert.ok(row.props.focusable)
+  assert.equal(row.props.onDrag, undefined)
+  row.props.onPress({ kind: "drag", phase: "up", dx: 12 })
+  row.props.onPress({ kind: "press", cancelled: true })
+  assert.ok(findByKey(page.render(), "rail-copy-ORD-1"))
+  row.props.onPress({ kind: "press" })
+  const copy = findByKey(page.render(), "rail-copy-other-order")
+  assert.equal(copy.props.text, "Copy for Head Chef")
+  assert.deepEqual(copies, [])
+  copy.props.onPress({ kind: "press" })
+  assert.deepEqual(copies, ["[Card: Fix delivery - other-order]"])
+  assert.equal(page.host.rpcCalls.length, 1)
+  page.host.dispose()
+})
+
+test("only personal decisions and reserved approvals enter Needs You", async () => {
+  const ids = ["security", "purpose", "approval", "legacy", "ordinary"]
+  const cards = ids.map(id => card({ id, needsApproval: id === "approval", blocked: true,
+    stage: "failed, needs you", column: "orders", holdReason: "ses_technical",
+    nodes: [{ id: "n", station: "demo", state: "failed", progress: progress({
+      facts: ["Failed: issue (github_422:title_invalid)"], steps: [step("Build", "stopped", "Reason: /tmp/code.js:12 abcde123 ses_technical")],
+    }) }],
+  }))
+  const decisions = ["security", "product-purpose", null, "uncategorized"].flatMap((category, i) => category ? [{
+    id: `q${i}`, category, question: "Which way?", orderId: ids[i], options: [], reason: "ses_technical",
+  }] : [])
+  const page = await open(cards, {}, decisions)
+  const tree = page.render()
+  for (const [i, id] of ids.entries()) {
+    const group = findByKey(tree, i < 3 ? "rail-section-needs_you" : "rail-section-handling")
+    assert.ok(findByKey(group, `rail-order-row-${id}`), id)
+  }
+  page.store.selectOrder("ordinary")
+  const text = collectText(page.render()).join(" ")
+  assert.doesNotMatch(text, /ses_technical|github_422|abcde123|code.js|failed, needs you/)
+  assert.match(text, /Head Chef will review/)
+  page.host.dispose()
+})
+
+
+test("program human_gate and pauseAfter approvals reach Desktop as personal decisions", async () => {
+  const records = [
+    ["review", "choose", "Choose the launch audience"],
+    ["build", "pause", 'Stage "build" of program "launch" completed. Approve advancing to next stage?'],
+  ].map(([stageId, decisionId, question]) => ({
+    space: "decision", key: `prg:launch:${stageId}:${decisionId}`,
+    data: { kind: "human_decision", status: "pending", notifyOrigin: true, programId: "launch",
+      stageId, decisionId, stationId: "demo", question, proposal: { actor: "program", action: "human_decision" } },
+  }))
+  records.push({ space: "decision", key: "prg:launch:other:pause", data: {
+    kind: "human_decision", status: "pending", question: "Approve advancing to next stage?",
+  } })
+  const projected = await projectRail({
+    pass: { read: async () => ({ rev: 1, orders: [], tasks: [], records }) },
+    now: asOf, profile: "home", stations: [{ id: "demo", capacity: 1 }],
+  })
+  const rpc = sanitizeSnapshotOutput(projected)
+  assert.equal(rpc.ok, true, rpc.reason)
+  const page = await open([], {}, rpc.value.decisions)
+  for (const { key, data } of records) {
+    const text = collectText(findByKey(page.render(), `rail-global-decision-${key}`))
+    assert.ok(text.includes(data.question))
+    assert.equal(text.includes("Answer in Head Chef"), Boolean(data.programId))
+    assert.equal(text.includes("Head Chef handling"), !data.programId)
+  }
+  page.host.dispose()
+})
+
+test("a legacy decision stays selectable without a matching card", async () => {
+  const page = await open([], {}, [{ id: "global", question: "[security] Allow access?", options: [] }])
+  const decision = findByKey(page.render(), "rail-global-decision-global")
+  assert.ok(collectText(decision).includes("Answer in Head Chef"))
+  assert.ok(findAll(decision, n => n.props.content === "Allow access?" && n.props.selectable).length)
+  page.host.dispose()
 })

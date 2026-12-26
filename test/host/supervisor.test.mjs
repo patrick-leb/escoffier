@@ -446,9 +446,9 @@ test("autonomous follow-through runs cheapest-first ladder: 2 nudges -> supervis
   assert.equal(snap.orders[0].nodes[0].state, "failed")
   assert.equal(snap.orders[0].nodes[0].held, false)
   const rail = await projectRail({ pass: k.pass, now: k.now(), evidence: new Map(), stations: [{ id: "demo", capacity: 1 }] })
-  for (const view of [service.briefing(snap, k.now()), JSON.stringify(rail)]) {
-    assert.match(view, /max_auto_recovers_exceeded.*last known failure/)
-  }
+  assert.match(service.briefing(snap, k.now()), /max_auto_recovers_exceeded.*last known failure/)
+  assert.match(JSON.stringify(rail), /Automatic retries ran out/)
+  assert.doesNotMatch(JSON.stringify(rail), /max_auto_recovers_exceeded|last known failure/)
   await drainHeadNotifications(k)
   const reopened = await openPass({ file: path.join(k.sb.kitchenHome, "escoffier", "home", "pass.sqlite"), profile: "home" })
   try {
@@ -1751,10 +1751,10 @@ test("failed reports park on the first tick by explicit code only; exact replays
   assert.equal(snap.orders[0].nodes.find(n => n.id === "n-retry").attempt, 2)
   const { briefing } = await k.invoke("pass_briefing", {}, { agent: HEAD_AGENT_ID, sessionID: head })
   const rail = await projectRail({ pass: k.pass, now: k.now(), profile: "home", evidence: new Map(), stations: [{ id: "demo", capacity: 3 }] })
-  for (const view of [briefing, JSON.stringify(rail)]) {
-    assert.match(view, /Parked.*external.*Network unavailable/)
-    assert.doesNotMatch(view, /token=hidden/)
-  }
+  assert.match(briefing, /Parked.*external.*Network unavailable/)
+  assert.doesNotMatch(briefing, /token=hidden/)
+  assert.match(JSON.stringify(rail), /Parked.*outside dependency/)
+  assert.doesNotMatch(JSON.stringify(rail), /external|Network unavailable|token=hidden/)
   k.clock.t += FOLLOW_THROUGH_COOLDOWN_MS + 1
   await k.tick()
   assert.equal(k.synthetics.filter(s => s.metadata.kind === "recovery_parked").length, 2)

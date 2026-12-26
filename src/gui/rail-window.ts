@@ -308,6 +308,7 @@ export function setupRailWindow(
           onSelectCompactColumn: (col) => {
             store.setCompactColumn(col)
           },
+          onCopyCard: (text) => ctx.GetService("System").CopyText(text),
           onOpenUrl: (url) => {
             ctx.GetService("System").OpenExternal(url)
           },

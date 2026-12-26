@@ -106,7 +106,7 @@ test("exact escoffier-automation-rollout repro yields Orders 3, Cooking 0, Serve
   assert.equal(byId.get("notify").stage, "merged")
   assert.equal(byId.get("scheduler").lane, "orders")
   assert.equal(byId.get("scheduler").phase, "blocked")
-  assert.equal(byId.get("scheduler").stage, "escalated, needs you")
+  assert.equal(byId.get("scheduler").stage, "escalated")
   assert.equal(byId.get("rail").lane, "orders")
   assert.deepEqual(byId.get("rail").waitingOn, ["scheduler"])
   assert.equal(byId.get("preflight").lane, "orders")
@@ -431,7 +431,7 @@ test("a running node that holds its slot shows its real stage; only ended work r
     ["unverified", "reserved", "sent", {}, "awaiting pickup"],
     ["finished", "done", "done", {}, "finishing · slot held"],
     ["cancelled", "failed", "cancelled", {}, "cancelled · slot held"],
-    ["failed", "failed", "failed", {}, "failed, needs you"],
+    ["failed", "failed", "failed", {}, "failed"],
   ]
   const taskId = (id) => `dispatch:ord-held:${id}`
   const snap = {

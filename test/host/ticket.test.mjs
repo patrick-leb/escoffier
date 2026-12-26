@@ -91,7 +91,9 @@ async function views(k, phase) {
     assert.equal(item.lane, phase === "verifying" ? "cooking" : "served")
     assert.equal(item.blocked, false)
     assert.equal(item.progress.links[0].url, url)
-    assert.equal(item.progress.steps[0].note, k.input.summary)
+    assert.notEqual(item.progress.steps[0].note, k.input.summary)
+    assert.match(item.progress.steps[0].note, phase === "verifying" ? /checking it on GitHub/ :
+      phase === "parked" ? /needs more information/ : /resolved without a change/)
     assert.equal(board.orderSummaries.get("check").done, Number(phase === "resolved-without-change"))
   }
   const status = await k.ctx.__test.invokeTool("pass_status", { orderId: "check" }, head)
@@ -128,7 +130,7 @@ for (const resolved of [true, false]) test(`verified ticket, resolved=${resolved
   assert.equal((await projectRail(later)).cards.length, 0)
   const history = await projectRail({ ...later, query: "*" })
   assert.equal(history.cards[0].nodes[0].progress.links[0].url, url)
-  assert.equal(history.cards[0].nodes[0].progress.steps[0].note, k.input.summary)
+  assert.match(history.cards[0].nodes[0].progress.steps[0].note, resolved ? /resolved without a change/ : /needs more information/)
   await k.submit("next", { source: "github:example/demo#43" })
   assert.equal((await k.pass.read()).tasks.find(t => t.id === "dispatch:next:n").state, "sent")
 })
@@ -244,7 +246,7 @@ test("replacement preserves parked evidence in History without a checkout", asyn
     const node = history.cards.find(c => c.id === "check").nodes[0]
     assert.equal(node.phase, "replaced")
     assert.equal(node.nodeStage, "replaced by next")
-    assert.equal(node.progress.steps[0].note, k.input.summary)
+    assert.match(node.progress.steps[0].note, /needs more information/)
     assert.equal(node.progress.links[0].url, url)
   }
 })

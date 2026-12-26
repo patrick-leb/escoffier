@@ -334,11 +334,11 @@ test("failed and uncertain orders are blocked and never silently served", async 
 
   const byId = new Map(snap.cards.map((c) => [c.id, c]))
   assert.equal(byId.get("ord-failed").column, "orders")
-  assert.equal(byId.get("ord-failed").stage, "failed, needs you")
+  assert.equal(byId.get("ord-failed").stage, "failed")
   assert.equal(byId.get("ord-failed").blocked, true)
 
   assert.equal(byId.get("ord-partial-fail").column, "orders")
-  assert.equal(byId.get("ord-partial-fail").stage, "failed, needs you")
+  assert.equal(byId.get("ord-partial-fail").stage, "failed")
   assert.equal(byId.get("ord-partial-fail").blocked, true)
   assert.deepEqual(byId.get("ord-partial-fail").stations, ["core", "web"])
 

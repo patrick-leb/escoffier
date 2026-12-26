@@ -129,7 +129,7 @@ test("Desktop GUI renders exact rollout repro, collapsed honest checklist, and z
   assert.ok(findByKey(tree, "rail-split-board"))
   assert.ok(findByKey(tree, "rail-triage-list"))
   assert.ok(findByKey(tree, "rail-inspector"))
-  assert.equal(findByKey(tree, "rail-section-count-needs_you").props.content, "1")
+  assert.equal(findByKey(tree, "rail-section-count-handling").props.content, "1")
   assert.equal(findByKey(tree, "rail-section-cooking"), null)
   assert.equal(findByKey(tree, "rail-section-queued"), null)
   assert.equal(findByKey(tree, "rail-section-served"), null)
@@ -200,7 +200,7 @@ test("Desktop GUI switches selected order, uses compact detail/back at width 480
     })
 
   let tree = render(960)
-  assert.equal(findByKey(tree, "rail-section-count-needs_you").props.content, "1")
+  assert.equal(findByKey(tree, "rail-section-count-handling").props.content, "1")
   assert.equal(findByKey(tree, "rail-section-count-cooking").props.content, "1")
   assert.ok(findByKey(tree, "rail-task-escoffier-automation-rollout::notify"))
 

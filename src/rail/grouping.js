@@ -203,10 +203,10 @@ export function classifyNodeLane({
   if (state === "failed" || state === "uncertain" || board === "ESCALATED") {
     const stage =
       board === "ESCALATED"
-        ? "escalated, needs you"
+        ? "escalated"
         : state === "uncertain"
           ? "uncertain"
-          : "failed, needs you"
+          : "failed"
     return { lane: "orders", phase: "blocked", stage, blocked: true, activeVerified: false, dismissed: false }
   }
 

@@ -17,6 +17,7 @@ import {
   collectText,
   createMockGuiHost,
   createMockView,
+  findAll,
   findByKey,
   flushMicrotasks,
 } from "./helpers.mjs"
@@ -264,8 +265,11 @@ test("GUI Automations tab renders unknown, empty, populated, consent-gated notic
   assert.match(text, /Agents: 0/)
   assert.match(text, /Skips: Unknown/)
   assert.match(text, /1 PR · 2 label/)
-  assert.match(text, /Active run lock: awaiting_terminal_release/)
-  assert.match(text, /Last error: rate_limited/)
+  assert.match(text, /A run is already active/)
+  assert.match(text, /The last run had a problem/)
+  assert.doesNotMatch(text, /rate_limited|awaiting_terminal_release/)
+  const card = findByKey(tree, "rail-automation-card-intake-main")
+  assert.ok(findAll(card, n => n.type === "text").every(n => n.props.selectable))
   assert.match(text, /Running/)
   assert.match(text, /Paused/)
 

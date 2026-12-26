@@ -1,3 +1,5 @@
+import { decisionPrompt, progressNote, reasons, safeFact } from "./reasons.js"
+
 export const RAIL_RPC_ID = "escoffier.rail"
 export const RAIL_RPC_METHOD = "snapshot"
 export const RAIL_PAGE_SIZE = 60
@@ -123,6 +125,7 @@ export interface RailDecision {
   stationId: string | null
   orderId: string | null
   question: string
+  personal: boolean
   options: RailDecisionOption[]
   createdAt: number | null
   reason: string | null
@@ -323,20 +326,10 @@ const SECRET_ASSIGN_RE = /\b(secret|token|password|passwd|api[_-]?key|authorizat
 const ABS_PATH_RE = /(^|[\s"'(\[])(\/(?:Users|home|private|var|tmp|srv|opt|etc)\/[^\s"')\]]+)/g
 const VALID_PR_STATES = new Set(["open", "merged", "closed", "unknown"])
 const VALID_PR_SOURCES = new Set(["forge", "cache", "unavailable"])
-const HOLD_REASON_LABELS: Record<string, string> = {
-  worktree_dirty: "Worktree dirty",
-  dirty: "Worktree dirty",
-  sensitive_path: "Sensitive path",
-  external_pr_open: "External PR open",
-  pr_open: "External PR open",
-  waiting_recovery: "Waiting recovery",
-  unverified_release: "Release unverified",
-  slot_held: "Slot held",
-  escalated: "Escalated",
-  uncertain: "Waiting recovery",
-  head_not_pushed: "Commits not pushed",
-  redacted_reason: "Hold reason redacted",
-}
+const HOLD_REASON_LABELS = new Map([
+  ["dirty", "worktree_dirty"], ["pr_open", "external_pr_open"],
+  ["dirty_sensitive_file", "sensitive_path"], ["sensitive_ignored_file", "sensitive_path"],
+])
 
 function isSecretLike(value: string): boolean {
   SECRET_TOKEN_RE.lastIndex = 0
@@ -367,7 +360,7 @@ function normalizeHoldReason(raw: unknown): string | undefined {
 
 export function formatHoldReason(reason: string | null | undefined): string {
   if (!reason) return ""
-  return HOLD_REASON_LABELS[reason] ?? reason.replaceAll("_", " ")
+  return reasons.get(HOLD_REASON_LABELS.get(reason) ?? reason) ?? reasons.get("held")
 }
 
 function normalizeSupervisor(raw: unknown): RailSupervisor | undefined {
@@ -415,14 +408,21 @@ function normalizeDecision(raw: unknown): RailDecision | null {
       })
     }
   }
+  // Older servers encode decisionCategory as a fixed prefix. Never infer it from prose.
+  const question = sanitizeDecisionText(raw.question, 400, "Decision needed")
+  const prefix = ["security", "product-purpose", "uncategorized"].find(category => question.startsWith(`[${category}] `))
+  const category = raw.category ?? prefix
+  const prompt = prefix ? question.slice(prefix.length + 3) : question
+  const reason = asSafeCode(raw.reason)
   return {
     id,
     stationId,
     orderId,
-    question: sanitizeDecisionText(raw.question, 400, "Decision needed"),
+    question: decisionPrompt(prompt, reason, raw.source, category),
+    personal: raw.source === "program" || category === "security" || category === "product-purpose",
     options,
     createdAt: asNullableNumber(raw.createdAt),
-    reason: asSafeCode(raw.reason),
+    reason,
   }
 }
 
@@ -601,12 +601,12 @@ function normalizePrState(raw: unknown): RailPrState | undefined {
 }
 
 /** Null when the server sent none (an older one) or sent something else than a checklist. */
-function normalizeProgress(raw: unknown): RailProgress | null {
+function normalizeProgress(raw: unknown, evidence: { state: string; phase?: string; stage: string; outcome: string }): RailProgress | null {
   if (!isRecord(raw) || !Array.isArray(raw.steps)) return null
-  const steps = raw.steps.filter(isRecord).map((s) => ({
-    text: asString(s.text),
+  const steps = raw.steps.filter(isRecord).map((s, i, list) => ({
+    text: displayStage(asString(s.text), evidence.phase),
     status: RAIL_STEP_STATUSES.find((known) => known === s.status) ?? "pending",
-    note: asString(s.note) || null,
+    note: progressNote(s, evidence, i === list.length - 1),
   }))
   if (steps.length === 0) return null
   const pr = isRecord(raw.pr) ? raw.pr : null
@@ -617,8 +617,8 @@ function normalizeProgress(raw: unknown): RailProgress | null {
   return {
     claimed: asBoolean(raw.claimed, false),
     steps,
-    facts: Array.isArray(raw.facts) ? raw.facts.filter((f): f is string => typeof f === "string") : [],
-    title: asString(raw.title) || null,
+    facts: Array.isArray(raw.facts) ? raw.facts.filter(safeFact) : [],
+    title: sanitizeDecisionText(raw.title, 120) || null,
     pr: pr && typeof pr.number === "number" ? { number: pr.number, url: PR_URL_RE.test(url) ? url : null } : null,
     ...(prState ? { prState } : {}),
     links: (Array.isArray(raw.links) ? raw.links : [])
@@ -636,7 +636,14 @@ function normalizeProgress(raw: unknown): RailProgress | null {
   }
 }
 
-function normalizeNode(raw: unknown): RailNode | null {
+function displayStage(stage: string, phase?: string) {
+  if (phase === "parked" || stage.startsWith("Parked (")) return "Parked"
+  if (stage === "failed, needs you") return "failed"
+  if (stage === "escalated, needs you") return "escalated"
+  return stage
+}
+
+function normalizeNode(raw: unknown, fallbackStage: string): RailNode | null {
   if (!isRecord(raw)) return null
   const id = asString(raw.id).trim()
   if (!id) return null
@@ -647,15 +654,17 @@ function normalizeNode(raw: unknown): RailNode | null {
   const waitingOn = Array.isArray(raw.waitingOn) ? raw.waitingOn.filter((d): d is string => typeof d === "string") : undefined
   const dismissed = typeof raw.dismissed === "boolean" ? raw.dismissed : undefined
   const holdReason = normalizeHoldReason(raw.holdReason)
+  const state = displayStage(asString(raw.state, "unknown"))
+  const stage = displayStage(nodeStage ?? fallbackStage, phase)
   return {
     id,
     station: asString(raw.station, "unknown"),
-    state: asString(raw.state, "unknown"),
-    progress: normalizeProgress(raw.progress),
+    state,
+    progress: normalizeProgress(raw.progress, { state, phase, stage, outcome: asString(raw.outcome) }),
     ...(holdReason !== undefined ? { holdReason } : {}),
     ...(VALID_COLUMNS.has(lane) ? { lane: lane as RailColumn } : {}),
     ...(phase !== undefined ? { phase } : {}),
-    ...(nodeStage !== undefined ? { nodeStage } : {}),
+    ...(nodeStage !== undefined ? { nodeStage: stage } : {}),
     ...(dependsOn !== undefined ? { dependsOn } : {}),
     ...(waitingOn !== undefined ? { waitingOn } : {}),
     ...(dismissed !== undefined ? { dismissed } : {}),
@@ -672,8 +681,10 @@ function normalizeCard(raw: unknown): RailCard | null {
     ? raw.stations.filter((s): s is string => typeof s === "string" && s.length > 0)
     : []
 
+  // A legacy order stage is node evidence only for a single-node order.
+  const fallbackStage = Array.isArray(raw.nodes) && raw.nodes.length === 1 ? asString(raw.stage) : ""
   const nodes = Array.isArray(raw.nodes)
-    ? raw.nodes.map(normalizeNode).filter((n): n is RailNode => n !== null)
+    ? raw.nodes.map(node => normalizeNode(node, fallbackStage)).filter((n): n is RailNode => n !== null)
     : []
 
   const agent = typeof raw.agent === "string" && raw.agent.length > 0 ? raw.agent : null
@@ -682,7 +693,7 @@ function normalizeCard(raw: unknown): RailCard | null {
   return {
     id,
     column: column as RailColumn,
-    stage: asString(raw.stage, column),
+    stage: displayStage(asString(raw.stage, column)),
     ...(typeof raw.replacedBy === "string" ? { replacedBy: raw.replacedBy } : {}),
     stations,
     agent,
@@ -1345,7 +1356,7 @@ export function classifyNodeLane(input: {
     return { lane: "served", phase: "cancelled", stage: "cancelled", blocked: false, activeVerified: false, dismissed: false }
   }
   if (state === "failed" || state === "uncertain" || board === "ESCALATED") {
-    const stage = board === "ESCALATED" ? "escalated, needs you" : state === "uncertain" ? "uncertain" : "failed, needs you"
+    const stage = board === "ESCALATED" ? "escalated" : state === "uncertain" ? "uncertain" : "failed"
     return { lane: "orders", phase: "blocked", stage, blocked: true, activeVerified: false, dismissed: false }
   }
   if (needsApproval) {
@@ -1439,7 +1450,8 @@ function classifyFallbackNode(card: RailCard, node: RailNode): RailNodeClassific
   ) {
     const isHeld = state === "held"
     const normalized = isHeld ? "done" : state
-    const boardState = inferBoardStateFromProgress(progress)
+    const stage = node.nodeStage ?? (card.nodes.length === 1 ? card.stage : null)
+    const boardState = stage === "escalated" ? "ESCALATED" : inferBoardStateFromProgress(progress)
     const report =
       card.stage === "report delivered" ||
       progress?.steps?.[progress.steps.length - 1]?.text === "Report delivered"
